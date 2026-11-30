@@ -13,6 +13,8 @@ import { parseAccess, setConfigAccess } from "./host/access.ts";
 import { VERSION, CLI_NAME } from "./version.ts";
 import { row, nextCommand } from "./ui.ts";
 import { liveDeps, runInit } from "./commands/init.ts";
+import { isNonInteractiveInit, liveInitRefDeps, runInitRef } from "./commands/init_ref.ts";
+import { runSecret } from "./commands/secret.ts";
 import { liveClaudeDeps, restoreWirer, runClaude } from "./commands/claude.ts";
 import { liveDoctorDeps, runDoctor } from "./commands/doctor.ts";
 import { hostname } from "node:os";
@@ -85,7 +87,8 @@ export type Verb =
   | "watch"
   | "config-access"
   | "restore"
-  | "pane-status";
+  | "pane-status"
+  | "secret";
 
 export interface Dispatch {
   verb: Verb | null;
@@ -93,7 +96,7 @@ export interface Dispatch {
   args: string[];
 }
 
-const VERBS = new Set(["init", "claude", "deepseek", "hermes", "openclaw", "codex", "pi", "doctor", "status", "update", "watch", "restore", "pane-status", "config-access"]);
+const VERBS = new Set(["init", "claude", "deepseek", "hermes", "openclaw", "codex", "pi", "doctor", "status", "update", "watch", "restore", "pane-status", "config-access", "secret"]);
 
 /**
  * Pure: map argv to a verb plus untouched passthrough arguments.
@@ -186,6 +189,7 @@ export function usage(): string {
     "",
     row("init", "connect THIS agent folder to a Burrow install (url, runtime id, token, watchdog)"),
     row("", "--dir PATH: the agent folder (default: here); --from-mcp-json: adopt PATH/.mcp.json"),
+    row("", "--burrow-url URL --runtime-id ID --token-ref REF [--keychain-service S] --json: no prompts (README)"),
     row("claude", "set up Claude Code for Burrow in this folder if needed, then run it in a persistent session"),
     row("", "--remote-terminal: let the owner open this session from the web (off by default; read-only until"),
     row("", "switched, and read-write is a shell as you)"),
@@ -204,6 +208,7 @@ export function usage(): string {
     row("pane-status", "one agent session's state as JSON, for a supervisor (--session NAME, --answer)"),
     row("restore", "bring recorded agents back up (--adopt, --dry-run, --forget NAME)"),
     row("update", `install the latest ${CLI_NAME} CLI`),
+    row("secret", "put|delete --keychain-service S --item NAME: write a keychain item (the value on stdin only)"),
     "",
     nextCommand(`${CLI_NAME} init`),
   ].join("\n");
@@ -252,6 +257,12 @@ export async function run(
     console.error(`run: ${CLI_NAME} --help`);
     return 2;
   }
+  if (verb === "init" && isNonInteractiveInit(argv.slice(1))) {
+    const home = env.HOME ?? "";
+    const wantsWatchdog = !argv.includes("--no-supervisor") && home !== "";
+    return runInitRef(argv.slice(1), liveInitRefDeps(env, wantsWatchdog ? liveSupervisorIo() : undefined));
+  }
+  if (verb === "secret") return runSecret(argv.slice(1));
   if (verb === "init") {
     const { exitCode } = await runInit(liveDeps(ttyPrompter()), parseInitOptions(argv.slice(1)));
     return exitCode;

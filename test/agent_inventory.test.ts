@@ -316,6 +316,8 @@ describe("doctor: the agents check", () => {
       verdict: null,
       recorded: true,
       wiring,
+      token_at_rest: "none" as const,
+      token_in_child_env: false,
       claims: [],
     });
     expect(agentsVerdict([row("match")], [], false).status).toBe("pass");
@@ -354,7 +356,8 @@ describe("status --json", () => {
       expect(r.kind).toBeNull();
     }
     expect(d.agents[0]?.session).toBe(sessionNameFor({ naming: "cwd", cwd: bx.a }));
-    expect(d.connection).toEqual({ dir: bx.a, suite_url: A.url, runtime_id: A.runtime });
+    // record() saves the token beside the record, so it sits inline; there is no ref.
+    expect(d.connection).toEqual({ dir: bx.a, suite_url: A.url, runtime_id: A.runtime, token_ref: null, token_at_rest: "inline" });
     expect((await doc(bx, bx.elsewhere)).connection).toBeNull();
   });
 
@@ -438,13 +441,17 @@ describe("status --json", () => {
     expect((JSON.parse(p.stdout.toString()) as StatusDocument).connection?.runtime_id).toBe(A.runtime);
   });
 
-  test("the emitted field lists are exactly STATUS_FIELDS and AGENT_FIELDS, and carry no token field", async () => {
+  test("the emitted field lists are exactly STATUS_FIELDS and AGENT_FIELDS; the only token fields are metadata", async () => {
     const bx = box();
     record(bx, bx.a, agents().A);
-    const parsed = JSON.parse(renderStatusDocument(await doc(bx, bx.a))) as Record<string, unknown>;
+    const text = renderStatusDocument(await doc(bx, bx.a));
+    const parsed = JSON.parse(text) as Record<string, unknown>;
     expect(Object.keys(parsed)).toEqual([...STATUS_FIELDS]);
     expect(Object.keys((parsed.agents as Record<string, unknown>[])[0] ?? {})).toEqual([...AGENT_FIELDS]);
-    for (const k of [...STATUS_FIELDS, ...AGENT_FIELDS]) expect(k).not.toMatch(/token/);
+    // 0.24.0 added the desktop contract's token METADATA, never a value field.
+    const tokenNamed = [...STATUS_FIELDS, ...AGENT_FIELDS].filter((k) => /token/.test(k));
+    expect(tokenNamed).toEqual(["token_at_rest", "token_in_child_env"]);
+    expect(scanTexts({ status: text }, agents().A.token)).toEqual([]);
   });
 });
 

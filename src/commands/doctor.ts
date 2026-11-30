@@ -1022,6 +1022,8 @@ export function liveInventorySource(env: Record<string, string | undefined>): In
     readFile: read,
     canon: canonicalDir,
     keysFor: (dir) => projectKeys(dir),
+    // A yes/no only: the value is compared with "" here and dropped.
+    tokenSaved: (dir) => (readAgentSecrets(env, dir)?.token ?? "") !== "",
   };
 }
 
