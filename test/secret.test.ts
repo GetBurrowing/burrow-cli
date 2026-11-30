@@ -7,7 +7,7 @@
  * can show where the value went: into `security -i`'s stdin, hex-encoded, and
  * nowhere else — not argv, not the document, not stderr.
  */
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import {
@@ -292,6 +292,11 @@ describe.skipIf(!REAL)("burrow secret against the real login keychain (opt-in)",
     spawnSync(SECURITY_BIN, ["find-generic-password", "-s", SVC, "-a", ITEM], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).stdout ?? "";
   const run = (args: string[], input: string) =>
     spawnSync(process.execPath, [cli, "secret", ...args], { input, encoding: "utf8", env: { ...process.env, TMUX: "" } });
+  // Belt and braces: whatever the test did, the throwaway item does not outlive the run.
+  // (A failed assertion mid-test once left one behind on rock, 2026-11-30.)
+  afterAll(() => {
+    spawnSync(SECURITY_BIN, ["delete-generic-password", "-s", SVC, "-a", ITEM], { stdio: "ignore" });
+  });
 
   test("put writes a `Burrow CLI` item read back by sha only; delete removes it; none is left", () => {
     const value = canary("real");
