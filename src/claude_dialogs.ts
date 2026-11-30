@@ -35,7 +35,7 @@
  * rewords one, it stops being answered (rule 1) and the fixture test says
  * which.
  */
-import { mkdirSync, appendFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { stateEntry } from "./paths.ts";
 import { TMUX, type TmuxDeps } from "./tmux.ts";
@@ -433,6 +433,18 @@ export interface DialogIo {
   sleep(ms: number): Promise<void>;
   /** One line about this session: written to its session log. */
   log(session: string, line: string): void;
+  /**
+   * ONE ANSWERER PER SESSION. A launch poll ({@link answerLaunchDialogs})
+   * claims its session for its whole window, and the watchdog's single look
+   * ({@link answerOnce}) skips a claimed session. MEASURED live on rock
+   * (Claude Code 2.1.289, 01a0d6b9 review round 2): the watchdog a detached
+   * launch had just installed swept at load and sent a SECOND Enter 19 ms
+   * after the poll's, onto a screen whose next frame defaults to "No, exit".
+   * Absent (most tests): no claim is kept, as before.
+   */
+  claim?(session: string): void;
+  release?(session: string): void;
+  isClaimed?(session: string): boolean;
 }
 
 export interface AnswerOptions {
@@ -479,6 +491,15 @@ export function dialogKeysArgv(session: string, keys: string[], tmux: string = T
  * gone, which is an outcome, not an error.
  */
 export async function answerLaunchDialogs(io: DialogIo, opts: AnswerOptions): Promise<AnswerResult> {
+  io.claim?.(opts.session);
+  try {
+    return await pollLaunchDialogs(io, opts);
+  } finally {
+    io.release?.(opts.session);
+  }
+}
+
+async function pollLaunchDialogs(io: DialogIo, opts: AnswerOptions): Promise<AnswerResult> {
   const tmux = resolveTmux(io.tmux.which);
   const windowMs = opts.windowMs ?? DIALOG_WINDOW_MS;
   const pollMs = opts.pollMs ?? DIALOG_POLL_MS;
@@ -535,6 +556,8 @@ export async function answerLaunchDialogs(io: DialogIo, opts: AnswerOptions): Pr
  * again a minute later anyway — so it never needs to wait for a redraw.
  */
 export async function answerOnce(io: DialogIo, opts: AnswerOptions): Promise<Answer | null> {
+  // A launch poll owns this session's dialogs right now: never a second key.
+  if (io.isClaimed?.(opts.session) === true) return null;
   const tmux = resolveTmux(io.tmux.which);
   const cap = await io.tmux.run(dialogCaptureArgv(opts.session, tmux));
   if (cap.exitCode !== 0) return null;
@@ -579,6 +602,62 @@ export function sessionLogger(
   };
 }
 
+/** The claim file a launch poll holds for its session: its pid, one line. Beside the session log. */
+export function claimPath(home: string, session: string, env: Record<string, string | undefined> = process.env): string {
+  return `${stateEntry("sessions", { ...env, HOME: home === "" ? "/" : home })}/${session}.answering`;
+}
+
+/**
+ * A claim counts while its pid is alive and it is younger than a poll window
+ * plus a margin, so a crashed poller's claim lapses on its own and the
+ * watchdog takes the session back.
+ */
+export const CLAIM_MAX_AGE_MS = DIALOG_WINDOW_MS + 30_000;
+
+/** The claim as files: write our pid, remove only our own, honour a live and recent one. */
+export function fileClaims(
+  home: string,
+  pid: number = process.pid,
+  alive: (pid: number) => boolean = (p) => {
+    try {
+      process.kill(p, 0);
+      return true;
+    } catch (e) {
+      return (e as { code?: string }).code === "EPERM";
+    }
+  },
+): Required<Pick<DialogIo, "claim" | "release" | "isClaimed">> {
+  return {
+    claim: (session) => {
+      try {
+        const path = claimPath(home, session);
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, `${pid}\n`);
+      } catch {
+        /* no claim: the watchdog may also look, as before */
+      }
+    },
+    release: (session) => {
+      try {
+        const path = claimPath(home, session);
+        if (readFileSync(path, "utf8").trim() === String(pid)) unlinkSync(path);
+      } catch {
+        /* already gone */
+      }
+    },
+    isClaimed: (session) => {
+      try {
+        const path = claimPath(home, session);
+        if (Date.now() - statSync(path).mtimeMs > CLAIM_MAX_AGE_MS) return false;
+        const held = Number.parseInt(readFileSync(path, "utf8").trim(), 10);
+        return Number.isInteger(held) && held > 0 && alive(held);
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
 /** Live wiring for the poll. */
 export function liveDialogIo(tmux: TmuxDeps, home: string, echo: (line: string) => void): DialogIo {
   return {
@@ -586,5 +665,6 @@ export function liveDialogIo(tmux: TmuxDeps, home: string, echo: (line: string) 
     now: () => Date.now(),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     log: sessionLogger(home, echo),
+    ...fileClaims(home),
   };
 }

@@ -15,6 +15,8 @@ import { row, nextCommand } from "./ui.ts";
 import { liveDeps, runInit } from "./commands/init.ts";
 import { isNonInteractiveInit, liveInitRefDeps, runInitRef } from "./commands/init_ref.ts";
 import { runSecret } from "./commands/secret.ts";
+import { liveHarnessDeps, runHarness } from "./commands/harness.ts";
+import { liveLoginDeps, runLogin } from "./commands/login.ts";
 import { liveClaudeDeps, restoreWirer, runClaude } from "./commands/claude.ts";
 import { liveDoctorDeps, runDoctor } from "./commands/doctor.ts";
 import { hostname } from "node:os";
@@ -88,7 +90,9 @@ export type Verb =
   | "config-access"
   | "restore"
   | "pane-status"
-  | "secret";
+  | "secret"
+  | "harness"
+  | "login";
 
 export interface Dispatch {
   verb: Verb | null;
@@ -96,7 +100,7 @@ export interface Dispatch {
   args: string[];
 }
 
-const VERBS = new Set(["init", "claude", "deepseek", "hermes", "openclaw", "codex", "pi", "doctor", "status", "update", "watch", "restore", "pane-status", "config-access", "secret"]);
+const VERBS = new Set(["init", "claude", "deepseek", "hermes", "openclaw", "codex", "pi", "doctor", "status", "update", "watch", "restore", "pane-status", "config-access", "secret", "harness", "login"]);
 
 /**
  * Pure: map argv to a verb plus untouched passthrough arguments.
@@ -129,10 +133,23 @@ export function parse(argv: string[]): Dispatch {
  * Returns the name plus the arguments with the pair removed, because a flag we
  * consumed must not ALSO reach Claude.
  */
-export function parseClaudeOptions(args: string[]): { session?: string; remoteTerminal?: boolean; rest: string[] } {
+export function parseClaudeOptions(args: string[]): {
+  session?: string;
+  remoteTerminal?: boolean;
+  detach?: true;
+  json?: true;
+  rest: string[];
+} {
   const rest: string[] = [];
   let session: string | undefined;
   let remoteTerminal = false;
+  // `--detach` (and `--json`, ONLY beside `--detach`) are ours too, before a
+  // `--`. A lone `--json` stays Claude's: it is a wrapper flag only when the
+  // caller asked for the machine form of a detached start.
+  const terminator = args.indexOf("--");
+  const head = terminator === -1 ? args : args.slice(0, terminator);
+  const detach = head.includes("--detach");
+  let json = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === "--") {
@@ -145,6 +162,11 @@ export function parseClaudeOptions(args: string[]): { session?: string; remoteTe
       remoteTerminal = true;
       continue;
     }
+    if (arg === "--detach") continue;
+    if (arg === "--json" && detach) {
+      json = true;
+      continue;
+    }
     const next = args[i + 1];
     if (arg === "--session" && next !== undefined) {
       session = next;
@@ -153,7 +175,13 @@ export function parseClaudeOptions(args: string[]): { session?: string; remoteTe
     }
     if (arg !== undefined) rest.push(arg);
   }
-  return { ...(session === undefined ? {} : { session }), ...(remoteTerminal ? { remoteTerminal } : {}), rest };
+  return {
+    ...(session === undefined ? {} : { session }),
+    ...(remoteTerminal ? { remoteTerminal } : {}),
+    ...(detach ? { detach: true as const } : {}),
+    ...(json ? { json: true as const } : {}),
+    rest,
+  };
 }
 
 /**
@@ -193,12 +221,14 @@ export function usage(): string {
     row("claude", "set up Claude Code for Burrow in this folder if needed, then run it in a persistent session"),
     row("", "--remote-terminal: let the owner open this session from the web (off by default; read-only until"),
     row("", "switched, and read-write is a shell as you)"),
+    row("", "--detach [--json]: start (or keep) the session without attaching, never prompting"),
     row("claude new", "force a new session"),
     row("deepseek", "run a DeepSeek Harness agent federated into Burrow"),
     row("hermes", "stamp a Hermes agent root and run its gateway (--stamp-only: JSON contract)"),
     row("", "--remote-terminal: as for claude, for the burrow-<name> session (kept across restarts and restore)"),
     row("openclaw", "stamp an OpenClaw agent root and run its gateway (--stamp-only: JSON contract)"),
     row("codex", "run a Codex agent through codex app-server, federated into Burrow, in a persistent session"),
+    row("", "--root DIR --detach [--json]: start (or keep) the session without attaching, never prompting"),
     row("pi", "run the managed openai_compatible agent (pi over RPC) under the agent host: --no-session"),
     row("doctor", "diagnose a broken setup"),
     row("status", "show every agent folder, session state and stamped agents (kind, root, live/stale, last verdict)"),
@@ -209,6 +239,8 @@ export function usage(): string {
     row("restore", "bring recorded agents back up (--adopt, --dry-run, --forget NAME)"),
     row("update", `install the latest ${CLI_NAME} CLI`),
     row("secret", "put|delete --keychain-service S --item NAME: write a keychain item (the value on stdin only)"),
+    row("harness", "which harnesses are installed and logged in (--json [--root DIR]); install claude --yes"),
+    row("login", "run claude's or codex's OWN sign-in (claude|codex [--root DIR] --json --no-browser): NDJSON events"),
     "",
     nextCommand(`${CLI_NAME} init`),
   ].join("\n");
@@ -263,6 +295,8 @@ export async function run(
     return runInitRef(argv.slice(1), liveInitRefDeps(env, wantsWatchdog ? liveSupervisorIo() : undefined));
   }
   if (verb === "secret") return runSecret(argv.slice(1));
+  if (verb === "harness") return runHarness(argv.slice(1), liveHarnessDeps(env));
+  if (verb === "login") return runLogin(argv.slice(1), liveLoginDeps(env));
   if (verb === "init") {
     const { exitCode } = await runInit(liveDeps(ttyPrompter()), parseInitOptions(argv.slice(1)));
     return exitCode;
@@ -271,13 +305,20 @@ export async function run(
     // Everything after the verb is Claude's, verbatim, EXCEPT `--session NAME`
     // before a `--`. That one flag is ours; see parseClaudeOptions.
     const { args } = parse(argv);
-    const { session, rest, remoteTerminal } = parseClaudeOptions(args);
-    return runClaude(await liveClaudeDeps(), {
-      userArgs: rest,
-      remoteTerminal: remoteTerminal === true,
-      force: verb === "claude new",
-      explicitSession: session,
-    });
+    const { session, rest, remoteTerminal, detach, json } = parseClaudeOptions(args);
+    const go = async (emitJson?: (text: string) => void): Promise<number> => {
+      const deps = await liveClaudeDeps(env, ttyPrompter(), { json: json === true });
+      return runClaude(emitJson === undefined ? deps : { ...deps, emitJson }, {
+        userArgs: rest,
+        remoteTerminal: remoteTerminal === true,
+        force: verb === "claude new",
+        explicitSession: session,
+        detach: detach === true,
+        json: json === true,
+      });
+    };
+    // `--detach --json`: ONE document on stdout, whatever a writer prints.
+    return json === true ? divertStdout(async (io) => go(io.stdout)) : go();
   }
   if (verb === "deepseek") {
     // Ours: `--root DIR` before a `--`. Everything else reaches dsh verbatim.
@@ -297,6 +338,10 @@ export async function run(
   if (verb === "codex") {
     // Ours entirely: --root, --no-session, --approvals, --sandbox, --codex-home, --codex.
     const { args } = parse(argv);
+    // `--detach --json`: ONE document on stdout, whatever a writer prints.
+    if (args.includes("--detach") && args.includes("--json")) {
+      return divertStdout(async (io) => runCodex(args, { ...liveCodexDeps(), emitJson: io.stdout }));
+    }
     return runCodex(args, liveCodexDeps());
   }
   if (verb === "pi") {

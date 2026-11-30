@@ -10,6 +10,62 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.25.0
+
+**The desktop app contract.** The Burrow desktop app drives the CLI with no
+terminal. The verbs it runs were written on an unmerged 0.8.0 branch and never
+reached main; they are now ported onto main's per-folder store, pane-status and
+launch record, under `burrow` names. Each prints one JSON document (or NDJSON
+for `login`) on stdout, human lines on stderr, and uses the stamp contract's
+exit codes: 0 ok, 1 failed, 2 refused, 3 blocked on a person.
+
+- **`burrow secret put|delete --keychain-service S --item NAME`.** Writes or
+  deletes one macOS keychain item. The value comes from stdin only; `--value`,
+  `--token`, `--password`, `-w` and positional arguments are refused. The item
+  is labelled `Burrow CLI`. A `security` that hangs is killed after 10 s and
+  reported as a `keychain_unlock` step.
+- **`burrow init --burrow-url URL --runtime-id ID --token-ref REF
+  [--keychain-service S] [--dir PATH] [--install-bun] [--no-supervisor] --json`.**
+  The non-interactive init (`--suite-url` is accepted too). It saves `--dir`'s
+  per-folder record (default: here) and never the machine-wide `config.json`,
+  and it saves nothing until Burrow has accepted the credential. A token an
+  earlier init saved beside the record is blanked. A missing keychain item is a
+  `keychain_item_missing` step that names `burrow secret put`.
+- **The launcher answers machine callers with bun absent.** `--json` and every
+  `secret` call get the `install_bun` document (exit 3) instead of a prompt;
+  `--install-bun` is consent to run the official bun installer first.
+- **`burrow status --json`, additive under `contract_version` 1:**
+  `connection.token_ref`, `connection.token_at_rest`, `watchdog {installed,
+  loaded}`, `agents[].token_at_rest` and `agents[].token_in_child_env`. These
+  are metadata; no token value appears anywhere.
+- **`burrow harness --json [--root DIR]`** lists claude, codex, openclaw, hermes
+  and deepseek: found on the given PATH or only at an official install location
+  (with the exact PATH line), version, logged in, ready, and how to install.
+  **`burrow harness install claude --yes --json`** runs Claude Code's official
+  installer; every other harness gets an `install_harness` step. No package
+  manager is ever run.
+- **`burrow login claude|codex [--root DIR] --json --no-browser`** runs the
+  harness's OWN sign-in and streams NDJSON events (`open_url`, `device_code`,
+  `human_step`, `error`, then `done`). With `--no-browser` Claude's `$BROWSER`
+  is a shim that only records the localhost-callback URL; no browser is opened.
+  burrow never picks a login method and never relays a pasted code.
+- **`burrow claude --detach [--json]` and `burrow codex --root DIR --detach
+  [--json]`** start (or keep) the agent's session without attaching and without
+  prompting, then report `{contract_version, session, state, created, ...,
+  human_steps, error}`. A detached Claude start seeds exactly one key,
+  `hasCompletedOnboarding: true`, before the session is created, and is read as
+  pane-status reads it. No Claude sign-in exits 3 with `claude_login_required`
+  and a `sign_in_claude` step; a Codex with no login exits 3 with
+  `codex_login_required` and the `burrow login codex` step.
+- **A folder connected only by `--token-ref` now starts.** `burrow claude` and
+  `burrow codex` resolve the record's ref (the keychain through
+  `/usr/bin/security`) in memory when no token is saved beside it. Before, such
+  a folder had no token to write into Claude's entries.
+- **One answerer per session.** A launch's dialog poll holds a pid claim file
+  for its window. The watchdog's sweep and `pane-status --answer` skip a claimed
+  session, so a freshly installed watchdog can no longer send a second key onto
+  a dialog the launch is answering. A dead or stale claim lapses.
+
 ## 0.24.0
 
 **New verb: `burrow pi --no-session`, the bridge for the managed

@@ -52,6 +52,12 @@ import { CLAUDE_CODE_URL } from "./doctor.ts";
 import { colorEnabled } from "../ui.ts";
 import { answerLaunchDialogs, liveDialogIo, sessionLogPath, type AnswerResult, type DialogIo } from "../claude_dialogs.ts";
 import { launchRecordPath, writeLaunchRecord, type LaunchRecord } from "../claude_launch.ts";
+import { dialogCaptureArgv } from "../claude_dialogs.ts";
+import { paneStatus, type PaneStatus } from "../claude_login.ts";
+import type { HumanStep } from "../stamp_result.ts";
+import { parseTokenRef, resolveTokenRef, type TokenRef } from "../token_ref.ts";
+import { TOKEN_KEY } from "../secrets.ts";
+import { liveSecurityExec } from "./secret.ts";
 import { authError } from "../claude_login.ts";
 import { isUnattended, seedLogLine, seedOnboarding, type SeedOutcome } from "../claude_onboarding.ts";
 import { claudeJsonPath } from "./init.ts";
@@ -660,6 +666,15 @@ export interface ClaudeDeps {
    */
   writeLaunch?(path: string, record: LaunchRecord): void;
   /**
+   * Resolves a folder record's `tokenRef` to the token, IN MEMORY, when no
+   * token is saved beside the record (a folder connected by
+   * `burrow init --token-ref`, the desktop app's path). Optional: absent, the
+   * live resolver (`/usr/bin/security`, killed if it hangs) is used.
+   */
+  resolveRef?(ref: TokenRef): Promise<string>;
+  /** `--detach --json`: the ONE document on stdout. Absent: `out`. */
+  emitJson?(text: string): void;
+  /**
    * Injected so the settle wait is instant in tests and real on a machine.
    * Optional: a caller that supplies nothing gets the real one.
    */
@@ -696,9 +711,92 @@ export interface ClaudeOptions {
    * Absent or false: nothing of the bridge runs.
    */
   remoteTerminal?: boolean;
+  /**
+   * `--detach`: ensure the session, answer its launch dialogs, record it and
+   * ensure the watchdog, then exit WITHOUT attaching. For a caller with no
+   * terminal (the desktop app). An unattended start: Claude Code's onboarding
+   * mark is seeded (claude_onboarding.ts), and nobody is ever prompted.
+   */
+  detach?: boolean;
+  /** `--detach --json`: print ONE {@link DetachDocument} on stdout. */
+  json?: boolean;
+}
+
+/** The `burrow claude --detach --json` document. Additive-only, like every machine contract here. */
+export interface DetachDocument {
+  contract_version: 1;
+  session: string | null;
+  /** The session's three-way state once the launch settled. */
+  state: SessionState;
+  created: boolean;
+  /** pane-status's state for the pane (claude_login.ts), or null when there is no pane to read. */
+  pane_state: PaneStatus["state"] | null;
+  human_steps: HumanStep[];
+  error: { code: string; message: string } | null;
+}
+
+/** Claude Code's own sign-in command. A person runs it; burrow never handles the credential. */
+export const CLAUDE_SIGN_IN_COMMAND = "claude auth login --claudeai";
+
+/** `--detach`: the session is up, but Claude needs a person to sign in. The stamp contract's "blocked". */
+export const DETACH_BLOCKED_EXIT = 3;
+/** `--detach`: the session is up, but Claude never reached its input box. */
+export const DETACH_NOT_READY_EXIT = 1;
+/** `--detach` with something it cannot honour (-p). */
+export const DETACH_REFUSED_EXIT = 2;
+
+/** The human step for a Claude Code that has no working credentials. */
+export function signInClaudeStep(): HumanStep {
+  return {
+    kind: "sign_in_claude",
+    text:
+      "Claude Code is not signed in. Sign in with Claude Code's own command, then start the agent again. " +
+      "burrow never asks for, sees or relays a Claude sign-in.",
+    command: CLAUDE_SIGN_IN_COMMAND,
+    url: "https://code.claude.com/docs/en/setup",
+  };
 }
 
 export async function runClaude(deps: ClaudeDeps, options: ClaudeOptions): Promise<number> {
+  if (options.detach !== true) return await runClaudeInner(deps, options, () => {});
+  let doc: DetachDocument = {
+    contract_version: 1,
+    session: null,
+    state: "none",
+    created: false,
+    pane_state: null,
+    human_steps: [],
+    error: null,
+  };
+  const code = await runClaudeInner(deps, options, (d) => {
+    doc = { ...doc, ...d };
+  });
+  if (options.json === true) {
+    const text = `${JSON.stringify(doc, null, 2)}\n`;
+    if (deps.emitJson !== undefined) deps.emitJson(text);
+    else deps.out(text.trimEnd());
+  }
+  return code;
+}
+
+async function runClaudeInner(
+  deps: ClaudeDeps,
+  options: ClaudeOptions,
+  report: (d: Partial<DetachDocument>) => void,
+): Promise<number> {
+  const detach = options.detach === true;
+  const fail = (code: number, errCode: string, message: string): number => {
+    deps.err(`${CLI_NAME} claude: ${message}`);
+    report({ error: { code: errCode, message } });
+    return code;
+  };
+  if (detach && isNonInteractive(options.userArgs)) {
+    return fail(DETACH_REFUSED_EXIT, "detach_with_print", "--detach starts a persistent session; it cannot be combined with -p/--print");
+  }
+  // Detached, nobody can answer an install offer: say how, and stop.
+  if (detach && deps.tmux.which(AGENT) === null) {
+    return fail(MISSING_AGENT_EXIT, "claude_not_found", `claude is not on PATH; install it with: ${CLI_NAME} harness install claude --yes`);
+  }
   const state = await readState(deps.statePath);
   if (!state.noticeSeen) {
     for (const line of noticeLines(deps.color)) deps.out(line);
@@ -724,8 +822,9 @@ export async function runClaude(deps: ClaudeDeps, options: ClaudeOptions): Promi
   // work: `suite init` then `suite claude`, or `suite claude` straight away.
   let config = deps.config;
   if (deps.wiring !== undefined) {
-    const wired = await wireClaude(deps, deps.wiring, await wireMode(deps, options));
-    if (typeof wired === "number") return wired;
+    const wiring = detach ? { ...deps.wiring, canPrompt: false } : deps.wiring;
+    const wired = await wireClaude(deps, wiring, await wireMode(deps, options));
+    if (typeof wired === "number") return fail(wired, "wiring_failed", `could not set up Claude Code for Burrow in ${deps.cwd}`);
     config = wired;
   }
 
@@ -773,10 +872,16 @@ export async function runClaude(deps: ClaudeDeps, options: ClaudeOptions): Promi
   if (plan.warning !== undefined) deps.err(plan.warning);
   for (const note of plan.notes) deps.out(note);
 
-  if (plan.direct !== undefined) return deps.exec(plan.direct);
+  if (plan.direct !== undefined) {
+    // No tmux: there is no session to leave behind, so a detached start is impossible.
+    if (detach) return fail(1, "tmux_missing", "--detach needs tmux, which is not on PATH");
+    return deps.exec(plan.direct);
+  }
+  report({ session });
 
   if (plan.kill !== undefined) await deps.tmux.run(plan.kill);
-  if (plan.create !== undefined && isUnattended(deps.env) && deps.seedOnboarding !== undefined) {
+  // A detached start is unattended by definition: nobody will see the first-run screens.
+  if (plan.create !== undefined && (detach || isUnattended(deps.env)) && deps.seedOnboarding !== undefined) {
     // Nobody will see Claude's first-run screens, so mark them done first.
     const claudeJson = claudeJsonPath(deps.env);
     deps.err(seedLogLine(deps.seedOnboarding(claudeJson), claudeJson));
@@ -785,6 +890,7 @@ export async function runClaude(deps: ClaudeDeps, options: ClaudeOptions): Promi
     const created = await deps.tmux.run(plan.create);
     if (created.exitCode !== 0) {
       deps.err(`tmux could not create ${session}: ${created.stderr.trim()}`);
+      report({ error: { code: "tmux_create_failed", message: `tmux could not create ${session}` } });
       return created.exitCode;
     }
 
@@ -840,8 +946,10 @@ export async function runClaude(deps: ClaudeDeps, options: ClaudeOptions): Promi
           `  every new pane inherits it. \`tmux kill-server\` fixes that, and kills every session on this box.`,
         ].join("\n"),
       );
+      report({ state, error: { code: "session_died", message: `${session} was created and exited immediately` } });
       return SESSION_DIED_EXIT;
     }
+    report({ created: true });
     if (plan.created !== undefined) deps.out(plan.created);
     // Record for restore-on-boot. A by-product of launching, never a list the
     // operator maintains — a hand-curated roster is wrong exactly when needed.
@@ -956,6 +1064,8 @@ export async function runClaude(deps: ClaudeDeps, options: ClaudeOptions): Promi
     return code;
   };
 
+  if (detach) return await finishDetached(deps, session, answering === null ? null : finish(0).then(() => answering!), report);
+
   const enter = plan.enter;
   if (enter === undefined) return finish(0);
   if (enter.kind === "refuse") {
@@ -963,6 +1073,41 @@ export async function runClaude(deps: ClaudeDeps, options: ClaudeOptions): Promi
     return finish(NESTED_REFUSAL_EXIT);
   }
   return finish(await deps.exec(enter.argv));
+}
+
+/** After a detached start's launch dialogs: one read of the pane, as pane-status would read it. */
+async function finishDetached(
+  deps: ClaudeDeps,
+  session: string,
+  answering: Promise<AnswerResult> | null,
+  report: (d: Partial<DetachDocument>) => void,
+): Promise<number> {
+  const result = answering === null ? null : await answering;
+  const sessionState = await detectState(session, deps.tmux);
+  const cap = await deps.tmux.run(dialogCaptureArgv(session, resolveTmux(deps.tmux.which)));
+  const home = deps.env.HOME ?? "";
+  const status = paneStatus(session, cap.exitCode === 0 ? cap.stdout : null, { cwd: deps.cwd, home, apiKey: deps.env.ANTHROPIC_API_KEY }, new Date(), null);
+  report({ state: sessionState, pane_state: status.state === "gone" ? null : status.state });
+  deps.err(`${CLI_NAME}: ${session} is running detached; attach with \`${CLI_NAME} claude\` in ${deps.cwd}`);
+  if (status.state === "needs_login") {
+    const message = `Claude Code is running but not signed in; a person signs in with \`${CLAUDE_SIGN_IN_COMMAND}\``;
+    deps.err(`${CLI_NAME} claude: ${message}`);
+    report({ error: { code: "claude_login_required", message }, human_steps: [signInClaudeStep()] });
+    return DETACH_BLOCKED_EXIT;
+  }
+  if (sessionState !== "live" || status.state === "gone") {
+    const message = `${session} is not running`;
+    deps.err(`${CLI_NAME} claude: ${message}`);
+    report({ error: { code: "session_died", message } });
+    return SESSION_DIED_EXIT;
+  }
+  if (result?.outcome === "timeout" || (status.state !== "ready" && result !== null)) {
+    const message = `Claude Code did not reach its input box (${status.state}); see ${sessionLogPath(home, session)}`;
+    deps.err(`${CLI_NAME} claude: ${message}`);
+    report({ error: { code: "claude_not_ready", message } });
+    return DETACH_NOT_READY_EXIT;
+  }
+  return 0;
 }
 
 /**
@@ -1021,7 +1166,12 @@ export interface WiringIo {
  * Returns the connection to launch with, or an exit code to stop with. All
  * output goes to stderr, so a `-p` caller's captured stdout stays Claude's.
  */
-export type WireDeps = Pick<ClaudeDeps, "env" | "cwd" | "prompter" | "store" | "err" | "config">;
+export type WireDeps = Pick<ClaudeDeps, "env" | "cwd" | "prompter" | "store" | "err" | "config" | "resolveRef">;
+
+/** The live ref resolver: `/usr/bin/security`, killed if it hangs (secret.ts). */
+export function liveResolveRef(ref: TokenRef): Promise<string> {
+  return resolveTokenRef(ref, { exec: (bin, args) => liveSecurityExec(bin, args) });
+}
 
 export async function wireClaude(deps: WireDeps, wiring: WiringIo, mode: WireMode = "start"): Promise<SuiteConfig | number> {
   const io = { env: deps.env, prompter: deps.prompter, store: deps.store, out: deps.err };
@@ -1079,7 +1229,13 @@ export async function wireClaude(deps: WireDeps, wiring: WiringIo, mode: WireMod
       // (a)
       config = agentConfig(deps.env, found.record);
       dir = found.record.dir;
-      loadSavedSecrets(deps.env, dir, config, deps.store);
+      if (!loadSavedSecrets(deps.env, dir, config, deps.store) && config.tokenRef !== undefined) {
+        // Connected by reference (`burrow init --token-ref`): resolve the ref
+        // IN MEMORY. The value goes into the store, which redacts it from every
+        // argv and line; it is never printed.
+        const ref = parseTokenRef(config.tokenRef, config.keychainService !== undefined ? { keychainService: config.keychainService } : {});
+        deps.store.set(TOKEN_KEY, await (deps.resolveRef ?? liveResolveRef)(ref));
+      }
     } else {
       const entries = localEntries(deps.env, deps.cwd);
       if (entries === null || serverEntry(entries, CHANNEL_SERVER) !== undefined || serverEntry(entries, TOOLS_SERVER) !== undefined) {
@@ -1168,6 +1324,7 @@ export function restoreWirer(
 export async function liveClaudeDeps(
   env: Record<string, string | undefined> = process.env,
   prompter: Prompter = ttyPrompter(),
+  mode: { json?: boolean } = {},
 ): Promise<ClaudeDeps> {
   // Session naming: the machine's sessionNaming, this folder's runtime id.
   const config = agentConfigFor(env, process.cwd());
@@ -1195,8 +1352,10 @@ export async function liveClaudeDeps(
     config,
     statePath: statePath(env),
     color: colorEnabled(env),
-    out: (line) => console.log(line),
+    // Under --detach --json, stdout carries ONE document: every human line goes to stderr.
+    out: mode.json === true ? (line) => console.error(line) : (line) => console.log(line),
     err: (line) => console.error(line),
+    emitJson: (text) => void process.stdout.write(text),
     async exec(argv) {
       const proc = Bun.spawn(argv, {
         env: env as Record<string, string>,

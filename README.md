@@ -817,7 +817,7 @@ stored slot, and neither reads nor prints the value.
 **`contract_version: 1` changes additively only.** A new field may appear. An
 existing field is never renamed, retyped or removed without bumping the version.
 
-## Desktop app contract (`secret`, `init --json`)
+## Desktop app contract (`secret`, `init --json`, `harness`, `login`, `--detach`)
 
 0.24.0 ported the verbs the Burrow desktop app runs from the 0.8.0 desktop
 branch. Each prints **exactly one JSON document** on stdout (indent 2, trailing
@@ -867,6 +867,40 @@ Document: `{contract_version, ok, changed, connection: {suite_url, runtime_id, t
 Each human step is `{kind, text, command, url}`; kinds are `install_bun`,
 `install_tmux`, `keychain_item_missing` (its command is the `burrow secret put`
 that adds the item) and `keychain_unlock`.
+
+### `burrow harness --json [--root DIR]` and `burrow harness install claude --yes --json`
+
+`{contract_version, harnesses: [{kind, found, found_off_path, path, path_line, version, logged_in, suite_ready, install: {mode, command, url}, notes}]}`,
+one row each for `claude`, `codex`, `openclaw`, `hermes` and `deepseek`. Only the
+PATH this process was given is searched; a binary at an official install
+location but not on it is `found_off_path`, with the exact `export PATH=` line.
+Codex's login is checked in `<root>/.codex`. `install claude --yes` runs Claude
+Code's official installer; every other kind exits 3 with an `install_harness`
+step. No package manager is run.
+
+### `burrow login claude|codex [--root DIR] --json --no-browser`
+
+Runs the harness's own sign-in and prints NDJSON events: `open_url`,
+`device_code` (Codex), `human_step` (`complete_login_in_terminal`), `error`, and
+always `done {logged_in}` last. With `--no-browser`, Claude's `$BROWSER` is a
+shim that only records the localhost-callback URL, which is emitted as
+`open_url`; nothing opens a browser. burrow never chooses a login method and
+never relays a pasted code. Exit: 0 logged in, 1 failed, 2 usage, 3 finish in a
+terminal, 4 harness not installed.
+
+### `burrow claude --detach [--json]` and `burrow codex --root DIR --detach [--json]`
+
+Start (or keep) the agent's session and return without attaching or prompting.
+`{contract_version, session, state, created, pane_state, human_steps, error}`
+(Codex: no `pane_state`). A detached Claude start seeds exactly
+`hasCompletedOnboarding: true` into Claude Code's config before creating the
+session, answers the known launch dialogs, then reads the pane as
+`pane-status` does. No Claude sign-in exits 3 with `claude_login_required` and a
+`sign_in_claude` step (`claude auth login --claudeai`, run by a person). No Codex
+login exits 3 with `codex_login_required` and a `burrow login codex` step. A
+folder connected only by `--token-ref` is started by resolving the ref in
+memory. A launch's dialog poll claims its session, and the watchdog never
+answers a claimed one.
 
 ## Five decisions, stated rather than guessed
 
