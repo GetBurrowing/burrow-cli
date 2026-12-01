@@ -15,6 +15,7 @@ import { row, nextCommand } from "./ui.ts";
 import { liveDeps, runInit } from "./commands/init.ts";
 import { isNonInteractiveInit, liveInitRefDeps, runInitRef } from "./commands/init_ref.ts";
 import { runSecret } from "./commands/secret.ts";
+import { liveConsentDeps, runConsent } from "./commands/consent.ts";
 import { liveHarnessDeps, runHarness } from "./commands/harness.ts";
 import { liveLoginDeps, runLogin } from "./commands/login.ts";
 import { liveClaudeDeps, restoreWirer, runClaude } from "./commands/claude.ts";
@@ -92,7 +93,8 @@ export type Verb =
   | "pane-status"
   | "secret"
   | "harness"
-  | "login";
+  | "login"
+  | "consent";
 
 export interface Dispatch {
   verb: Verb | null;
@@ -100,7 +102,7 @@ export interface Dispatch {
   args: string[];
 }
 
-const VERBS = new Set(["init", "claude", "deepseek", "hermes", "openclaw", "codex", "pi", "doctor", "status", "update", "watch", "restore", "pane-status", "config-access", "secret", "harness", "login"]);
+const VERBS = new Set(["init", "claude", "deepseek", "hermes", "openclaw", "codex", "pi", "doctor", "status", "update", "watch", "restore", "pane-status", "config-access", "secret", "harness", "login", "consent"]);
 
 /**
  * Pure: map argv to a verb plus untouched passthrough arguments.
@@ -138,6 +140,7 @@ export function parseClaudeOptions(args: string[]): {
   remoteTerminal?: boolean;
   detach?: true;
   json?: true;
+  acceptLaunchWarnings?: true;
   rest: string[];
 } {
   const rest: string[] = [];
@@ -150,6 +153,7 @@ export function parseClaudeOptions(args: string[]): {
   const head = terminator === -1 ? args : args.slice(0, terminator);
   const detach = head.includes("--detach");
   let json = false;
+  let acceptLaunchWarnings = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === "--") {
@@ -163,6 +167,12 @@ export function parseClaudeOptions(args: string[]): {
       continue;
     }
     if (arg === "--detach") continue;
+    // The person's consent to the launch warnings (launch_consent.ts). Ours,
+    // never Claude's.
+    if (arg === "--accept-launch-warnings") {
+      acceptLaunchWarnings = true;
+      continue;
+    }
     if (arg === "--json" && detach) {
       json = true;
       continue;
@@ -179,6 +189,7 @@ export function parseClaudeOptions(args: string[]): {
     ...(session === undefined ? {} : { session }),
     ...(remoteTerminal ? { remoteTerminal } : {}),
     ...(detach ? { detach: true as const } : {}),
+    ...(acceptLaunchWarnings ? { acceptLaunchWarnings: true as const } : {}),
     ...(json ? { json: true as const } : {}),
     rest,
   };
@@ -222,6 +233,7 @@ export function usage(): string {
     row("", "--remote-terminal: let the owner open this session from the web (off by default; read-only until"),
     row("", "switched, and read-write is a shell as you)"),
     row("", "--detach [--json]: start (or keep) the session without attaching, never prompting"),
+    row("", "--accept-launch-warnings: with --detach, answer Claude Code's bypass and dev-channels screens (the person agreed)"),
     row("claude new", "force a new session"),
     row("deepseek", "run a DeepSeek Harness agent federated into Burrow"),
     row("hermes", "stamp a Hermes agent root and run its gateway (--stamp-only: JSON contract)"),
@@ -241,6 +253,7 @@ export function usage(): string {
     row("secret", "put|delete --keychain-service S --item NAME: write a keychain item (the value on stdin only)"),
     row("harness", "which harnesses are installed and logged in (--json [--root DIR]); install claude --yes"),
     row("login", "run claude's or codex's OWN sign-in (claude|codex [--root DIR] --json --no-browser): NDJSON events"),
+    row("consent", "show or record consent to Claude Code's launch warnings ([--root DIR] [--grant|--withhold] [--json])"),
     "",
     nextCommand(`${CLI_NAME} init`),
   ].join("\n");
@@ -295,6 +308,7 @@ export async function run(
     return runInitRef(argv.slice(1), liveInitRefDeps(env, wantsWatchdog ? liveSupervisorIo() : undefined));
   }
   if (verb === "secret") return runSecret(argv.slice(1));
+  if (verb === "consent") return runConsent(argv.slice(1), liveConsentDeps(env));
   if (verb === "harness") return runHarness(argv.slice(1), liveHarnessDeps(env));
   if (verb === "login") return runLogin(argv.slice(1), liveLoginDeps(env));
   if (verb === "init") {
@@ -305,7 +319,7 @@ export async function run(
     // Everything after the verb is Claude's, verbatim, EXCEPT `--session NAME`
     // before a `--`. That one flag is ours; see parseClaudeOptions.
     const { args } = parse(argv);
-    const { session, rest, remoteTerminal, detach, json } = parseClaudeOptions(args);
+    const { session, rest, remoteTerminal, detach, json, acceptLaunchWarnings } = parseClaudeOptions(args);
     const go = async (emitJson?: (text: string) => void): Promise<number> => {
       const deps = await liveClaudeDeps(env, ttyPrompter(), { json: json === true });
       return runClaude(emitJson === undefined ? deps : { ...deps, emitJson }, {
@@ -315,6 +329,7 @@ export async function run(
         explicitSession: session,
         detach: detach === true,
         json: json === true,
+        acceptLaunchWarnings: acceptLaunchWarnings === true,
       });
     };
     // `--detach --json`: ONE document on stdout, whatever a writer prints.

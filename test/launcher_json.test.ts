@@ -110,6 +110,24 @@ describe("launcher, bun absent, machine caller", () => {
     expect(doc.human_steps[1]?.command.length).toBeGreaterThan(0);
   });
 
+  test("STATUS BEFORE BUN: `status --json` is a status-shaped document (no connection, no agents), bun_missing, exit 3", () => {
+    // Decided in 01a22e1d stage 6: before the first Connect there is nothing
+    // connected or running, and that is what the document says. On wind the
+    // init-shaped answer read as "unexpected document shape" in the app.
+    const b = box({ tmux: true });
+    const r = run(b, ["status", "--json"]);
+    expect(r.status).toBe(3);
+    expect(r.stderr).toBe("");
+    const doc = JSON.parse(r.stdout) as Record<string, any>;
+    expect(Object.keys(doc)).toEqual(["contract_version", "suite_version", "connection", "legacy_connection", "watchdog", "agents", "human_steps", "error"]);
+    expect(doc).toMatchObject({ contract_version: 1, connection: null, legacy_connection: null, agents: [] });
+    expect(doc.error).toEqual({ code: "bun_missing", message: "bun is not installed or not on PATH" });
+    expect(doc.human_steps.map((s: { kind: string }) => s.kind)).toEqual(["install_bun"]);
+    // Positive control: any other --json verb still gets the init shape.
+    const other = JSON.parse(run(b, ["harness", "--json"]).stdout) as Record<string, unknown>;
+    expect(Object.keys(other)).toEqual([...INIT_RESULT_FIELDS]);
+  });
+
   test("`secret` is always a machine verb: a document, not a 127", () => {
     const b = box({ tmux: true });
     const r = run(b, ["secret", "put", "--keychain-service", "s", "--item", "i"], "value-not-read\n");

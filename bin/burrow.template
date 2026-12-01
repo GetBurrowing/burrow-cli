@@ -155,6 +155,39 @@ EOF_JSON
 	exit 3
 }
 
+# `burrow status --json` with bun absent: nothing can be connected or running
+# on this machine yet (the CLI itself cannot run), so the answer is the STATUS
+# contract's own shape, not the init document: no connection, no agents, plus
+# the bun_missing error and its step, exit 3. A caller reading status (the
+# desktop app, before its first Connect) gets a document it can show as "not
+# connected yet" instead of an unreadable one. Field order is
+# src/commands/status.ts renderStatusDocument, with the two additive fields.
+emit_status_bun_missing() {
+	cat <<EOF_JSON
+{
+  "contract_version": 1,
+  "suite_version": null,
+  "connection": null,
+  "legacy_connection": null,
+  "watchdog": null,
+  "agents": [],
+  "human_steps": [
+    {
+      "kind": "install_bun",
+      "text": "bun is not installed. The burrow CLI runs on bun. Connecting this Mac installs it.",
+      "command": "$BUN_INSTALL_COMMAND",
+      "url": "$BUN_INSTALL_URL"
+    }
+  ],
+  "error": {
+    "code": "bun_missing",
+    "message": "bun is not installed or not on PATH"
+  }
+}
+EOF_JSON
+	exit 3
+}
+
 bootstrap_bun() {
 	if [ "$BURROW_INSTALL_BUN" -eq 1 ]; then
 		# Consent was given on the command line. No prompt, no /dev/tty.
@@ -232,6 +265,8 @@ fi
 if ! command -v bun >/dev/null 2>&1; then
 	if [ "$BURROW_INSTALL_BUN" -eq 1 ]; then
 		bootstrap_bun
+	elif [ "$BURROW_JSON" -eq 1 ] && [ "${1:-}" = status ]; then
+		emit_status_bun_missing
 	elif [ "$BURROW_JSON" -eq 1 ]; then
 		emit_bun_missing
 	fi

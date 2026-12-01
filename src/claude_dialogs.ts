@@ -40,6 +40,7 @@ import { dirname } from "node:path";
 import { stateEntry } from "./paths.ts";
 import { TMUX, type TmuxDeps } from "./tmux.ts";
 import { resolveTmux } from "./halt.ts";
+import { consentPath, needsConsent, readConsent, type LaunchConsent } from "./launch_consent.ts";
 
 /** The last line of every dialog this module answers. */
 export const DIALOG_FOOTER = "Enter to confirm · Esc to cancel";
@@ -75,6 +76,13 @@ export interface DialogContext {
    * logged, never written anywhere: it is only compared.
    */
   apiKey?: string;
+  /**
+   * The person's recorded consent to the launch warnings that accept a risk
+   * for them (bypass-permissions, dev-channels; launch_consent.ts). Only
+   * `withheld` stops them being answered; null (no record: a session from
+   * before this rule) and `granted` answer them as before.
+   */
+  consent?: LaunchConsent | null;
 }
 
 /**
@@ -131,6 +139,9 @@ function folderMatches(shown: string, ctx: DialogContext): boolean {
  *  - bypass-permissions: as trust-folder. `suite claude` already chose
  *    `--dangerously-skip-permissions` and says so once per machine; this
  *    accepts the consequence of that choice, it does not make it.
+ *    ONLY WITH THE PERSON'S CONSENT, like dev-channels: a session whose
+ *    consent is recorded as withheld (launch_consent.ts) gets no key on
+ *    either screen, from any answerer.
  *  - mcp-server: "Continue without using this MCP server", the default, and
  *    only when the cursor is on it. Approving an unknown project MCP server is
  *    a grant, so it is never sent; continuing without it grants nothing.
@@ -228,8 +239,12 @@ const RULE = /^─{10,}$/;
 
 export type DialogStep =
   | { kind: "answer"; dialog: DialogName; keys: string[] }
-  /** A known dialog in a state we will not act on (cursor elsewhere, or a placeholder that did not check out). */
-  | { kind: "hold"; dialog: DialogName; reason: string }
+  /**
+   * A known dialog in a state we will not act on (cursor elsewhere, or a
+   * placeholder that did not check out). `consent`: it is one of the launch
+   * warnings and the person's consent is withheld, so it waits for them.
+   */
+  | { kind: "hold"; dialog: DialogName; reason: string; consent?: true }
   /** Something with the dialog footer that is not one of ours. */
   | { kind: "unknown"; title: string }
   /** Claude's input box is up: there is nothing left to answer. */
@@ -296,6 +311,10 @@ export function classifyPane(pane: string, ctx: DialogContext = {}): DialogStep 
     }
     if (!spec.check({ ...m.groups }, ctx)) {
       return { kind: "hold", dialog: spec.name, reason: "names something other than this launch" };
+    }
+    // MUTATION-ANCHOR launch-consent
+    if (needsConsent(spec.name) && ctx.consent === "withheld") {
+      return { kind: "hold", dialog: spec.name, reason: "the person has not consented to it", consent: true };
     }
     const keys = spec.keys(cursor);
     if (keys === null) return { kind: "hold", dialog: spec.name, reason: `cursor is on "${cursor}"` };
@@ -445,6 +464,11 @@ export interface DialogIo {
   claim?(session: string): void;
   release?(session: string): void;
   isClaimed?(session: string): boolean;
+  /**
+   * The session's recorded consent (launch_consent.ts), read on every look so
+   * a revoke takes effect at the next sweep. Absent (most tests): null.
+   */
+  consent?(session: string): LaunchConsent | null;
 }
 
 export interface AnswerOptions {
@@ -453,6 +477,8 @@ export interface AnswerOptions {
   home?: string;
   /** See `DialogContext.apiKey`. */
   apiKey?: string;
+  /** See `DialogContext.consent`. Absent: the session's record through `DialogIo.consent`. */
+  consent?: LaunchConsent | null;
   windowMs?: number;
   pollMs?: number;
 }
@@ -463,8 +489,15 @@ export interface Answer {
 }
 
 export interface AnswerResult {
-  outcome: "ready" | "timeout" | "gone";
+  /**
+   * `needs_consent`: a launch warning is on screen and the person's consent
+   * is withheld. Nothing was sent to it, and the poll stops at once rather
+   * than waiting out its window: only the person can move it on.
+   */
+  outcome: "ready" | "timeout" | "gone" | "needs_consent";
   answered: Answer[];
+  /** For `needs_consent`: the screen that waits for the person. */
+  waiting_on?: DialogName;
   /** For `ready`: the frame on which the input box was seen. */
   pane?: string;
 }
@@ -503,7 +536,7 @@ async function pollLaunchDialogs(io: DialogIo, opts: AnswerOptions): Promise<Ans
   const tmux = resolveTmux(io.tmux.which);
   const windowMs = opts.windowMs ?? DIALOG_WINDOW_MS;
   const pollMs = opts.pollMs ?? DIALOG_POLL_MS;
-  const ctx: DialogContext = { cwd: opts.cwd, home: opts.home, apiKey: opts.apiKey };
+  const ctx: DialogContext = { cwd: opts.cwd, home: opts.home, apiKey: opts.apiKey, consent: consentFor(io, opts) };
   const deadline = io.now() + windowMs;
   const answered: Answer[] = [];
   let lastSent: { pane: string; at: number } | null = null;
@@ -531,6 +564,9 @@ async function pollLaunchDialogs(io: DialogIo, opts: AnswerOptions): Promise<Ans
         io.log(opts.session, `launch dialogs: answered ${step.dialog} with ${step.keys.join(" ")}`);
         lastSent = { pane: cap.stdout, at: io.now() };
       }
+    } else if (step.kind === "hold" && step.consent === true) {
+      io.log(opts.session, `launch dialogs: NOT answering ${step.dialog}: ${step.reason}; it waits for the person`);
+      return { outcome: "needs_consent", answered, waiting_on: step.dialog, pane: cap.stdout };
     } else if (step.kind === "unknown" || step.kind === "hold") {
       const what = step.kind === "unknown" ? `unrecognised dialog "${step.title}"` : `${step.dialog}: ${step.reason}`;
       if (!reported.has(what)) {
@@ -551,6 +587,12 @@ async function pollLaunchDialogs(io: DialogIo, opts: AnswerOptions): Promise<Ans
   }
 }
 
+/** The consent the answer is held to: the caller's, else the session's record, else none recorded. */
+function consentFor(io: DialogIo, opts: AnswerOptions): LaunchConsent | null {
+  if (opts.consent !== undefined) return opts.consent;
+  return io.consent?.(opts.session) ?? null;
+}
+
 /**
  * One look, one answer at most. For the watchdog's sweep, which comes round
  * again a minute later anyway — so it never needs to wait for a redraw.
@@ -561,7 +603,7 @@ export async function answerOnce(io: DialogIo, opts: AnswerOptions): Promise<Ans
   const tmux = resolveTmux(io.tmux.which);
   const cap = await io.tmux.run(dialogCaptureArgv(opts.session, tmux));
   if (cap.exitCode !== 0) return null;
-  const step = classifyPane(cap.stdout, { cwd: opts.cwd, home: opts.home, apiKey: opts.apiKey });
+  const step = classifyPane(cap.stdout, { cwd: opts.cwd, home: opts.home, apiKey: opts.apiKey, consent: consentFor(io, opts) });
   if (step.kind !== "answer") return null;
   await io.tmux.run(dialogKeysArgv(opts.session, step.keys, tmux));
   io.log(opts.session, `launch dialogs: answered ${step.dialog} with ${step.keys.join(" ")} (watchdog)`);
@@ -666,5 +708,6 @@ export function liveDialogIo(tmux: TmuxDeps, home: string, echo: (line: string) 
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     log: sessionLogger(home, echo),
     ...fileClaims(home),
+    consent: (session) => readConsent(consentPath(home, session)),
   };
 }

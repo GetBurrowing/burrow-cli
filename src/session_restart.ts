@@ -36,7 +36,8 @@ import { resolveTmux } from "./halt.ts";
 import type { RosterEntry } from "./roster.ts";
 import { liveTmuxDeps, type RunResult } from "./tmux.ts";
 
-export type RestartOutcome = "ready" | "timeout" | "gone";
+/** `needs_consent`: a launch warning waits for the person (launch_consent.ts). */
+export type RestartOutcome = "ready" | "timeout" | "gone" | "needs_consent";
 
 export interface RestartTmux {
   run(argv: string[]): Promise<RunResult>;

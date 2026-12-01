@@ -891,8 +891,8 @@ terminal, 4 harness not installed.
 ### `burrow claude --detach [--json]` and `burrow codex --root DIR --detach [--json]`
 
 Start (or keep) the agent's session and return without attaching or prompting.
-`{contract_version, session, state, created, pane_state, human_steps, error}`
-(Codex: no `pane_state`). A detached Claude start seeds exactly
+`{contract_version, session, state, created, pane_state, waiting_on, human_steps, error}`
+(Codex: no `pane_state` or `waiting_on`). A detached Claude start seeds exactly
 `hasCompletedOnboarding: true` into Claude Code's config before creating the
 session, answers the known launch dialogs, then reads the pane as
 `pane-status` does. No Claude sign-in exits 3 with `claude_login_required` and a
@@ -901,6 +901,23 @@ login exits 3 with `codex_login_required` and a `burrow login codex` step. A
 folder connected only by `--token-ref` is started by resolving the ref in
 memory. A launch's dialog poll claims its session, and the watchdog never
 answers a claimed one.
+
+**Consent to the launch warnings.** Claude Code's Bypass Permissions warning
+and its development-channels warning accept a risk for the person, so they are
+answered only for a session whose consent is recorded as granted
+(`src/launch_consent.ts`). A detached start records granted only with
+`--accept-launch-warnings`; without it the start stops at the screen, sends no
+key, and exits 3 with `claude_first_run_question` and `waiting_on` (e.g.
+`bypass-permissions`). The watchdog, `restore` and a restart read the same
+record, so a withheld session is never answered behind the person's back.
+`burrow consent [--root DIR] [--grant | --withhold] [--json]` shows or records
+it. A start is idempotent: a live or parked session for the folder is reused
+(its screens answered or reported), and a same-name session with no Claude Code
+in it is replaced once, on purpose.
+
+**`status --json` before bun.** With bun absent, `status --json` answers with
+the status shape (`connection: null`, `agents: []`) plus `error: bun_missing`
+and the `install_bun` step, exit 3: nothing is connected or running yet.
 
 ## Five decisions, stated rather than guessed
 

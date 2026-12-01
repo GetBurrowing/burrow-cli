@@ -189,12 +189,13 @@ function channelEntry(bx: Box): { env?: Record<string, string> } | undefined {
 /* ------------------------------------------------------------------------- */
 
 describe("burrow claude --detach --json", () => {
-  test("the documented document: session, state, created, pane_state, human_steps, error; never attaches", async () => {
+  test("the documented document: session, state, created, pane_state, waiting_on, human_steps, error; never attaches", async () => {
     const bx = box();
     const r = await detach(bx, { pane: () => READY, wired: false });
     expect(r.code).toBe(0);
-    expect(Object.keys(r.doc)).toEqual(["contract_version", "session", "state", "created", "pane_state", "human_steps", "error"]);
-    expect(r.doc).toMatchObject({ contract_version: 1, state: "live", created: true, pane_state: "ready", human_steps: [], error: null });
+    // waiting_on: additive in 01a22e1d stage 6 (the first-run question a start waits on).
+    expect(Object.keys(r.doc)).toEqual(["contract_version", "session", "state", "created", "pane_state", "waiting_on", "human_steps", "error"]);
+    expect(r.doc).toMatchObject({ contract_version: 1, state: "live", created: true, pane_state: "ready", waiting_on: null, human_steps: [], error: null });
     expect(r.doc.session).toBe(r.tmux.created());
     expect(r.tmux.calls.some((c) => c[1] === "attach-session" || c[1] === "switch-client")).toBe(false);
   });

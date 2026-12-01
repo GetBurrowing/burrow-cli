@@ -12,6 +12,39 @@ behaviour anyone was relying on.
 
 ## 0.25.0
 
+**Consent before the launch warnings, and an idempotent detached start.** A
+first run of the desktop app on a fresh Mac (2026-12-01) found the CLI
+answering Claude Code's Bypass Permissions warning by itself, after the app had
+already reported the start as failed, and a Retry that failed with "tmux could
+not create" for a session that existed.
+
+- **Claude Code's two risk-accepting launch warnings need the person's
+  consent.** The Bypass Permissions warning and the development-channels
+  warning are answered only for a session whose consent is recorded as granted
+  (`<state>/burrow/sessions/<session>.consent.json`, read by the launch poll,
+  the watchdog, `restore` and a restart alike). A terminal `burrow claude`
+  records granted; `burrow claude --detach` records granted only with
+  `--accept-launch-warnings` (the desktop app passes it only after the person
+  agreed in the app), and otherwise stops at the screen, sends nothing, and
+  exits 3 with `claude_first_run_question`, `waiting_on` naming the screen and a
+  `consent_launch_warnings` step. Sessions from before this release (no
+  record) are answered as before. `burrow consent [--root DIR] [--grant |
+  --withhold] [--json]` shows or records it; the app's revoke is `--withhold`.
+  Claude Code's approved `--channels` path does not remove the
+  development-channels warning for burrow-channel: it registers only
+  allowlisted channel plugins, and burrow-channel is a local `server:` entry.
+- **A detached start is idempotent.** It answers (or reports) the screens on a
+  session it reuses, so a start on a session parked at a first-run question no
+  longer reports success. A session tmux has, whose agent the process list did
+  not show, is reused when its pane shows Claude Code, and is no longer
+  reported as "created and exited immediately". A same-name session with no
+  Claude Code in it is replaced once, on purpose, instead of failing with
+  "tmux could not create". `--detach --json` gains `waiting_on` (additive).
+- **`status --json` before bun is a status document.** With bun absent the
+  launcher answers `status --json` with the status shape (no connection, no
+  agents) plus `error: bun_missing` and the `install_bun` step, exit 3, rather
+  than the init document a reader of status cannot decode.
+
 **The desktop app contract.** The Burrow desktop app drives the CLI with no
 terminal. The verbs it runs were written on an unmerged 0.8.0 branch and never
 reached main; they are now ported onto main's per-folder store, pane-status and
