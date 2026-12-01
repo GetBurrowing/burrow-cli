@@ -9,6 +9,7 @@
  *   listModels: { exitCode, stdout, stderr }   for `--list-models`
  *                                               (default: list the models.json ids, exit 0)
  *   turn: "model" | "reply_tool" | "mcp"        what each prompt does (default "model")
+ *   stderrOnTurn: string                        written to stderr on every prompt (a leaky engine)
  *
  *   model       POST <models.json baseUrl>/chat/completions, as pi does; the
  *               answer's content is the final text. A non-2xx or a failed
@@ -118,7 +119,10 @@ process.stdin.on("data", async (chunk) => {
     if (cmd.type !== "prompt") continue;
     out({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } });
     out({ type: "agent_start" });
-    const kind = loadScript().turn ?? "model";
+    const now = loadScript();
+    // A leaky engine: whatever the script plants goes to stderr on every turn.
+    if (now.stderrOnTurn) process.stderr.write(`${now.stderrOnTurn}\n`);
+    const kind = now.turn ?? "model";
     if (kind === "reply_tool") await replyToolTurn();
     else if (kind === "mcp") await mcpTurn();
     else await modelTurn();

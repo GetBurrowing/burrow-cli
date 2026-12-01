@@ -289,7 +289,8 @@ describe("requirement 5: the config is checked before boot and its output redact
 
 describe("a real run: bridge, shim and a scripted engine", () => {
   test("requirements 6 and 7: one turn answered; the engine saw neither secret nor the inherited URL; the MCP went to the config's URL", async () => {
-    const r = (await rig({ turn: "model" })) as Rig & { ports: number[] };
+    const leaked = `sk-${canary("leak").slice(-30)}`;
+    const r = (await rig({ turn: "model", stderrOnTurn: `debug: header Authorization: Bearer ${leaked} apiKey: ${leaked}` })) as Rig & { ports: number[] };
     const running = runPi(args(r), r.deps);
     await until(() => FakeSocket.last !== null && FakeSocket.last.topic !== "" && r.bridge() !== null);
     const sock = FakeSocket.last!;
@@ -332,6 +333,10 @@ describe("a real run: bridge, shim and a scripted engine", () => {
     expect(JSON.parse(seen.at(-1)!.mcp).mcpServers.burrow.url).toBe(`http://127.0.0.1:${r.ports[1]}/mcp`);
     expect(scanText("log", r.err.join(""), r.token)).toEqual([]);
     expect(scanText("log", r.err.join(""), r.key)).toEqual([]);
+    // Requirement 5 at run time: the engine's own stderr is redacted before it is logged.
+    await until(() => r.err.join("").includes("engine: debug: header"));
+    expect(scanText("log", r.err.join(""), leaked)).toEqual([]);
+    expect(r.err.join("")).toContain("engine: debug: header Authorization: Bearer [REDACTED]");
 
     r.proc()!.kill();
     expect(await running).toBe(1);
