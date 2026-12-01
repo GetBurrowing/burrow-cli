@@ -1,0 +1,370 @@
+/**
+ * `burrow pi --no-session` end to end (src/commands/pi.ts): options, the
+ * clean engine env (requirement 6), credentials outside the engine
+ * (requirement 7), the config check with redacted output (requirement 5), and
+ * a REAL run: the bridge spawns `burrow pi --engine-exec` (the real loopback
+ * shim) which spawns a scripted fake pi (test/fixtures/fake_pi.ts) that calls
+ * the model and the MCP through the shim. Upstreams are an injected fetch and
+ * the runtime socket is a fake, so nothing leaves the machine.
+ */
+import { afterAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { writeAgentConnection } from "../src/agent_connections.ts";
+import type { SocketLike } from "../src/codex/phoenix.ts";
+import {
+  AGENT_DIR,
+  assertEngineHoldsNoSecret,
+  CONFIG_INVALID_EXIT,
+  DEFAULT_TOOLS,
+  ENGINE_ENV_ALLOWED,
+  engineArgv,
+  engineEnv,
+  KEY_ENV,
+  livePiDeps,
+  mcpJson,
+  modelsJson,
+  parsePiOptions,
+  runPi,
+  statusPath,
+  type EngineProcess,
+  type PiDeps,
+} from "../src/commands/pi.ts";
+import { UNREACHABLE_REPLY, type PiBridge } from "../src/pi/bridge.ts";
+import type { FetchLike } from "../src/pi/proxy.ts";
+import { canary, scanText, scanTree } from "./leak-scan.ts";
+
+const TMP = mkdtempSync(join(tmpdir(), "bpc-"));
+afterAll(() => rmSync(TMP, { recursive: true, force: true }));
+const FAKE_PI = resolve(import.meta.dir, "fixtures", "fake_pi.ts");
+const SPACE = "019f0000-0000-7000-8000-00000000000a";
+const SUITE_URL = "https://suite.example";
+// The directory a bare `bun` resolves from (the fake engine's shebang); process.execPath may be bun.exe.
+const BUN_DIR = dirname(Bun.which("bun") ?? process.execPath);
+
+describe("options", () => {
+  test("a base URL must be http(s) and carry no userinfo", () => {
+    expect(() => parsePiOptions(["--base-url", "ftp://x"])).toThrow("http or https");
+    expect(() => parsePiOptions(["--base-url", "http://user:pw@x/v1"])).toThrow("must not carry a user");
+    expect(parsePiOptions(["--base-url", "  http://models.test/v1/  "]).baseUrl).toBe("http://models.test/v1");
+  });
+
+  test("the endpoint can come from the agent host's env; flags win", () => {
+    const env = { OPENAI_COMPATIBLE_BASE_URL: "http://a.test/v1", OPENAI_COMPATIBLE_MODEL: "m-env" };
+    expect(parsePiOptions([], env)).toMatchObject({ baseUrl: "http://a.test/v1", model: "m-env" });
+    expect(parsePiOptions(["--model", "m-flag"], env).model).toBe("m-flag");
+  });
+
+  test("unknown options are refused by name; defaults are the bounded tool list", () => {
+    expect(() => parsePiOptions(["--yolo"])).toThrow("unknown option --yolo");
+    expect(parsePiOptions([]).tools).toBe(DEFAULT_TOOLS);
+    expect(DEFAULT_TOOLS.split(",")).toEqual(["read", "bash", "edit", "write", "mcp__burrow__*"]);
+  });
+
+  test("without --no-session, or without an endpoint, it refuses with exit 2", async () => {
+    const err: string[] = [];
+    const deps = { ...livePiDeps(), env: {}, stderr: { write: (t: string) => void err.push(t) } };
+    expect(await runPi([], deps)).toBe(2);
+    expect(await runPi(["--no-session"], deps)).toBe(2);
+    expect(err.join("")).toContain("--base-url and --model");
+  });
+});
+
+describe("requirement 6: the engine's env is built from an allow-list", () => {
+  test("nothing outside the allow-list is inherited; MCP/WS URLs, tokens and the key never are", () => {
+    const parent = {
+      PATH: "/usr/bin",
+      HOME: "/home/a",
+      LANG: "C.UTF-8",
+      BURROW_MCP_URL: "http://wrong.invalid",
+      SUITE_MCP_URL: "http://wrong.invalid",
+      BURROW_WS_URL: "ws://wrong.invalid",
+      BURROW_RUNTIME_TOKEN: "tok-should-not-pass",
+      [KEY_ENV]: "key-should-not-pass",
+      AWS_SECRET_ACCESS_KEY: "nope",
+      RANDOM_THING: "nope",
+    };
+    const env = engineEnv(parent, { model: "m1", modelPort: 18431 });
+    expect(Object.keys(env).sort()).toEqual(["HOME", "LANG", "OPENAI_COMPATIBLE_BASE_URL", "OPENAI_COMPATIBLE_MODEL", "PATH", "PI_OFFLINE"]);
+    expect(env.OPENAI_COMPATIBLE_BASE_URL).toBe("http://127.0.0.1:18431");
+    expect(JSON.stringify(env)).not.toContain("wrong.invalid");
+    for (const n of Object.keys(env)) expect([...ENGINE_ENV_ALLOWED, "PI_OFFLINE", "OPENAI_COMPATIBLE_BASE_URL", "OPENAI_COMPATIBLE_MODEL"]).toContain(n);
+  });
+});
+
+describe("requirement 7: the engine's argv, env and config hold no secret", () => {
+  test("the generated argv and config files name only loopback and a placeholder", () => {
+    const argv = engineArgv("pi", "m1", DEFAULT_TOOLS);
+    expect(argv).toEqual(["pi", "--mode", "rpc", "--no-session", "--agent-dir", AGENT_DIR, "--provider", "openai_compatible", "--model", "m1", "--tools", DEFAULT_TOOLS]);
+    const models = JSON.parse(modelsJson("m1", 18431));
+    expect(models.providers.openai_compatible.baseUrl).toBe("http://127.0.0.1:18431");
+    const mcp = JSON.parse(mcpJson(18432));
+    expect(mcp).toEqual({ mcpServers: { burrow: { url: "http://127.0.0.1:18432/mcp", exposure: "direct" } } });
+  });
+
+  test("a secret planted in the argv, the env or a config file stops the launch", () => {
+    const s = canary("secret");
+    const ok = { argv: ["pi"], env: { PATH: "/bin" }, cwd: "/" };
+    expect(() => assertEngineHoldsNoSecret(ok, ["{}"], [s])).not.toThrow();
+    expect(() => assertEngineHoldsNoSecret({ ...ok, argv: ["pi", `--key=${s}`] }, [], [s])).toThrow();
+    expect(() => assertEngineHoldsNoSecret({ ...ok, env: { X: s } }, [], [s])).toThrow("env X carries a secret");
+    expect(() => assertEngineHoldsNoSecret(ok, [`{"apiKey":"${s}"}`], [s])).toThrow("config file");
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* The real thing: bridge + engine-exec shim + fake pi                         */
+/* ------------------------------------------------------------------------- */
+
+async function freePort(): Promise<number> {
+  return await new Promise((r) => {
+    const s = createServer();
+    s.listen(0, "127.0.0.1", () => {
+      const a = s.address();
+      s.close(() => r(typeof a === "object" && a !== null ? a.port : 0));
+    });
+  });
+}
+
+/** A runtime socket that joins and acks every push, and lets the test send attentions. */
+class FakeSocket implements SocketLike {
+  static last: FakeSocket | null = null;
+  readyState = 0;
+  onopen: ((ev: unknown) => void) | null = null;
+  onclose: ((ev: unknown) => void) | null = null;
+  onerror: ((ev: unknown) => void) | null = null;
+  onmessage: ((ev: { data: unknown }) => void) | null = null;
+  readonly frames: unknown[][] = [];
+  topic = "";
+  constructor(readonly url: string) {
+    FakeSocket.last = this;
+    setTimeout(() => {
+      this.readyState = 1;
+      this.onopen?.({});
+    }, 0);
+  }
+  send(data: string | Uint8Array): void {
+    const f = JSON.parse(String(data)) as unknown[];
+    this.frames.push(f);
+    const [joinRef, ref, topic, event] = f as [string, string, string, string];
+    if (event === "heartbeat") return;
+    if (event === "phx_join") this.topic = topic;
+    setTimeout(() => this.onmessage?.({ data: JSON.stringify([joinRef, ref, topic, "phx_reply", { status: "ok", response: {} }]) }), 0);
+  }
+  close(): void {}
+  attention(content: string): void {
+    this.onmessage?.({ data: JSON.stringify([null, null, this.topic, "attention", { signal: { space_id: SPACE, message_id: `m-${content}` }, message: { content, author: "ryan" } }]) });
+  }
+  pushes(event: string): Record<string, unknown>[] {
+    return this.frames.filter((f) => f[3] === event).map((f) => f[4] as Record<string, unknown>);
+  }
+}
+
+interface Rig {
+  root: string;
+  home: string;
+  env: Record<string, string>;
+  token: string;
+  key: string;
+  err: string[];
+  seen: { url: string; headers: Record<string, string>; body: string }[];
+  modelDown: boolean;
+  deps: PiDeps;
+  bridge: () => PiBridge | null;
+  proc: () => EngineProcess | null;
+  engineSeen(): { argv: string[]; env: Record<string, string>; models: string; mcp: string }[];
+}
+
+async function rig(script: Record<string, unknown>): Promise<Rig> {
+  const home = mkdtempSync(join(TMP, "h-"));
+  const root = join(home, "agent");
+  mkdirSync(root, { recursive: true });
+  const token = canary("runtime-token");
+  const key = canary("endpoint-key");
+  const xdg = { HOME: home, XDG_CONFIG_HOME: join(home, ".config") };
+  writeAgentConnection(xdg, root, { suiteUrl: SUITE_URL, runtimeId: "burrow-oc", headerNames: [] }, { token, headers: {} });
+  process.env.XDG_CONFIG_HOME = xdg.XDG_CONFIG_HOME;
+  writeFileSync(join(root, "fake-pi.json"), JSON.stringify(script));
+  const env: Record<string, string> = {
+    ...xdg,
+    PATH: `${BUN_DIR}:/usr/bin:/bin`,
+    LANG: "C.UTF-8",
+    // Requirement 6's trap: an inherited URL that must NOT be used.
+    BURROW_MCP_URL: "http://wrong.invalid/mcp",
+    SUITE_MCP_URL: "http://wrong.invalid/mcp",
+    BURROW_WS_URL: "ws://wrong.invalid/runtime/ws",
+    [KEY_ENV]: key,
+    UNRELATED_SECRET: "unrelated-parent-value",
+  };
+  const r: Partial<Rig> & { seen: Rig["seen"]; err: string[]; modelDown: boolean } = { root, home, env, token, key, err: [], seen: [], modelDown: false };
+  const upstream: FetchLike = async (url, init) => {
+    const headers: Record<string, string> = {};
+    new Headers(init.headers).forEach((v, k) => (headers[k] = v));
+    const body = init.body ? (typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body as ArrayBuffer)) : "";
+    r.seen.push({ url, headers, body });
+    if (url.startsWith("http://models.test/")) {
+      if (r.modelDown) throw Object.assign(new Error("Unable to connect"), { code: "ConnectionRefused" });
+      return Response.json({ choices: [{ message: { content: "<think>inline-hidden</think>ANSWER", reasoning_content: "REASONING-FIELD" } }] });
+    }
+    if (url === `${SUITE_URL}/mcp`) {
+      const msg = JSON.parse(body) as { id: number; method: string };
+      if (msg.method === "tools/list") return Response.json({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "burrow_reply" }, { name: "tasks_list" }, { name: "send_media" }] } });
+      return Response.json({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "3-tasks" }] } });
+    }
+    throw new Error(`unexpected upstream ${url}`);
+  };
+  let bridge: PiBridge | null = null;
+  let proc: EngineProcess | null = null;
+  const live = livePiDeps();
+  const [mp, cp] = [await freePort(), await freePort()];
+  const deps: PiDeps = {
+    ...live,
+    env,
+    cwd: () => root,
+    which: () => FAKE_PI,
+    stderr: { write: (t) => void r.err.push(t) },
+    spawn: (s) => (proc = live.spawn(s)),
+    socket: (url) => new FakeSocket(url),
+    fetch: upstream,
+    onBridge: (b) => (bridge = b),
+  };
+  return Object.assign(r, {
+    deps,
+    bridge: () => bridge,
+    proc: () => proc,
+    engineSeen: () =>
+      existsSync(join(root, "fake-pi-seen.jsonl"))
+        ? readFileSync(join(root, "fake-pi-seen.jsonl"), "utf8")
+            .trim()
+            .split("\n")
+            .map((l) => JSON.parse(l))
+        : [],
+    ports: [mp, cp],
+  }) as Rig & { ports: number[] };
+}
+
+async function until(cond: () => boolean, ms = 15_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await Bun.sleep(25);
+  }
+}
+
+function args(r: Rig & { ports: number[] }): string[] {
+  const sockDir = mkdtempSync(join(tmpdir(), "bps-"));
+  return ["--no-session", "--base-url", "http://models.test/v1", "--model", "stub-model", "--socket-dir", sockDir, "--model-port", String(r.ports[0]), "--mcp-port", String(r.ports[1])];
+}
+
+describe("requirement 5: the config is checked before boot and its output redacted", () => {
+  test("an invalid config with a planted canary key: no boot, status config_invalid, the canary in no output", async () => {
+    const plantedKey = canary("planted-config-key");
+    const r = (await rig({
+      listModels: {
+        exitCode: 1,
+        stdout: `error loading models.json\n{"apiKey":"${plantedKey}"}\napiKey: ${plantedKey}\n`,
+        stderr: `Authorization: Bearer ${plantedKey}\nfetch https://u:${plantedKey}@models.test/v1\nsk-${plantedKey.slice(-24)}\n`,
+      },
+    })) as Rig & { ports: number[] };
+    // The planted value is ALSO configured as the endpoint key, so the literal rule and the shape rules both apply.
+    r.env[KEY_ENV] = plantedKey;
+    const code = await runPi(args(r), r.deps);
+    expect(code).toBe(CONFIG_INVALID_EXIT);
+    expect(r.proc()).toBeNull();
+    const status = JSON.parse(readFileSync(statusPath(r.root), "utf8"));
+    expect(status).toMatchObject({ harness: "openai_compatible", state: "config_invalid" });
+    const log = r.err.join("");
+    expect(log).toContain("config check failed");
+    expect(log).toContain("[REDACTED]");
+    for (const secret of [plantedKey, r.token, plantedKey.slice(-24)]) {
+      expect(scanText("log", log, secret)).toEqual([]);
+      expect(scanText("status", JSON.stringify(status), secret)).toEqual([]);
+    }
+    // Nothing the bridge wrote under the root carries it (the test's own planted script excepted).
+    expect(scanTree(join(r.root, ".burrow-pi"), plantedKey)).toEqual([]);
+  });
+});
+
+describe("a real run: bridge, shim and a scripted engine", () => {
+  test("requirements 6 and 7: one turn answered; the engine saw neither secret nor the inherited URL; the MCP went to the config's URL", async () => {
+    const r = (await rig({ turn: "model" })) as Rig & { ports: number[] };
+    const running = runPi(args(r), r.deps);
+    await until(() => FakeSocket.last !== null && FakeSocket.last.topic !== "" && r.bridge() !== null);
+    const sock = FakeSocket.last!;
+    // The socket URL is the config's, never BURROW_WS_URL.
+    expect(sock.url.startsWith("wss://suite.example/runtime/ws/websocket")).toBe(true);
+    const join0 = sock.frames.find((f) => f[3] === "phx_join")![4] as { client_info: { features: string[] } };
+    expect(join0.client_info.features).not.toContain("meeting_voice");
+
+    sock.attention("hello");
+    await until(() => sock.pushes("reply").length === 1);
+    // Requirement 2 through the whole stack: neither reasoning shape posts.
+    expect(sock.pushes("reply")).toEqual([{ space_id: SPACE, content: "ANSWER" }]);
+    expect(sock.pushes("usage_event")[0]).toMatchObject({ metadata: { harness: "openai_compatible" } });
+
+    // The model request carried the key; the engine had sent its own placeholder.
+    const modelReq = r.seen.find((s) => s.url === "http://models.test/v1/chat/completions")!;
+    expect(modelReq.headers.authorization).toBe(`Bearer ${r.key}`);
+
+    // Switch the script to an MCP turn: tools/list, burrow_reply, tasks_list.
+    writeFileSync(join(r.root, "fake-pi.json"), JSON.stringify({ turn: "mcp" }));
+    sock.attention("use tools");
+    await until(() => sock.pushes("reply").length === 2);
+    expect(sock.pushes("reply")[1]!.content).toBe("tools=tasks_list reply=refused tasks=3-tasks");
+    const mcpReqs = r.seen.filter((s) => s.url.includes("/mcp"));
+    expect(mcpReqs.map((s) => s.url)).toEqual([`${SUITE_URL}/mcp`, `${SUITE_URL}/mcp`]);
+    expect(mcpReqs.every((s) => s.headers.authorization === `Bearer ${r.token}`)).toBe(true);
+    expect(r.seen.some((s) => s.url.includes("wrong.invalid"))).toBe(false);
+
+    // What the engine itself was started with (argv, env, generated config).
+    const seen = r.engineSeen();
+    expect(seen.length).toBeGreaterThanOrEqual(2); // the config check + the run
+    for (const s of seen) {
+      const all = JSON.stringify(s);
+      for (const secret of [r.token, r.key]) expect(scanText("engine", all, secret)).toEqual([]);
+      expect(all).not.toContain("wrong.invalid");
+      expect(all).not.toContain("unrelated-parent-value");
+      expect(s.env.BURROW_MCP_URL).toBeUndefined();
+      expect(s.env.SUITE_MCP_URL).toBeUndefined();
+    }
+    expect(JSON.parse(seen.at(-1)!.mcp).mcpServers.burrow.url).toBe(`http://127.0.0.1:${r.ports[1]}/mcp`);
+    expect(scanText("log", r.err.join(""), r.token)).toEqual([]);
+    expect(scanText("log", r.err.join(""), r.key)).toEqual([]);
+
+    r.proc()!.kill();
+    expect(await running).toBe(1);
+  }, 30_000);
+
+  test("requirement 8: endpoint down gives one honest reply per turn, no exit, and status endpoint_unreachable", async () => {
+    const r = (await rig({ turn: "model" })) as Rig & { ports: number[] };
+    r.modelDown = true;
+    let ended = false;
+    const running = runPi(args(r), r.deps).then((c) => {
+      ended = true;
+      return c;
+    });
+    await until(() => FakeSocket.last !== null && FakeSocket.last.topic !== "" && r.bridge() !== null);
+    const sock = FakeSocket.last!;
+    sock.attention("one");
+    await until(() => sock.pushes("reply").length === 1);
+    sock.attention("two");
+    await until(() => sock.pushes("reply").length === 2);
+    await Bun.sleep(200);
+    expect(sock.pushes("reply").map((p) => p.content)).toEqual([UNREACHABLE_REPLY, UNREACHABLE_REPLY]);
+    expect(JSON.parse(readFileSync(statusPath(r.root), "utf8")).state).toBe("endpoint_unreachable");
+    expect(ended).toBe(false);
+    // Four model attempts per turn (pi's retries) reached the forwarder; one reply each.
+    expect(r.seen.filter((s) => s.url.startsWith("http://models.test/")).length).toBe(8);
+
+    r.modelDown = false;
+    sock.attention("three");
+    await until(() => sock.pushes("reply").length === 3);
+    expect(sock.pushes("reply")[2]!.content).toBe("ANSWER");
+    expect(JSON.parse(readFileSync(statusPath(r.root), "utf8")).state).toBe("ok");
+
+    r.proc()!.kill();
+    expect(await running).toBe(1);
+  }, 30_000);
+});

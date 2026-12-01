@@ -10,6 +10,51 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.24.0
+
+**New verb: `burrow pi --no-session`, the bridge for the managed
+`openai_compatible` agent.** It runs the pi coding agent (`pi --mode rpc`,
+pinned by the agent host) against any OpenAI-compatible endpoint and federates
+it into Burrow. The agent host runs it; it has no tmux session of its own.
+`burrow claude` and `burrow codex` are unchanged.
+
+- **One reply per turn, by construction.** The bridge posts the turn's final
+  text itself, once. No reply tool exists for the model: none is registered,
+  and the MCP forwarder hides and refuses every tool that posts into a space
+  (`burrow_reply`, `suite_reply` and their variants, `send_media`,
+  `meeting_say`). A model that calls one gets an unknown-tool error and the
+  turn still ends in exactly one reply.
+- **Reasoning never posts.** A separate reasoning field is dropped, and inline
+  `<think>…</think>` (closed, unclosed, or close-only) is stripped. Text that is
+  only thinking posts nothing and clears typing.
+- **No meeting voice.** The runtime join declares `features` without
+  `meeting_voice`, so the install refuses a meeting invite honestly. App voice
+  turns arrive as text and are answered as text.
+- **Typing every 15 s while a turn runs**, so the install's 45 s no-reply
+  watchdog never fires on a slow turn or a cold model.
+- **Credentials stay outside the engine.** The bridge holds the runtime token
+  and the endpoint key (`OPENAI_COMPATIBLE_API_KEY`). It serves `model.sock`
+  (to the configured base URL only, key injected) and `mcp.sock` (to this
+  install's MCP only, token injected). `burrow pi --engine-exec` runs a
+  loopback shim beside the engine, so the engine sees only `127.0.0.1` ports.
+  The bridge refuses to start an engine whose argv, env or generated config
+  carries either secret.
+- **Clean env.** The engine's environment is built from an allow-list (PATH,
+  HOME, LANG, LC_ALL, LC_CTYPE, TERM, TZ, TMPDIR, plus its own settings), never
+  by copying the parent's. The MCP and socket URLs come from the agent folder's
+  saved connection; an inherited `BURROW_MCP_URL` / `SUITE_MCP_URL` is ignored
+  by this verb. (The general fix for the other verbs is separate work.)
+- **Config checked before boot, output redacted.** `pi --list-models` loads
+  the generated config first. Every engine output line goes through a redactor
+  (the key, the token, `Bearer` values, `sk-` keys, URL userinfo, `token=`
+  parameters, JSON/YAML `apiKey`/`token` values) before it reaches the log or
+  the status file. A failed check exits 3 with state `config_invalid`.
+- **Endpoint down is a state, not a crash.** A refused or silent endpoint
+  becomes one reply per turn ("I can't reach my model right now."), the process
+  stays up, and `<root>/.burrow-pi/status.json` says `endpoint_unreachable`
+  until a request succeeds again. `usage_event` frames carry
+  `metadata.harness: "openai_compatible"`.
+
 ## 0.23.0
 
 **The Codex bridge no longer drops waiting messages.** While a turn ran in a
