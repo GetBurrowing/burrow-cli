@@ -37,7 +37,14 @@ import type { FetchLike } from "../src/pi/proxy.ts";
 import { canary, scanText, scanTree } from "./leak-scan.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "bpc-"));
-afterAll(() => rmSync(TMP, { recursive: true, force: true }));
+// The shared credential loader reads XDG_CONFIG_HOME from process.env, so the
+// rig sets it; put it back so later test files in this process see their own.
+const SAVED_XDG = process.env.XDG_CONFIG_HOME;
+afterAll(() => {
+  if (SAVED_XDG === undefined) delete process.env.XDG_CONFIG_HOME;
+  else process.env.XDG_CONFIG_HOME = SAVED_XDG;
+  rmSync(TMP, { recursive: true, force: true });
+});
 const FAKE_PI = resolve(import.meta.dir, "fixtures", "fake_pi.ts");
 const SPACE = "019f0000-0000-7000-8000-00000000000a";
 const SUITE_URL = "https://suite.example";
