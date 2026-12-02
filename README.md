@@ -242,6 +242,7 @@ again from the same place and you are back in the same session.
 | `burrow hermes --root DIR [...]` | Stamps a Hermes agent root and runs its gateway in tmux. See [`burrow hermes`](#burrow-hermes) |
 | `burrow openclaw --root DIR [...]` | Stamps an OpenClaw agent root and runs its gateway in tmux. See [`burrow openclaw`](#burrow-openclaw) |
 | `burrow codex [--root DIR]` | Runs a Codex agent through `codex app-server`, federated into Burrow, in tmux. Logs Codex in with its own device-code flow if needed. See [`burrow codex`](#burrow-codex) |
+| `burrow pi --no-session --base-url URL --model ID` | Runs the managed `openai_compatible` agent (the pi coding agent over RPC) against an OpenAI-compatible endpoint. Run by the agent host, not by hand. See [`burrow pi`](#burrow-pi) |
 | `burrow hermes\|openclaw --stamp-only` | Stamps only, and prints one JSON document. See [the stamp contract](#stamp-contract---stamp-only) |
 | `burrow update` | Re-runs the installer to replace this install with the latest published CLI |
 | `burrow doctor` | Diagnoses a broken setup in two halves, **install connection** (`→ burrow init`) and **claude harness** (mostly `→ burrow claude`), with one runnable remedy per failure. A stale session is never reported green. The `agents` check reports any cross-wired agent folder on the machine |
@@ -609,6 +610,36 @@ burrow codex                    connection, Codex login, then tmux session burro
 - **Not yet:** meeting transcripts are not bridged. Also, core's runtime
   channel does not yet list `codex_channel` as a client product, so the
   runtime shows as `unknown` until core adds it.
+
+## `burrow pi`
+
+The managed `openai_compatible` agent: the pi coding agent (`pi --mode rpc`)
+against any OpenAI-compatible endpoint, federated into Burrow. The agent host
+runs it under a per-agent sandbox; it has no tmux session.
+
+```
+burrow pi --no-session --base-url URL --model ID [--sandbox-exec PATH]   OUTSIDE the sandbox
+  │   holds the runtime token and OPENAI_COMPATIBLE_API_KEY; serves model.sock and mcp.sock
+  └ [PATH] burrow pi --engine-exec --socket-dir DIR -- pi …             INSIDE the sandbox
+      │   loopback shim: 127.0.0.1:18431 ⇄ model.sock, 127.0.0.1:18432 ⇄ mcp.sock
+      └ pi --mode rpc --no-session --agent-dir .burrow-pi/agent --provider openai_compatible …
+```
+
+- **Endpoint.** `--base-url` and `--model`, or `OPENAI_COMPATIBLE_BASE_URL` and
+  `OPENAI_COMPATIBLE_MODEL`. The key comes only from `OPENAI_COMPATIBLE_API_KEY`
+  and is optional. A base URL must be http(s) with no userinfo.
+- **One reply per turn.** The bridge posts the final text itself; there is no
+  reply tool, and the MCP forwarder hides and refuses posting tools.
+- **Secrets.** The engine's argv, env and generated `models.json` / `mcp.json`
+  carry neither the token nor the key; the bridge refuses to start one that
+  does. Engine output is redacted before it is logged.
+- **Status.** `<root>/.burrow-pi/status.json`: `state` is `starting`, `ok`,
+  `config_invalid` (exit 3, before boot) or `endpoint_unreachable`.
+- **Options.** `--root DIR`, `--pi BIN`, `--sandbox-exec PATH` (an executable
+  that runs its arguments inside the sandbox), `--socket-dir DIR` (default
+  `$XDG_RUNTIME_DIR/burrow-pi-<digest>`), `--sandbox-socket-dir DIR` (the same
+  directory as seen inside), `--model-port N`, `--mcp-port N`, `--tools LIST`
+  (default `read,bash,edit,write,mcp__burrow__*`), `--endpoint-timeout-ms N`.
 
 ## Rules both stamp verbs keep
 

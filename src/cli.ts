@@ -63,6 +63,7 @@ import { liveHermesDeps, runHermes } from "./commands/hermes.ts";
 import { liveOpenclawDeps, runOpenclaw } from "./commands/openclaw.ts";
 import { liveUpdateDeps, runUpdate } from "./commands/update.ts";
 import { liveCodexDeps, runCodex } from "./commands/codex.ts";
+import { livePiDeps, runPi } from "./commands/pi.ts";
 import { ttyPrompter } from "./secrets.ts";
 import { liveMigrateDeps, migrateLegacyState, type MigrateDeps } from "./migrate.ts";
 import { wantsStampOnly as hermesStampOnly } from "./commands/hermes.ts";
@@ -77,6 +78,7 @@ export type Verb =
   | "hermes"
   | "openclaw"
   | "codex"
+  | "pi"
   | "doctor"
   | "status"
   | "update"
@@ -91,7 +93,7 @@ export interface Dispatch {
   args: string[];
 }
 
-const VERBS = new Set(["init", "claude", "deepseek", "hermes", "openclaw", "codex", "doctor", "status", "update", "watch", "restore", "pane-status", "config-access"]);
+const VERBS = new Set(["init", "claude", "deepseek", "hermes", "openclaw", "codex", "pi", "doctor", "status", "update", "watch", "restore", "pane-status", "config-access"]);
 
 /**
  * Pure: map argv to a verb plus untouched passthrough arguments.
@@ -193,6 +195,7 @@ export function usage(): string {
     row("", "--remote-terminal: as for claude, for the burrow-<name> session (kept across restarts and restore)"),
     row("openclaw", "stamp an OpenClaw agent root and run its gateway (--stamp-only: JSON contract)"),
     row("codex", "run a Codex agent through codex app-server, federated into Burrow, in a persistent session"),
+    row("pi", "run the managed openai_compatible agent (pi over RPC) under the agent host: --no-session"),
     row("doctor", "diagnose a broken setup"),
     row("status", "show every agent folder, session state and stamped agents (kind, root, live/stale, last verdict)"),
     row("", "--json [--dir PATH]: one JSON document on stdout (see README, Status contract)"),
@@ -284,6 +287,11 @@ export async function run(
     // Ours entirely: --root, --no-session, --approvals, --sandbox, --codex-home, --codex.
     const { args } = parse(argv);
     return runCodex(args, liveCodexDeps());
+  }
+  if (verb === "pi") {
+    // Ours entirely: --no-session, --root, --base-url, --model, --pi, --sandbox-exec, --socket-dir, ...
+    const { args } = parse(argv);
+    return runPi(args, livePiDeps());
   }
   if (verb === "watch") {
     const { args } = parse(argv);
