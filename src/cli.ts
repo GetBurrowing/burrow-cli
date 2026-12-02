@@ -74,6 +74,7 @@ import { liveMigrateDeps, migrateLegacyState, type MigrateDeps } from "./migrate
 import { wantsStampOnly as hermesStampOnly } from "./commands/hermes.ts";
 import { wantsStampOnly as openclawStampOnly } from "./commands/openclaw.ts";
 import { livePaneStatusDeps, runPaneStatus } from "./commands/pane_status.ts";
+import { liveChannelRunDeps, runChannelRun } from "./channel_run.ts";
 
 export type Verb =
   | "init"
@@ -94,7 +95,8 @@ export type Verb =
   | "secret"
   | "harness"
   | "login"
-  | "consent";
+  | "consent"
+  | "channel-run";
 
 export interface Dispatch {
   verb: Verb | null;
@@ -102,7 +104,7 @@ export interface Dispatch {
   args: string[];
 }
 
-const VERBS = new Set(["init", "claude", "deepseek", "hermes", "openclaw", "codex", "pi", "doctor", "status", "update", "watch", "restore", "pane-status", "config-access", "secret", "harness", "login", "consent"]);
+const VERBS = new Set(["init", "claude", "deepseek", "hermes", "openclaw", "codex", "pi", "doctor", "status", "update", "watch", "restore", "pane-status", "config-access", "secret", "harness", "login", "consent", "channel-run"]);
 
 /**
  * Pure: map argv to a verb plus untouched passthrough arguments.
@@ -253,6 +255,7 @@ export function usage(): string {
     row("secret", "put|delete --keychain-service S --item NAME: write a keychain item (the value on stdin only)"),
     row("harness", "which harnesses are installed and logged in (--json [--root DIR]); install claude --yes"),
     row("login", "run claude's or codex's OWN sign-in (claude|codex [--root DIR] --json --no-browser): NDJSON events"),
+    row("channel-run", "-- COMMAND...: run the Claude channel server and record its connection state (written by init)"),
     row("consent", "show or record consent to Claude Code's launch warnings ([--root DIR] [--grant|--withhold] [--json])"),
     "",
     nextCommand(`${CLI_NAME} init`),
@@ -273,7 +276,8 @@ export function shouldMigrate(argv: string[]): boolean {
   const head = argv[0];
   if (head === undefined) return false;
   if (head === "--version" || head === "-V" || head === "--help" || head === "-h") return false;
-  if (head === "update" || head === "pane-status") return false;
+  // `channel-run` sits on Claude Code's MCP stdio stream: it touches nothing but its state file.
+  if (head === "update" || head === "pane-status" || head === "channel-run") return false;
   const { verb, args } = parse(argv);
   if (verb === null) return false;
   if (verb === "hermes" && hermesStampOnly(args)) return false;
@@ -307,6 +311,7 @@ export async function run(
     const wantsWatchdog = !argv.includes("--no-supervisor") && home !== "";
     return runInitRef(argv.slice(1), liveInitRefDeps(env, wantsWatchdog ? liveSupervisorIo() : undefined));
   }
+  if (verb === "channel-run") return runChannelRun(argv.slice(1), liveChannelRunDeps(env));
   if (verb === "secret") return runSecret(argv.slice(1));
   if (verb === "consent") return runConsent(argv.slice(1), liveConsentDeps(env));
   if (verb === "harness") return runHarness(argv.slice(1), liveHarnessDeps(env));

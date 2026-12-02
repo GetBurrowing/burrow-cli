@@ -224,6 +224,13 @@ export interface NewSessionInput {
   command: string[];
   /** Start directory for the session. */
   cwd?: string;
+  /**
+   * Session environment, as `-e NAME=VALUE` (tmux >= 3.0). NAMES ONLY THAT ARE
+   * NOT SECRETS: this argv sits in the process table. `burrow claude` sets
+   * `BURROW_SESSION` here, so the channel (channel_run.ts) knows whose state
+   * file it writes; the session environment also reaches a `respawn-pane`.
+   */
+  env?: Record<string, string>;
 }
 
 /**
@@ -249,6 +256,7 @@ export interface NewSessionInput {
 export function newSessionArgv(input: NewSessionInput): string[] {
   if (input.command.length === 0) throw new Error("newSessionArgv requires a command");
   const argv = [TMUX, "new-session", "-d", "-s", input.session];
+  for (const [k, v] of Object.entries(input.env ?? {})) argv.push("-e", `${k}=${v}`);
   if (input.cwd !== undefined && input.cwd !== "") argv.push("-c", input.cwd);
   argv.push(...input.command);
   return argv;
@@ -657,6 +665,8 @@ export interface LaunchInput {
   session: string;
   command: string[];
   cwd?: string;
+  /** Session environment for the tmux session ({@link NewSessionInput.env}). Not applied to a direct exec. */
+  env?: Record<string, string>;
   /** Where the warning goes. Required, so the fallback CANNOT be silent. */
   warn: (line: string) => void;
   store: CredentialStore;
@@ -675,7 +685,10 @@ export function planLaunch(input: LaunchInput, deps: TmuxDeps): LaunchPlan {
     assertNoSecretsInArgv(input.command, input.store);
     return { kind: "direct", argv: [...input.command], warning: TMUX_MISSING_WARNING };
   }
-  const argv = composeNewSession({ session: input.session, command: input.command, cwd: input.cwd }, input.store);
+  const argv = composeNewSession(
+    { session: input.session, command: input.command, cwd: input.cwd, ...(input.env === undefined ? {} : { env: input.env }) },
+    input.store,
+  );
   return { kind: "tmux", argv, session: input.session };
 }
 

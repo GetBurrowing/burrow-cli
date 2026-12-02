@@ -10,6 +10,41 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.26.0
+
+**`status --json` reports whether each Claude agent's channel is really
+connected.** Until now every row said `channel: "unknown"`, so the desktop app
+showed a live session as running even while its channel could not join (a
+token Burrow refused looked the same as a working agent).
+
+- **`burrow channel-run -- <command>`** runs the Claude channel server and
+  records its connection state. stdin and stdout are inherited (the MCP stream
+  never passes through it), stderr is re-emitted unchanged, signals are
+  forwarded and the exit code is the child's. Each of the channel's own log
+  lines (`connecting`, `socket open`, `joined`, `socket closed`/`socket error`,
+  a failed or timed-out join) moves a state file at
+  `<state>/burrow/sessions/<session>.channel.json`, 0600, written atomically.
+  It holds the state word, two times, a retry count and the channel's pid; never
+  a log line, never a token. The session comes from `BURROW_SESSION`, which
+  `burrow claude` now sets on the tmux session it creates (`-e`); without it
+  the file is `runtime-<runtime id>.channel.json`.
+- **Refused is told apart from an outage.** Burrow refuses a bad token at
+  socket connect, which from the client looks like a network failure. After
+  two failed connects with no socket open, `channel-run` runs the credential
+  probe `burrow init` uses, once, at most once per 5 minutes per runtime, and
+  records `refused` only when it answers `rejected`; unreachable stays
+  `not_connected`. A later join clears it.
+- **The channel entry now runs through it**: `burrow init`/`burrow claude`
+  write `<burrow> channel-run -- bun <plugin>/src/index.ts`. An entry of the
+  old shape counts as stale and is rewritten at the agent's next start, never
+  under a live agent.
+- **`status --json`**: `channel` is `connected`, `connecting`,
+  `not_connected`, `refused` or `unknown`, and a new `channel_since` (ISO time
+  or null) follows it. `contract_version` stays 1: both are additive, and a
+  reader that maps an unknown string to `unknown` degrades safely. Hermes,
+  OpenClaw, Codex and DeepSeek rows stay `unknown` (they do not run
+  `channel-run`; out of scope for this release).
+
 ## 0.25.0
 
 **Consent before the launch warnings, and an idempotent detached start.** A

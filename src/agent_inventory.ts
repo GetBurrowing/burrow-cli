@@ -36,6 +36,7 @@ import { prefixTwin, sessionNameCandidates, type SessionState } from "./tmux.ts"
 import { CHANNEL_SERVER, TOOLS_SERVER } from "./commands/init.ts";
 import { registeredId, serverEntry } from "./legacy_names.ts";
 import { entryValue } from "./env_names.ts";
+import { channelKey, channelStatus, type ChannelRecord, type ChannelStatus } from "./channel_state.ts";
 
 /** The per-folder config file stamped and DeepSeek agents carry in their root. Mirrors deepseek.ts AGENT_CONFIG_FILE. */
 export const ROOT_CONFIG_FILE = "burrow.json";
@@ -272,6 +273,13 @@ export interface InventorySource {
    * the value. Default: no.
    */
   tokenSaved?(dir: string): boolean;
+  /**
+   * The channel state file `burrow channel-run` keeps under a key (a session
+   * name, or `runtime-<id>`), or null. Default: none, so every row is `unknown`.
+   */
+  channelRecord?(key: string): ChannelRecord | null;
+  /** Whether a pid is running. Default: no. */
+  pidAlive?(pid: number): boolean;
 }
 
 export interface InventoryRow {
@@ -281,7 +289,14 @@ export interface InventoryRow {
   runtime_id: string | null;
   suite_url: string | null;
   state: SessionState;
-  channel: "unknown";
+  /**
+   * Claude rows: from the session's channel file (channel_state.ts
+   * channelStatus). Every other kind, and anything this machine cannot vouch
+   * for: `unknown`.
+   */
+  channel: ChannelStatus;
+  /** When the channel entered that state, or null with `unknown`. */
+  channel_since: string | null;
   verdict: string | null;
   recorded: boolean;
   wiring: Wiring;
@@ -368,6 +383,30 @@ export function tokenFields(
   }
 }
 
+/**
+ * A row's channel. Claude rows only (a folder never launched runs Claude if
+ * anything): Hermes, OpenClaw, Codex and DeepSeek do not run `channel-run`, so
+ * they stay `unknown`. The session's own file first, then the runtime's (a
+ * channel started outside a `burrow claude` session).
+ */
+function channelOf(
+  src: InventorySource,
+  session: string,
+  kind: RosterEntry["kind"] | null,
+  runtimeId: string | null,
+  state: SessionState,
+): { channel: ChannelStatus; channel_since: string | null } {
+  if ((kind !== null && kind !== "claude") || src.channelRecord === undefined) return channelStatus(null, state, () => false);
+  const keys = [channelKey(session, undefined), runtimeId === null ? null : channelKey(undefined, runtimeId)];
+  let record: ChannelRecord | null = null;
+  for (const key of keys) {
+    if (key === null) continue;
+    record = src.channelRecord(key);
+    if (record !== null) break;
+  }
+  return channelStatus(record, state, src.pidAlive ?? (() => false));
+}
+
 /** The names a never-launched folder's session could have: the burrow name, then its 0.8 `suite-` twin. */
 function neverLaunchedCandidates(src: InventorySource, dir: string, runtimeId: string | null): string[] {
   try {
@@ -444,14 +483,16 @@ export async function inventoryRows(src: InventorySource, detect: DetectState): 
     const own = rootConfig(src, dir);
     const runtimeId = record?.runtimeId || entry?.runtimeId || own?.runtimeId || null;
     const suiteUrl = record?.suiteUrl || own?.suiteUrl || suiteUrlFromTools(entry?.toolsUrl ?? null) || null;
-    const base = { root: dir, runtime_id: runtimeId, suite_url: suiteUrl, channel: "unknown" as const, recorded: record !== null, wiring, claims };
+    const base = { root: dir, runtime_id: runtimeId, suite_url: suiteUrl, recorded: record !== null, wiring, claims };
+    const channel = (session: string, kind: RosterEntry["kind"] | null, state: SessionState) =>
+      channelOf(src, session, kind, runtimeId, state);
     const saved = record !== null && (src.tokenSaved?.(dir) ?? false);
     const tokens = (kind: RosterEntry["kind"] | null) => tokenFields(kind, record, saved, entry, own);
 
     const launched = rosterByDir.get(dir) ?? [];
     if (launched.length === 0) {
       const { session, state } = await firstPresent(neverLaunchedCandidates(src, dir, runtimeId), null, detect);
-      rows.push({ ...base, ...tokens(null), session, kind: null, state, verdict: null });
+      rows.push({ ...base, ...channel(session, null, state), ...tokens(null), session, kind: null, state, verdict: null });
       continue;
     }
     for (const e of [...launched].sort((x, y) => (x.session < y.session ? -1 : x.session > y.session ? 1 : 0))) {
@@ -459,12 +500,14 @@ export async function inventoryRows(src: InventorySource, detect: DetectState): 
       // whose agent was relaunched as `burrow-X` (or the reverse) is running.
       const twin = prefixTwin(e.session);
       const found = await firstPresent(twin === null ? [e.session] : [e.session, twin], e.kind, detect);
+      const state = recordedState(found.state);
       rows.push({
         ...base,
+        ...channel(found.session, e.kind, state),
         ...tokens(e.kind),
         session: found.state === "none" ? e.session : found.session,
         kind: e.kind,
-        state: recordedState(found.state),
+        state,
         verdict: STAMPED_KINDS.includes(e.kind) ? lastVerdict(src.readFile(join(e.cwd, STAMP_FILE))) : null,
       });
     }

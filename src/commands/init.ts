@@ -547,6 +547,20 @@ export interface ChannelEntry {
   /** Either the token itself, or `${VAR}` when the operator chose a reference. */
   tokenLiteral: string;
   indexPath: string;
+  /**
+   * Absolute path of the burrow executable (supervisor.ts resolveSelfBinary).
+   * From 0.26.0 the channel runs as `<burrow> channel-run -- bun <index>`, so
+   * the CLI sees its stderr and can report whether it joined (channel_run.ts).
+   */
+  selfBinary: string;
+}
+
+/** The verb the channel entry runs the channel server through (channel_run.ts). */
+export const CHANNEL_RUN_VERB = "channel-run";
+
+/** The command an entry runs, after the burrow binary: `channel-run -- bun <index>`. Pure. */
+export function channelCommand(selfBinary: string, indexPath: string): string[] {
+  return [selfBinary, CHANNEL_RUN_VERB, "--", "bun", indexPath];
 }
 
 /**
@@ -573,7 +587,10 @@ export function channelAddArgs(entry: ChannelEntry): string[] {
   ];
   const env: Array<[string, string]> = [];
   for (const [suffix, value] of pairs) env.push([burrowName(suffix), value]);
-  return stdioAddArgs(CHANNEL_SERVER, MCP_SCOPE, env, ["bun", entry.indexPath]);
+  if (!entry.selfBinary.startsWith("/")) {
+    throw new Error(`the burrow executable must be an absolute path, got: ${entry.selfBinary}`);
+  }
+  return stdioAddArgs(CHANNEL_SERVER, MCP_SCOPE, env, channelCommand(entry.selfBinary, entry.indexPath));
 }
 
 /**

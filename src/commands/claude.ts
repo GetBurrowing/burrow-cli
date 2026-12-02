@@ -23,6 +23,7 @@
  *     tmux is warned about by stage 4, and the `dangerously` flag is announced
  *     once per machine — see {@link NOTICE_BODY}.
  */
+import { SESSION_ENV } from "../channel_state.ts";
 import { launchRemoteTerminal } from "../terminal/host.ts";
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -581,7 +582,15 @@ export function decide(input: DecideInput, deps: TmuxDeps): ClaudePlan {
 
   const warnings: string[] = [];
   const launch = planLaunch(
-    { session: input.session, command, cwd: input.cwd, warn: (line) => warnings.push(line), store: input.store },
+    {
+      session: input.session,
+      command,
+      cwd: input.cwd,
+      // The channel (channel_run.ts) keys its state file by this name.
+      env: { [SESSION_ENV]: input.session },
+      warn: (line) => warnings.push(line),
+      store: input.store,
+    },
     deps,
   );
 
