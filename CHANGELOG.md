@@ -44,6 +44,31 @@ token Burrow refused looked the same as a working agent).
   reader that maps an unknown string to `unknown` degrades safely. Hermes,
   OpenClaw, Codex and DeepSeek rows stay `unknown` (they do not run
   `channel-run`; out of scope for this release).
+- **A changed token restarts a live session.** `burrow claude --detach`
+  reused a live session even when the person had just saved a new token (the
+  same keychain item, overwritten), so the agent kept the old one. Each
+  session's launch record now carries `token_fp`: the first 16 hex of
+  HMAC-SHA256 of the token it started with, under a random local key
+  (`<state>/burrow/fingerprint.key`, 0600, made once). Never the token, and not
+  a bare hash, which would be a dictionary oracle. A detached start of a live
+  session whose fingerprint differs from the token it resolves now kills and
+  recreates it (the stale-session recycle path, consent recorded first), and the
+  `--detach --json` document carries `restarted: "token_changed"` (additive).
+  A session from 0.25.0 or earlier has no fingerprint: it is restarted only when
+  its channel is not `connected`. Terminal launches are unchanged.
+- **One watchdog per machine.** A machine could run both the LaunchAgent and
+  the `burrow-watch` tmux fallback: an install whose bootstrap failed started
+  the fallback, and a later install whose bootstrap worked loaded the
+  LaunchAgent and left the tmux session running; or the LaunchAgent was already
+  loaded and an install whose bootout and bootstrap both failed started the
+  fallback beside it. Now an install that activates the service removes the
+  tmux fallback, and a failed activation asks the service manager first
+  (`launchctl print`, `systemctl --user is-active`) and starts no fallback when
+  the watchdog is already loaded. Same rule under systemd.
+- **`burrow claude -p` no longer passes BURROW_SESSION on.** Run inside an
+  agent's pane, a `-p` call (or a direct launch without tmux) inherited the
+  agent's session name, so its short-lived channel overwrote that agent's
+  channel file. It is removed from the child's environment.
 
 ## 0.25.0
 

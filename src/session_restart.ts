@@ -30,7 +30,7 @@
  * pane-reading verbs.
  */
 import { answerLaunchDialogs, liveDialogIo } from "./claude_dialogs.ts";
-import { launchRecordPath, writeLaunchRecord, type LaunchRecord } from "./claude_launch.ts";
+import { launchRecordPath, readLaunchRecord, writeLaunchRecord, type LaunchRecord } from "./claude_launch.ts";
 import { authError } from "./claude_login.ts";
 import { resolveTmux } from "./halt.ts";
 import type { RosterEntry } from "./roster.ts";
@@ -156,9 +156,12 @@ export function liveRestartDeps(env: Record<string, string | undefined>, echo: (
       }
       const path = launchRecordPath(home, entry.session, env);
       const startedAt = new Date().toISOString();
+      // The token fingerprint (token_fingerprint.ts) is the session's, not this
+      // launch's: kept, so a respawn does not turn it into a legacy session.
+      const fp = readLaunchRecord(path)?.token_fp;
       const write = (r: LaunchRecord) => {
         try {
-          writeLaunchRecord(path, r);
+          writeLaunchRecord(path, fp === undefined ? r : { ...r, token_fp: fp });
         } catch {
           /* bookkeeping never fails a restart */
         }

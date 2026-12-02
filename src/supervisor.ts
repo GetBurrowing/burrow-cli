@@ -73,6 +73,13 @@ export interface SupervisorPlan {
    * and it is the same mechanism already keeping the agents on that box alive.
    */
   fallback?: { argv: string[][]; summary: string };
+  /**
+   * Asks the service manager whether the watchdog is ALREADY loaded (exit 0:
+   * yes). Read-only. A failed activation with the unit loaded is not a reason
+   * to start the tmux fallback beside it: that is how a machine ends up with
+   * two watchdogs.
+   */
+  loadedProbe?: string[];
 }
 
 /** Detached tmux session running the watcher; survives logout, needs no GUI. */
@@ -301,6 +308,7 @@ export function supervisorPlan(input: SupervisorInput): SupervisorPlan {
         ["launchctl", "bootstrap", `gui/${process.getuid?.() ?? 501}`, path],
       ],
       summary: `LaunchAgent ${LAUNCHD_LABEL}`,
+      loadedProbe: ["launchctl", "print", `gui/${process.getuid?.() ?? 501}/${LAUNCHD_LABEL}`],
       fallback: {
         argv: tmuxSupervisorArgv(input.binary, input.intervalSeconds),
         summary: `tmux session ${SERVICE_NAME} (no GUI session; LaunchAgent will also load at next login)`,
@@ -318,6 +326,7 @@ export function supervisorPlan(input: SupervisorInput): SupervisorPlan {
         ["systemctl", "--user", "enable", "--now", `${SERVICE_NAME}.service`],
       ],
       summary: `systemd user service ${SERVICE_NAME}.service`,
+      loadedProbe: ["systemctl", "--user", "is-active", "--quiet", `${SERVICE_NAME}.service`],
       // Not every Linux has a user systemd instance — containers, Alpine, WSL
       // without systemd, a box with no user session bus. Without this, those
       // hosts write a unit that never starts and get NO supervision at all,
@@ -413,7 +422,24 @@ export async function installSupervisor(
     const teardown = plan.kind === "launchd" && index === 0;
     if (exitCode !== 0 && !teardown) ok = false;
   }
-  if (ok) return { kind: plan.kind, installed: ok, summary: plan.summary };
+  // ONE WATCHDOG. The service manager now runs it, so a tmux fallback an
+  // earlier install started (its bootstrap failed then) must go, or both run.
+  if (ok) {
+    const removed = await removeFallbackSession(io);
+    return { kind: plan.kind, installed: ok, summary: removed ? `${plan.summary} (replaced the ${SERVICE_NAME} tmux fallback)` : plan.summary };
+  }
+
+  // Activation failed, but the unit may still be loaded (a LaunchAgent loaded
+  // at login, and an install from a context whose bootout and bootstrap both
+  // fail). Then it IS running: no fallback beside it.
+  if (plan.loadedProbe !== undefined && (await runQuietly(io, plan.loadedProbe)) === 0) {
+    const removed = await removeFallbackSession(io);
+    return {
+      kind: plan.kind,
+      installed: true,
+      summary: `${plan.summary} (already loaded${removed ? `; replaced the ${SERVICE_NAME} tmux fallback` : ""})`,
+    };
+  }
 
   // Activation failed. Rather than report a machine as supervised when nothing
   // is running, try the headless fallback and say which one actually took.
@@ -426,6 +452,21 @@ export async function installSupervisor(
     if (fb) return { kind: "tmux", installed: true, summary: plan.fallback.summary };
   }
   return { kind: plan.kind, installed: false, summary: `${plan.summary} — written but not started` };
+}
+
+/** Run one command; a spawn that throws (the tool is absent) reads as a failure. */
+async function runQuietly(io: SupervisorIo, argv: string[]): Promise<number> {
+  try {
+    return (await io.run(argv)).exitCode;
+  } catch {
+    return 127;
+  }
+}
+
+/** Remove the `burrow-watch` tmux fallback session if it exists. True when one was removed. */
+async function removeFallbackSession(io: SupervisorIo): Promise<boolean> {
+  if ((await runQuietly(io, ["tmux", "has-session", "-t", `=${SERVICE_NAME}`])) !== 0) return false;
+  return (await runQuietly(io, ["tmux", "kill-session", "-t", `=${SERVICE_NAME}`])) === 0;
 }
 
 /** Where install.sh puts the burrow executable, and so what every unit invokes. */

@@ -903,6 +903,15 @@ folder connected only by `--token-ref` is started by resolving the ref in
 memory. A launch's dialog poll claims its session, and the watchdog never
 answers a claimed one.
 
+**A changed token restarts the session (0.26.0).** Each Claude session's
+launch record carries `token_fp`, a keyed fingerprint (HMAC-SHA256 under a
+local 0600 key, first 16 hex) of the token it started with, never the token. A
+detached start of a live session whose token now resolves to a different
+fingerprint kills and recreates it, and the document then carries
+`restarted: "token_changed"` (absent otherwise). A session started by 0.25.0 or
+earlier has no fingerprint and is restarted only when its channel is not
+`connected`.
+
 **Consent to the launch warnings.** Claude Code's Bypass Permissions warning
 and its development-channels warning accept a risk for the person, so they are
 answered only for a session whose consent is recorded as granted
