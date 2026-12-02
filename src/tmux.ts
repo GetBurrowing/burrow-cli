@@ -698,12 +698,32 @@ function whichBin(name: string, env: Record<string, string | undefined>): string
   return null;
 }
 
+/**
+ * A tmux argv as a UTF-8 client: `tmux -u ...`. NOT cosmetic.
+ *
+ * With no UTF-8 locale (LANG, LC_CTYPE and LC_ALL unset or `C`), tmux 3.7b and
+ * 3.8 write the TAB in `-F` output as an underscore. Every parser here splits
+ * those rows on tab, so `list-panes` yields no session and `burrow status` calls
+ * a running agent stale. The desktop app runs the CLI under launchd, which sets
+ * no locale: on wind (2026-12-02, tmux 3.8) the app's start screen polled a
+ * running agent for 90 s and then said it had not started. MEASURED there:
+ * byte 24 of `list-panes -F` is 0x5f under `env -i` and 0x09 with `-u` or with
+ * LANG set. `-u` asks for UTF-8 whatever the locale, so every caller gets it,
+ * not only the watchdog that `serviceLocale` (supervisor.ts) already covers.
+ */
+export function utf8TmuxArgv(argv: string[]): string[] {
+  const [bin, ...rest] = argv;
+  if (bin === undefined || basename(bin) !== TMUX || rest[0] === "-u") return argv;
+  return [bin, "-u", ...rest];
+}
+
 export function liveTmuxDeps(env: Record<string, string | undefined> = process.env): TmuxDeps {
   return {
     env,
     which: (name) => whichBin(name, env),
     async run(argv) {
-      const proc = Bun.spawn(argv, { env: env as Record<string, string>, stdout: "pipe", stderr: "pipe" });
+      // MUTATION-ANCHOR tmux-utf8-client
+      const proc = Bun.spawn(utf8TmuxArgv(argv), { env: env as Record<string, string>, stdout: "pipe", stderr: "pipe" });
       const [stdout, stderr, exitCode] = await Promise.all([
         new Response(proc.stdout).text(),
         new Response(proc.stderr).text(),

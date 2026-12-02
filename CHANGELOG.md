@@ -98,6 +98,15 @@ exit codes: 0 ok, 1 failed, 2 refused, 3 blocked on a person.
   for its window. The watchdog's sweep and `pane-status --answer` skip a claimed
   session, so a freshly installed watchdog can no longer send a second key onto
   a dialog the launch is answering. A dead or stale claim lapses.
+- **A running agent no longer reads as stale without a locale.** Every tmux
+  call is made as a UTF-8 client (`tmux -u`). With no LANG (the desktop app runs
+  the CLI under launchd), tmux 3.7b/3.8 printed the TAB in `-F` output as `_`,
+  the pane parser found no session, and `burrow status` called a live agent
+  `stale`: the app's start screen never left "Starting".
+- **`curl ... | sh` can answer the replace prompt.** install.sh reads the answer
+  from `/dev/tty` whenever stdin is not a terminal and `/dev/tty` opens; before,
+  a piped install read the script itself, got nothing, and always kept the old
+  version. `BURROW_INSTALL_PROMPT_STDIN=1` reads stdin instead (the tests).
 
 ## 0.24.0
 
