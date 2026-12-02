@@ -5,6 +5,12 @@
  * official installer without one. Ported from the 0.8.0 desktop branch
  * (01a0d6b9) in 01a22e1d stage 1. Bun is absent from PATH in every run; a stub
  * `curl` stands in for the download.
+ *
+ * PATH is the box's stub dir plus the lean dir from tool-free-path.ts, never
+ * `/usr/bin`: tmux's presence is decided by the stub alone. The Linux CI image
+ * installs tmux at /usr/bin/tmux, so a PATH carrying /usr/bin made "no tmux
+ * either" find the real one (red on CI, green on a Mac whose tmux is in
+ * /opt/homebrew/bin).
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
@@ -12,12 +18,15 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { INIT_RESULT_FIELDS } from "../src/commands/init_ref.ts";
+import { buildLeanBin, leanPath } from "./tool-free-path";
 
 const TEMPLATE = resolve(import.meta.dir, "..", "bin", "burrow.template");
 
 let workRoot: string;
+let leanBin: string;
 beforeAll(() => {
   workRoot = mkdtempSync(join(tmpdir(), "burrow-launcher-json."));
+  leanBin = buildLeanBin(join(workRoot, "lean-bin"));
 });
 afterAll(() => rmSync(workRoot, { recursive: true, force: true }));
 
@@ -70,7 +79,7 @@ function run(b: Box, args: string[], stdin = "y\n") {
   const r = spawnSync(b.launcher, args, {
     input: stdin,
     encoding: "utf8",
-    env: { PATH: `${b.stubBin}:/usr/bin:/bin`, HOME: b.home, BUN_INSTALL: b.bunInstall },
+    env: { PATH: leanPath({ stubBin: b.stubBin, leanBin }), HOME: b.home, BUN_INSTALL: b.bunInstall },
   });
   return { status: r.status ?? -1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 }
@@ -102,6 +111,8 @@ describe("launcher, bun absent, machine caller", () => {
 
   test("no tmux either: both steps from one call", () => {
     const b = box({ tmux: false });
+    // Constructed absence, checked: nothing on the PATH the launcher gets is tmux.
+    for (const dir of leanPath({ stubBin: b.stubBin, leanBin }).split(":")) expect(existsSync(join(dir, "tmux"))).toBe(false);
     const r = run(b, ["init", "--json"]);
     expect(r.status).toBe(3);
     const doc = JSON.parse(r.stdout) as { deps: { tmux: unknown }; human_steps: Array<{ kind: string; command: string }> };

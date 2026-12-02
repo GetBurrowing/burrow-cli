@@ -107,6 +107,13 @@ exit codes: 0 ok, 1 failed, 2 refused, 3 blocked on a person.
   from `/dev/tty` whenever stdin is not a terminal and `/dev/tty` opens; before,
   a piped install read the script itself, got nothing, and always kept the old
   version. `BURROW_INSTALL_PROMPT_STDIN=1` reads stdin instead (the tests).
+  Behaviour change for unattended installs: `ssh -t host 'curl ... | sh'` over
+  a different installed version now waits at the y/N replace prompt instead of
+  silently keeping the old version, and there is no `--yes` override.
+- **A cancelled `burrow login` reaps its harness.** On SIGTERM/SIGINT the CLI
+  now waits for the harness to exit (SIGKILL after 2 s) before exiting itself.
+  It used to exit right after the signal, which left the harness unreaped: in a
+  container whose PID 1 does not reap, it stayed a zombie.
 
 ## 0.24.0
 

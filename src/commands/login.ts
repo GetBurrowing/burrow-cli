@@ -78,7 +78,7 @@ export interface LoginProcess {
   /** Called with each stdout chunk. The harness's stdout is never forwarded. */
   onStdout(cb: (chunk: string) => void): void;
   exited: Promise<number>;
-  kill(): void;
+  kill(signal?: NodeJS.Signals): void;
 }
 
 export interface BrowserShim {
@@ -103,8 +103,11 @@ export interface LoginDeps {
   sleep(ms: number): Promise<void>;
   stdout(text: string): void;
   stderr(text: string): void;
-  /** Register a function the CLI calls on SIGTERM/SIGINT, so a cancelled login leaves no harness behind. */
-  onCancel?(fn: () => void): void;
+  /**
+   * Register a function the CLI calls on SIGTERM/SIGINT, so a cancelled login
+   * leaves no harness behind. The CLI exits only once its promise settles.
+   */
+  onCancel?(fn: () => void | Promise<void>): void;
   timeouts?: { loginMs?: number; browserWaitMs?: number; pollMs?: number };
 }
 
@@ -220,9 +223,9 @@ async function loginClaude(deps: LoginDeps, opts: LoginOptions, bin: string, emi
     proc.onStdout(() => {});
     // A cancelled login exits without reaching `finally`: stop the harness AND
     // remove the shim directory here (measured on rock: it was left behind).
-    deps.onCancel?.(() => {
-      proc.kill();
+    deps.onCancel?.(async () => {
       shim?.cleanup();
+      await stopHarness(proc, deps.sleep);
     });
     const started = deps.now();
     const deadline = started + (deps.timeouts?.loginMs ?? LOGIN_TIMEOUT_MS);
@@ -284,7 +287,7 @@ async function loginCodex(deps: LoginDeps, opts: LoginOptions, bin: string, emit
   proc.onStdout((chunk) => {
     output += chunk;
   });
-  deps.onCancel?.(() => proc.kill());
+  deps.onCancel?.(() => stopHarness(proc, deps.sleep));
   const started = deps.now();
   const deadline = started + (deps.timeouts?.loginMs ?? LOGIN_TIMEOUT_MS);
   let shown = false;
@@ -317,6 +320,30 @@ async function loginCodex(deps: LoginDeps, opts: LoginOptions, bin: string, emit
  * The `$BROWSER` shim: a two-line sh script in a fresh 0700 directory that
  * appends its arguments to a file beside it and exits 0. It opens nothing.
  */
+/** How long a cancelled login waits for the harness after SIGTERM, then after SIGKILL. */
+const CANCEL_TERM_WAIT_MS = 2_000;
+const CANCEL_KILL_WAIT_MS = 1_000;
+
+/**
+ * Stop the harness on cancel AND wait for it to exit, so this process reaps it
+ * before exiting. Exiting straight after the signal orphaned the harness
+ * unreaped: under an init that does not reap (a container whose PID 1 is
+ * `tail -f /dev/null`, as on the Linux CI runner) it stayed a zombie for good,
+ * measured 2026-12-02. A harness that ignores SIGTERM gets SIGKILL.
+ */
+export async function stopHarness(proc: LoginProcess, sleep: (ms: number) => Promise<void>): Promise<void> {
+  let exited = false;
+  const done = proc.exited.then(
+    () => void (exited = true),
+    () => void (exited = true),
+  );
+  proc.kill("SIGTERM");
+  await Promise.race([done, sleep(CANCEL_TERM_WAIT_MS)]);
+  if (exited) return;
+  proc.kill("SIGKILL");
+  await Promise.race([done, sleep(CANCEL_KILL_WAIT_MS)]);
+}
+
 export function liveBrowserShim(): BrowserShim {
   const dir = mkdtempSync(join(tmpdir(), "burrow-login-"));
   chmodSync(dir, 0o700);
@@ -350,7 +377,7 @@ export function liveLoginDeps(env: Env = process.env): LoginDeps {
           for (const l of listeners) l(text);
         }
       })().catch(() => {});
-      return { onStdout: (cb) => void listeners.push(cb), exited: proc.exited, kill: () => proc.kill() };
+      return { onStdout: (cb) => void listeners.push(cb), exited: proc.exited, kill: (signal) => proc.kill(signal) };
     },
     run: liveRun,
     isExecutable: liveIsExecutable,
@@ -365,8 +392,10 @@ export function liveLoginDeps(env: Env = process.env): LoginDeps {
     stderr: (t) => void process.stderr.write(t),
     onCancel: (fn) => {
       for (const sig of ["SIGTERM", "SIGINT"] as const) process.once(sig, () => {
-        fn();
-        process.exit(130);
+        void Promise.resolve()
+          .then(fn)
+          .catch(() => {})
+          .finally(() => process.exit(130));
       });
     },
   };
