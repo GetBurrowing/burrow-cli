@@ -310,6 +310,8 @@ describe("a real run: bridge, shim and a scripted engine", () => {
     await until(() => sock.pushes("reply").length === 1);
     // Requirement 2 through the whole stack: neither reasoning shape posts.
     expect(sock.pushes("reply")).toEqual([{ space_id: SPACE, content: "ANSWER" }]);
+    // The bridge pushes usage_event after the reply resolves, so wait for it rather than racing it.
+    await until(() => sock.pushes("usage_event").length === 1);
     expect(sock.pushes("usage_event")[0]).toMatchObject({ metadata: { harness: "openai_compatible" } });
 
     // The model request carried the key; the engine had sent its own placeholder.
