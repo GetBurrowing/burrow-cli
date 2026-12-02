@@ -86,6 +86,10 @@ export interface HumanStep {
   /** e.g. `start_agent_session`, `keychain_unlock`. */
   kind: string;
   text: string;
+  /** The exact command a human runs, when there is one. Shown, never run. Names only, never a value. */
+  command?: string;
+  /** An official page explaining the step. */
+  url?: string;
 }
 
 export interface StampError {

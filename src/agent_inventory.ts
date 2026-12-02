@@ -76,6 +76,23 @@ export function lastVerdict(text: string | null): string {
 /* What a Claude config file says, minus every secret                         */
 /* ------------------------------------------------------------------------- */
 
+/**
+ * Where a credential sits at rest, decided from the SHAPE of a stored token
+ * slot (a ref's scheme, an env reference, a non-empty literal). The value is
+ * never kept, compared or printed. `keychain`/`file`: a ref; `env`: an
+ * environment reference; `inline`: the value itself in a config file; `none`.
+ */
+export type TokenAtRest = "keychain" | "file" | "env" | "inline" | "none";
+
+/** {@link TokenAtRest} of one stored token slot. Pure; keeps nothing. */
+export function atRestOf(slot: string | null | undefined): TokenAtRest {
+  if (slot === null || slot === undefined || slot.trim() === "") return "none";
+  if (slot.startsWith("keychain:")) return "keychain";
+  if (slot.startsWith("file:")) return "file";
+  if (/^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(slot.trim())) return "env";
+  return "inline";
+}
+
 /** One folder's Burrow entries, as identity only. Never a token. */
 export interface EntryIdentity {
   /** burrow-channel (or, unmigrated, suite-channel) env BURROW_RUNTIME_ID, else SUITE_RUNTIME_ID, or null. */
@@ -84,6 +101,11 @@ export interface EntryIdentity {
   channelUrl: string | null;
   /** The tools entry's url (`burrow`, or an unmigrated folder's old id from legacy_names.ts), or null. */
   toolsUrl: string | null;
+  /**
+   * The SHAPE of the channel entry's token slot (BURROW_TOKEN, else
+   * SUITE_TOKEN), when it has one. Never the value. Absent: no token slot.
+   */
+  tokenAtRest?: TokenAtRest;
 }
 
 /** ~/.claude.json reduced to what the inventory may know. */
@@ -107,10 +129,13 @@ function identityOf(servers: unknown): EntryIdentity | null {
   const hasTools = typeof tools === "object" && tools !== null;
   if (!hasChannel && !hasTools) return null;
   const env = hasChannel && typeof channel.env === "object" && channel.env !== null ? channel.env : {};
+  // Classified here and dropped: only the shape leaves this function.
+  const tokenAtRest = atRestOf(entryValue(env, "TOKEN"));
   return {
     runtimeId: entryValue(env, "RUNTIME_ID") ?? null,
     channelUrl: entryValue(env, "URL") ?? null,
     toolsUrl: hasTools ? str(tools.url) : null,
+    ...(tokenAtRest === "none" ? {} : { tokenAtRest }),
   };
 }
 
@@ -242,6 +267,11 @@ export interface InventorySource {
   canon?(dir: string): string;
   /** The project keys Claude Code may store a folder's local entries under. Default: the folder alone. */
   keysFor?(dir: string): string[];
+  /**
+   * Whether a non-empty token is saved beside `dir`'s record. A yes/no, never
+   * the value. Default: no.
+   */
+  tokenSaved?(dir: string): boolean;
 }
 
 export interface InventoryRow {
@@ -255,6 +285,15 @@ export interface InventoryRow {
   verdict: string | null;
   recorded: boolean;
   wiring: Wiring;
+  /** Where this agent's credential sits at rest. A class, never the value. */
+  token_at_rest: TokenAtRest;
+  /**
+   * Whether the running agent's process tree holds the token VALUE in a
+   * child's environment: the Claude channel when its entry carries the token
+   * (literal or env reference), the Codex bridge (CODEX_SUITE_MCP_BEARER) and
+   * DeepSeek's dsh (BURROW_RUNTIME_TOKEN). Surfaced, not hidden.
+   */
+  token_in_child_env: boolean;
   /** Not emitted in the contract: what doctor names when it reports cross-wiring. */
   claims: WiringClaim[];
 }
@@ -275,14 +314,57 @@ function suiteUrlFromTools(url: string | null): string | null {
   }
 }
 
-function rootConfig(src: InventorySource, dir: string): { runtimeId: string; suiteUrl: string } | null {
+function rootConfig(src: InventorySource, dir: string): { runtimeId: string; suiteUrl: string; tokenRef: string | null } | null {
   const text = src.readFile(join(dir, ROOT_CONFIG_FILE));
   if (text === null) return null;
   try {
     const c = parseConfig(text);
-    return { runtimeId: c.runtimeId, suiteUrl: c.suiteUrl };
+    return { runtimeId: c.runtimeId, suiteUrl: c.suiteUrl, tokenRef: c.tokenRef ?? null };
   } catch {
     return null;
+  }
+}
+
+/**
+ * Where a folder record's credential sits: a token saved beside the record
+ * first (it wins wherever a token is looked up, host/manager.ts tokenOf), then
+ * the record's ref, then its env name.
+ */
+export function recordAtRest(record: AgentConnection["record"] | null, tokenSaved: boolean): TokenAtRest {
+  if (record === null) return "none";
+  if (tokenSaved) return "inline";
+  if (record.tokenRef !== undefined) return atRestOf(record.tokenRef);
+  if (record.tokenEnv !== undefined) return "env";
+  return "none";
+}
+
+/** One row's token fields, by kind. Pure. */
+export function tokenFields(
+  kind: RosterEntry["kind"] | null,
+  record: AgentConnection["record"] | null,
+  tokenSaved: boolean,
+  entry: EntryIdentity | null | undefined,
+  own: { tokenRef: string | null } | null,
+): { token_at_rest: TokenAtRest; token_in_child_env: boolean } {
+  switch (kind) {
+    case "hermes":
+      // The Hermes channel reads the sanctioned 0600 token file the stamp materialises.
+      return { token_at_rest: "file", token_in_child_env: false };
+    case "openclaw":
+      return { token_at_rest: atRestOf(own?.tokenRef), token_in_child_env: false };
+    case "codex":
+    case "deepseek": {
+      const fromRecord = recordAtRest(record, tokenSaved);
+      return { token_at_rest: fromRecord === "none" && own !== null ? atRestOf(own.tokenRef) : fromRecord, token_in_child_env: true };
+    }
+    default: {
+      // Claude, or a folder never launched: its channel entry is what runs.
+      if (entry !== null && entry !== undefined && entry.tokenAtRest !== undefined) {
+        const t = entry.tokenAtRest;
+        return { token_at_rest: t, token_in_child_env: t === "inline" || t === "env" };
+      }
+      return { token_at_rest: recordAtRest(record, tokenSaved), token_in_child_env: false };
+    }
   }
 }
 
@@ -363,11 +445,13 @@ export async function inventoryRows(src: InventorySource, detect: DetectState): 
     const runtimeId = record?.runtimeId || entry?.runtimeId || own?.runtimeId || null;
     const suiteUrl = record?.suiteUrl || own?.suiteUrl || suiteUrlFromTools(entry?.toolsUrl ?? null) || null;
     const base = { root: dir, runtime_id: runtimeId, suite_url: suiteUrl, channel: "unknown" as const, recorded: record !== null, wiring, claims };
+    const saved = record !== null && (src.tokenSaved?.(dir) ?? false);
+    const tokens = (kind: RosterEntry["kind"] | null) => tokenFields(kind, record, saved, entry, own);
 
     const launched = rosterByDir.get(dir) ?? [];
     if (launched.length === 0) {
       const { session, state } = await firstPresent(neverLaunchedCandidates(src, dir, runtimeId), null, detect);
-      rows.push({ ...base, session, kind: null, state, verdict: null });
+      rows.push({ ...base, ...tokens(null), session, kind: null, state, verdict: null });
       continue;
     }
     for (const e of [...launched].sort((x, y) => (x.session < y.session ? -1 : x.session > y.session ? 1 : 0))) {
@@ -377,6 +461,7 @@ export async function inventoryRows(src: InventorySource, detect: DetectState): 
       const found = await firstPresent(twin === null ? [e.session] : [e.session, twin], e.kind, detect);
       rows.push({
         ...base,
+        ...tokens(e.kind),
         session: found.state === "none" ? e.session : found.session,
         kind: e.kind,
         state: recordedState(found.state),

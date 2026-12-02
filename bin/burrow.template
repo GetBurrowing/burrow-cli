@@ -47,18 +47,164 @@ burrow_ask() {
 	printf '%s' "$_reply"
 }
 
-bootstrap_bun() {
-	printf 'burrow: bun is not installed, and burrow init needs it.\n' >&2
-	printf 'install bun now with the official installer from https://bun.sh? [y/N] ' >&2
-	reply="$(burrow_ask)"
-	printf '\n' >&2
-	case "$reply" in
-	y | Y | yes | YES | Yes) : ;;
-	*)
-		printf 'burrow: not installing bun. Install it from https://bun.sh, then re-run burrow init.\n' >&2
-		exit 1
-		;;
+# ------------------------------------------------------- machine callers ---
+# A caller that passes --json (the desktop app) gets ONE JSON document on
+# stdout and an exit code, and is NEVER prompted: nothing here reads /dev/tty
+# or stdin on that path. With bun absent that document is the
+# `burrow init --json` shape (src/commands/init_ref.ts), blocked (exit 3) on
+# the install_bun human step naming the official command and page.
+# `burrow secret` is always a machine verb, so it counts too. `--install-bun`
+# is the explicit consent: it runs the same official bootstrap below without a
+# prompt.
+BURROW_JSON=0
+BURROW_INSTALL_BUN=0
+for _arg in "$@"; do
+	case "$_arg" in
+	--) break ;;
+	--json) BURROW_JSON=1 ;;
+	--install-bun) BURROW_INSTALL_BUN=1 ;;
 	esac
+done
+case "${1:-}" in
+secret) BURROW_JSON=1 ;;
+esac
+
+BUN_INSTALL_COMMAND='curl -fsSL https://bun.sh/install | bash'
+BUN_INSTALL_URL='https://bun.sh/docs/installation'
+
+# The tmux half of the deps object. Present/absent and the path, nothing else.
+tmux_json() {
+	_tmux="$(command -v tmux 2>/dev/null || true)"
+	case "$_tmux" in
+	'' | *\"* | *\\*) printf '{"present": false, "version": null, "path": null}' ;;
+	*) printf '{"present": true, "version": null, "path": "%s"}' "$_tmux" ;;
+	esac
+}
+
+# The command a human runs to install tmux here. Shown, never run. Mirrors
+# init_ref.ts tmuxInstallCommand, so one Connect gets the same step whether bun
+# is missing (this file) or present (the TypeScript init).
+TMUX_INSTALL_URL='https://github.com/tmux/tmux/wiki/Installing'
+tmux_install_command() {
+	if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+		printf 'brew install tmux'
+	elif command -v apt-get >/dev/null 2>&1; then
+		printf 'sudo apt-get install -y tmux'
+	elif command -v dnf >/dev/null 2>&1; then
+		printf 'sudo dnf install -y tmux'
+	elif command -v apk >/dev/null 2>&1; then
+		printf 'sudo apk add tmux'
+	else
+		printf "install tmux with your system's package manager"
+	fi
+}
+
+# The install_tmux human step, with a leading comma, when tmux is absent:
+# a machine missing BOTH deps gets both steps from ONE Connect.
+tmux_step_json() {
+	if command -v tmux >/dev/null 2>&1; then return 0; fi
+	cat <<EOF_TMUX
+,
+    {
+      "kind": "install_tmux",
+      "text": "tmux is not installed. Agents need it to outlive the app or terminal that started them. Install it, then connect again.",
+      "command": "$(tmux_install_command)",
+      "url": "$TMUX_INSTALL_URL"
+    }
+EOF_TMUX
+}
+
+# Exit 3 with the one document. Field order is init_ref.ts INIT_RESULT_FIELDS.
+emit_bun_missing() {
+	cat <<EOF_JSON
+{
+  "contract_version": 1,
+  "ok": false,
+  "changed": false,
+  "connection": {
+    "suite_url": "",
+    "runtime_id": "",
+    "token_ref": null,
+    "keychain_service": null,
+    "dir": ""
+  },
+  "deps": {
+    "bun": {"present": false, "version": null, "path": null},
+    "tmux": $(tmux_json)
+  },
+  "watchdog": {
+    "requested": false,
+    "installed": null,
+    "kind": null,
+    "summary": null
+  },
+  "human_steps": [
+    {
+      "kind": "install_bun",
+      "text": "bun is not installed. The burrow CLI runs on bun. Install it with the official installer, then try again.",
+      "command": "$BUN_INSTALL_COMMAND",
+      "url": "$BUN_INSTALL_URL"
+    }$(tmux_step_json)
+  ],
+  "error": {
+    "code": "bun_missing",
+    "message": "bun is not installed or not on PATH"
+  }
+}
+EOF_JSON
+	exit 3
+}
+
+# `burrow status --json` with bun absent: nothing can be connected or running
+# on this machine yet (the CLI itself cannot run), so the answer is the STATUS
+# contract's own shape, not the init document: no connection, no agents, plus
+# the bun_missing error and its step, exit 3. A caller reading status (the
+# desktop app, before its first Connect) gets a document it can show as "not
+# connected yet" instead of an unreadable one. Field order is
+# src/commands/status.ts renderStatusDocument, with the two additive fields.
+emit_status_bun_missing() {
+	cat <<EOF_JSON
+{
+  "contract_version": 1,
+  "suite_version": null,
+  "connection": null,
+  "legacy_connection": null,
+  "watchdog": null,
+  "agents": [],
+  "human_steps": [
+    {
+      "kind": "install_bun",
+      "text": "bun is not installed. The burrow CLI runs on bun. Connecting this Mac installs it.",
+      "command": "$BUN_INSTALL_COMMAND",
+      "url": "$BUN_INSTALL_URL"
+    }
+  ],
+  "error": {
+    "code": "bun_missing",
+    "message": "bun is not installed or not on PATH"
+  }
+}
+EOF_JSON
+	exit 3
+}
+
+bootstrap_bun() {
+	if [ "$BURROW_INSTALL_BUN" -eq 1 ]; then
+		# Consent was given on the command line. No prompt, no /dev/tty.
+		printf 'burrow: bun is not installed; installing it with the official installer from https://bun.sh (--install-bun).\n' >&2
+	else
+		printf 'burrow: bun is not installed, and burrow init needs it.\n' >&2
+		printf 'install bun now with the official installer from https://bun.sh? [y/N] ' >&2
+		reply="$(burrow_ask)"
+		printf '\n' >&2
+		case "$reply" in
+		y | Y | yes | YES | Yes) : ;;
+		*)
+			printf 'burrow: not installing bun. Install it from https://bun.sh, then re-run burrow init.\n' >&2
+			exit 1
+			;;
+		esac
+	fi
 
 	# unzip belongs on this list because the bun.sh installer downloads a zip
 	# and unzips it: without unzip the installer fails partway, leaving a
@@ -73,6 +219,7 @@ bootstrap_bun() {
 			printf 'burrow: %s is needed to install bun, and is not on PATH.\n' "$tool" >&2
 			printf 'burrow: install %s yourself (burrow never runs a package manager, and never sudo), then re-run burrow init.\n' \
 				"$tool" >&2
+			[ "$BURROW_JSON" -eq 1 ] && emit_bun_missing
 			exit 127
 		fi
 	done
@@ -86,9 +233,12 @@ bootstrap_bun() {
 			exit 1
 		}
 	# Installs under $BUN_INSTALL (default ~/.bun), which the user owns. Never sudo.
-	if ! curl -fsSL https://bun.sh/install -o "$installer" || ! bash "$installer"; then
+	# The installer's own chatter goes to stderr: under --json stdout carries
+	# exactly one document, from the CLI this execs into.
+	if ! curl -fsSL --max-time 300 https://bun.sh/install -o "$installer" || ! bash "$installer" >&2; then
 		rm -f "$installer"
 		printf 'burrow: installing bun failed. See https://bun.sh for manual instructions.\n' >&2
+		[ "$BURROW_JSON" -eq 1 ] && emit_bun_missing
 		exit 1
 	fi
 	rm -f "$installer"
@@ -109,6 +259,16 @@ if ! command -v bun >/dev/null 2>&1; then
 	if [ -x "$(bun_bin_dir)/bun" ]; then
 		PATH="$(bun_bin_dir):$PATH"
 		export PATH
+	fi
+fi
+
+if ! command -v bun >/dev/null 2>&1; then
+	if [ "$BURROW_INSTALL_BUN" -eq 1 ]; then
+		bootstrap_bun
+	elif [ "$BURROW_JSON" -eq 1 ] && [ "${1:-}" = status ]; then
+		emit_status_bun_missing
+	elif [ "$BURROW_JSON" -eq 1 ]; then
+		emit_bun_missing
 	fi
 fi
 

@@ -48,10 +48,14 @@ import {
   STAMPED_KINDS,
   inventoryRows,
   lastVerdict,
+  recordAtRest,
   recordedState,
   type InventoryRow,
   type InventorySource,
+  type TokenAtRest,
 } from "../agent_inventory.ts";
+import { LAUNCHD_LABEL, SERVICE_NAME, supervisorPlan } from "../supervisor.ts";
+import type { TmuxDeps } from "../tmux.ts";
 import { VERSION, CLI_NAME } from "../version.ts";
 import { parseRoster, rosterPath, type RosterEntry } from "../roster.ts";
 import { STAMP_FILE } from "../stamp.ts";
@@ -409,11 +413,15 @@ async function sayAgents(
  * `contract_version` 1, ADDITIVE ONLY: a field may be added, never renamed,
  * retyped or removed without a bump. Field names MATCH the desktop branch's
  * StatusDocument (01a0d6b9, src/commands/status_json.ts at 054671a2), so the
- * suite-desktop-mac decoder (agents required with a String session, every
+ * burrow-desktop-mac decoder (agents required with a String session, every
  * other field optional) reads this document unchanged.
  *
- * NO TOKEN VALUE AND NO TOKEN FIELD. NO RUNTIME ID FROM THE LEGACY CONNECTION:
- * the 0.7.0 machine connection appears only as `legacy_connection`.
+ * NO TOKEN VALUE, ANYWHERE. 0.24.0 added the desktop contract's token
+ * METADATA: `connection.token_ref` (a ref string, `keychain:<item>` or
+ * `file:<path>` — names a place, never holds a value), `token_at_rest` (a
+ * class decided from the SHAPE of a stored slot) and `token_in_child_env` (a
+ * boolean). NO RUNTIME ID FROM THE LEGACY CONNECTION: the 0.7.0 machine
+ * connection appears only as `legacy_connection`.
  */
 export const STATUS_CONTRACT_VERSION = 1 as const;
 
@@ -434,15 +442,35 @@ export interface StatusAgentRow {
   /** Whether the folder has a saved per-folder connection. */
   recorded: boolean;
   wiring: InventoryRow["wiring"];
+  /** Where this agent's credential sits at rest: keychain, file, env, inline or none. Never the value. */
+  token_at_rest: TokenAtRest;
+  /** Whether the running agent holds the token value in a child process's environment. */
+  token_in_child_env: boolean;
+}
+
+/** The watchdog (`burrow watch`) as the service manager has it. */
+export interface WatchdogState {
+  /** Its LaunchAgent plist or systemd user unit exists. */
+  installed: boolean;
+  /** The service manager has it loaded, or its tmux fallback session exists. */
+  loaded: boolean;
 }
 
 export interface StatusDocument {
   contract_version: typeof STATUS_CONTRACT_VERSION;
   suite_version: string;
   /** The record for `--dir` (or the working directory), or null. */
-  connection: { dir: string; suite_url: string; runtime_id: string } | null;
+  connection: {
+    dir: string;
+    suite_url: string;
+    runtime_id: string;
+    /** The record's token REF (`keychain:<item>` or `file:<path>`), or null. Never a value. */
+    token_ref: string | null;
+    token_at_rest: TokenAtRest;
+  } | null;
   /** A 0.7.0 machine-level connection, assigned to no folder, or null. */
   legacy_connection: { suite_url: string; runtime_id: string } | null;
+  watchdog: WatchdogState;
   agents: StatusAgentRow[];
 }
 
@@ -451,8 +479,14 @@ export const STATUS_FIELDS = [
   "suite_version",
   "connection",
   "legacy_connection",
+  "watchdog",
   "agents",
 ] as const satisfies readonly (keyof StatusDocument)[];
+
+/** The fields of a non-null `connection`, in order. */
+export const CONNECTION_FIELDS = ["dir", "suite_url", "runtime_id", "token_ref", "token_at_rest"] as const satisfies readonly (keyof NonNullable<
+  StatusDocument["connection"]
+>)[];
 
 export const AGENT_FIELDS = [
   "session",
@@ -465,6 +499,8 @@ export const AGENT_FIELDS = [
   "verdict",
   "recorded",
   "wiring",
+  "token_at_rest",
+  "token_in_child_env",
 ] as const satisfies readonly (keyof StatusAgentRow)[];
 
 export interface StatusJsonInput {
@@ -473,17 +509,30 @@ export interface StatusJsonInput {
   connection: AgentConnection | null;
   legacy: { suiteUrl: string; runtimeId: string } | null;
   detect(session: string, kind: InventoryRow["kind"]): Promise<InventoryRow["state"]>;
+  /** The watchdog's state. Optional: absent reads as not installed, not loaded. */
+  watchdog?(): Promise<WatchdogState>;
 }
 
 /** The document. Pure given its input. */
 export async function statusDocument(input: StatusJsonInput): Promise<StatusDocument> {
   const rows = await inventoryRows(input.source, input.detect);
   const c = input.connection?.record ?? null;
+  const watchdog = input.watchdog === undefined ? { installed: false, loaded: false } : await input.watchdog();
   return {
     contract_version: STATUS_CONTRACT_VERSION,
     suite_version: VERSION,
-    connection: c === null ? null : { dir: c.dir, suite_url: c.suiteUrl, runtime_id: c.runtimeId },
+    connection:
+      c === null
+        ? null
+        : {
+            dir: c.dir,
+            suite_url: c.suiteUrl,
+            runtime_id: c.runtimeId,
+            token_ref: c.tokenRef ?? null,
+            token_at_rest: recordAtRest(c, input.source.tokenSaved?.(c.dir) ?? false),
+          },
     legacy_connection: input.legacy === null ? null : { suite_url: input.legacy.suiteUrl, runtime_id: input.legacy.runtimeId },
+    watchdog: { installed: watchdog.installed, loaded: watchdog.loaded },
     agents: rows.map((r) => ({
       session: r.session,
       kind: r.kind,
@@ -495,6 +544,8 @@ export async function statusDocument(input: StatusJsonInput): Promise<StatusDocu
       verdict: r.verdict,
       recorded: r.recorded,
       wiring: r.wiring,
+      token_at_rest: r.token_at_rest,
+      token_in_child_env: r.token_in_child_env,
     })),
   };
 }
@@ -503,6 +554,12 @@ export async function statusDocument(input: StatusJsonInput): Promise<StatusDocu
 export function renderStatusDocument(doc: StatusDocument): string {
   const ordered: Record<string, unknown> = {};
   for (const k of STATUS_FIELDS) ordered[k] = doc[k];
+  if (doc.connection !== null) {
+    const c: Record<string, unknown> = {};
+    for (const k of CONNECTION_FIELDS) c[k] = doc.connection[k];
+    ordered.connection = c;
+  }
+  ordered.watchdog = { installed: doc.watchdog.installed, loaded: doc.watchdog.loaded };
   ordered.agents = doc.agents.map((a) => {
     const o: Record<string, unknown> = {};
     for (const k of AGENT_FIELDS) o[k] = a[k];
@@ -531,7 +588,54 @@ export function liveStatusJsonInput(
     connection: readAgentConnection(env, dir).connection,
     legacy,
     detect: (session, kind) => detectState(session, tmux, agentNameForKind(kind ?? "claude")),
+    watchdog: () => liveWatchdogState(env.HOME ?? "", process.platform, tmux, readFileOrNull),
   };
+}
+
+/** The watchdog's unit file: what `burrow init` and `burrow watch` write, or null where there is none. */
+export function watchdogUnitPath(platform: NodeJS.Platform, home: string): string | null {
+  if (home === "") return null;
+  const plan = supervisorPlan({ platform, home, binary: "", intervalSeconds: 60 });
+  return plan.kind === "launchd" || plan.kind === "systemd" ? plan.path : null;
+}
+
+/** The argv that asks the service manager whether the watchdog is loaded, or null where there is none. Read-only. */
+export function watchdogLoadedArgv(platform: NodeJS.Platform, uid: number): string[] | null {
+  if (platform === "darwin") return ["launchctl", "print", `gui/${uid}/${LAUNCHD_LABEL}`];
+  if (platform === "linux") return ["systemctl", "--user", "is-active", "--quiet", `${SERVICE_NAME}.service`];
+  return null;
+}
+
+/**
+ * The live watchdog state. `installed`: its unit file exists. `loaded`: the
+ * service manager has it, or its tmux fallback session exists. Reads only.
+ */
+export async function liveWatchdogState(
+  home: string,
+  platform: NodeJS.Platform,
+  tmux: Pick<TmuxDeps, "run">,
+  readFile: (path: string) => string | null,
+): Promise<WatchdogState> {
+  const unit = watchdogUnitPath(platform, home);
+  const installed = unit !== null && readFile(unit) !== null;
+  let loaded = false;
+  const argv = watchdogLoadedArgv(platform, process.getuid?.() ?? 501);
+  if (argv !== null) {
+    try {
+      const p = Bun.spawnSync(argv, { stdout: "ignore", stderr: "ignore", stdin: "ignore" });
+      loaded = p.exitCode === 0;
+    } catch {
+      loaded = false;
+    }
+  }
+  if (!loaded) {
+    try {
+      loaded = (await tmux.run([TMUX, "has-session", "-t", `=${SERVICE_NAME}`])).exitCode === 0;
+    } catch {
+      loaded = false;
+    }
+  }
+  return { installed, loaded };
 }
 
 /** The live file read: text, or null for anything unreadable. */

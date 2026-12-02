@@ -333,6 +333,26 @@ export function writeAgentRecord(
   return { configPath: recordPath, changed: true };
 }
 
+/**
+ * Blank the token saved beside `dir`'s record, keeping its operator header
+ * values. For a folder re-connected by REFERENCE (`burrow init --token-ref`):
+ * a stored token wins over the record's `tokenRef` wherever a token is looked
+ * up (host/manager.ts tokenOf), so a literal left from an earlier init would
+ * keep the folder on the old credential. Writes nothing when there is no file
+ * or its token is already empty, and nothing for any other folder. Returns
+ * whether it wrote.
+ */
+export function clearAgentToken(env: Env, dir: string, options: AgentWriteOptions = {}): boolean {
+  const canon = canonicalDir(dir);
+  const saved = readAgentSecrets(env, canon);
+  if (saved === null || saved.token === "") return false;
+  const credsPath = agentCredentialsPath(env, canon);
+  assertWritable(credsPath, options.probe ?? gitProbe);
+  mkdirSync(dirname(credsPath), { recursive: true, mode: 0o700 });
+  atomicWrite(credsPath, `${JSON.stringify({ token: "", headers: saved.headers }, null, 2)}\n`, 0o600);
+  return true;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Read                                                                       */
 /* ------------------------------------------------------------------------- */

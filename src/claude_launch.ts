@@ -29,7 +29,7 @@ import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSyn
 import { dirname } from "node:path";
 import { stateEntry } from "./paths.ts";
 
-export type LaunchOutcome = "pending" | "ready" | "timeout" | "gone";
+export type LaunchOutcome = "pending" | "ready" | "timeout" | "gone" | "needs_consent";
 
 export interface LaunchRecord {
   version: 1;

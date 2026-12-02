@@ -238,14 +238,18 @@ fetch() {
 }
 
 # ----------------------------------------------------------------- prompt ----
-# Reads a single line. When piped through sh the script itself owns stdin, so
-# prefer the controlling terminal and fall back to stdin (which is what the
-# tests drive).
+# Reads a single line. Under `curl ... | sh` the script itself is stdin, so the
+# answer has to come from the controlling terminal: read /dev/tty whenever
+# stdin is NOT a terminal and /dev/tty can be opened. (Before 0.25.0 the test
+# was inverted: /dev/tty was read only when stdin already was a terminal, so a
+# piped install read the pipe, got nothing, and always kept the old version.
+# Ryan hit it on wind: "keeping burrow 0.24.0. nothing changed.")
+# BURROW_INSTALL_PROMPT_STDIN=1 reads stdin instead: the tests drive it.
 ask() {
 	# The prompt is printed by the caller so that it lands on stdout rather
 	# than being swallowed by the command substitution reading this reply.
 	_reply=""
-	if [ -r /dev/tty ] && [ -t 0 ]; then
+	if [ "${BURROW_INSTALL_PROMPT_STDIN:-}" != 1 ] && [ ! -t 0 ] && (: </dev/tty) 2>/dev/null; then
 		IFS= read -r _reply </dev/tty || _reply=""
 	else
 		IFS= read -r _reply || _reply=""

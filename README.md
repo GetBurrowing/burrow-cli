@@ -778,9 +778,20 @@ optional.
 | --- | --- | --- |
 | `contract_version` | number | `1` |
 | `suite_version` | string | This CLI's version |
-| `connection` | object or null | `{dir, suite_url, runtime_id}`: the record for `--dir` (or the working directory), or null when that folder has none |
+| `connection` | object or null | `{dir, suite_url, runtime_id, token_ref, token_at_rest}`: the record for `--dir` (or the working directory), or null when that folder has none |
 | `legacy_connection` | object or null | `{suite_url, runtime_id}`: a machine-level connection saved by 0.7.0 or earlier. It is assigned to no folder, and no agent row ever takes its runtime id |
+| `watchdog` | object | `{installed, loaded}` (0.24.0). `installed`: the `burrow watch` LaunchAgent plist or systemd user unit exists. `loaded`: the service manager has it loaded, or its `burrow-watch` tmux fallback session exists |
 | `agents` | array | One row per roster entry, plus one per folder that has a record or Burrow entries in `~/.claude.json` and no roster entry. Ordered by root, then session |
+
+A non-null `connection`:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `dir` | string | The agent folder the record belongs to |
+| `suite_url` | string | The install URL |
+| `runtime_id` | string | The runtime the folder is federated as |
+| `token_ref` | string or null | 0.24.0. The record's token reference, `keychain:<item>` or `file:<absolute path>`. It names where the token is, never the token. null when the record holds no ref |
+| `token_at_rest` | string | 0.24.0. Where the folder's token sits: `keychain` or `file` (a ref), `env` (read from an environment variable at launch), `inline` (the value saved in the folder's 0600 credentials file), `none` |
 
 Each `agents` row:
 
@@ -796,11 +807,117 @@ Each `agents` row:
 | `verdict` | string or null | The last stamp verdict for `hermes` and `openclaw`; null for other kinds |
 | `recorded` | boolean | Whether the folder has a saved per-folder connection |
 | `wiring` | string | `match`: the record, the local Claude entry and `.mcp.json` agree. `cross_wired`: two of them name different runtimes or hosts. `unrecorded`: no record and nothing disagrees. `unknown`: nothing to compare, or `~/.claude.json` unreadable |
+| `token_at_rest` | string | 0.24.0. Where this agent's token sits, with the values `connection.token_at_rest` uses. Claude (and a folder never launched): the shape of its channel entry's token, else its record. Hermes: `file` (the channel's 0600 token file). OpenClaw: its `burrow.json` ref. Codex and DeepSeek: the folder's record |
+| `token_in_child_env` | boolean | 0.24.0. Whether the running agent holds the token VALUE in a child process's environment: Claude when its channel entry carries the token (`inline` or `env`), and always for Codex (the bridge's `CODEX_SUITE_MCP_BEARER`) and DeepSeek (`BURROW_RUNTIME_TOKEN`) |
 
-There is no token value and no token field anywhere in the document.
+There is no token value anywhere in the document. The token fields are
+metadata: a ref names a place, `token_at_rest` is decided from the shape of a
+stored slot, and neither reads nor prints the value.
 
 **`contract_version: 1` changes additively only.** A new field may appear. An
 existing field is never renamed, retyped or removed without bumping the version.
+
+## Desktop app contract (`secret`, `init --json`, `harness`, `login`, `--detach`)
+
+0.24.0 ported the verbs the Burrow desktop app runs from the 0.8.0 desktop
+branch. Each prints **exactly one JSON document** on stdout (indent 2, trailing
+newline); human lines go to stderr. Exit codes are the stamp contract's: `0`
+ok, `1` failed, `2` refused, `3` blocked on a human. `contract_version` is `1`
+and changes additively only.
+
+### `burrow secret put|delete --keychain-service S --item NAME`
+
+Writes or deletes one macOS keychain item. **The value is read from stdin only**
+(a pipe, never a terminal) and never from argv: `--value`, `--password`,
+`--token` and `-w` are refused with exit 2, as is any positional argument.
+`/usr/bin/security -i` receives the value on its own stdin, hex-encoded. The item
+is written with the label `Burrow CLI`, which is what Keychain Access and macOS
+access prompts show. `put` reads the item back and reports
+`sha256_prefix` (12 hex characters of its sha256), never the value. A
+`security` that does not answer within 10 s is killed and reported as a
+`keychain_unlock` human step.
+
+Document: `{contract_version, ok, action, service, item, sha256_prefix, human_steps, error}`,
+plus `deleted` (boolean) for `delete`. Deleting an absent item is `ok: true, deleted: false`.
+
+### `burrow init --burrow-url URL --runtime-id ID --token-ref REF [--keychain-service S] [--dir PATH] [--json]`
+
+The non-interactive init. Any of `--burrow-url` (`--suite-url` is accepted too),
+`--runtime-id`, `--token-ref`, `--keychain-service`, `--json` or
+`--install-bun` selects it; `burrow init` with none of them prompts as before.
+
+- **One folder.** The connection is saved as `--dir`'s record (default: the
+  working directory), the same per-folder record the prompt mode writes. The
+  machine-wide `config.json` is never written, and no other folder's record
+  changes.
+- **A reference, never a value.** The record stores `tokenRef` (and
+  `keychainService`). A token an earlier init saved beside the record is
+  blanked; operator header values are kept.
+- **Checked before saved.** The ref is resolved in memory and used for one
+  authenticated `tools/list` call. A rejected credential (`credential_rejected`)
+  or an unreachable URL (`suite_unreachable`) exits 1 and saves nothing.
+- **Dependencies are named, never installed.** No tmux exits 3 with an
+  `install_tmux` step. With no bun, the launcher answers `--json` itself
+  (exit 3, `install_bun` step) without prompting; `--install-bun` is consent to
+  run the official bun installer first. `burrow init --install-bun --json` on
+  its own reports the dependencies and saves nothing.
+- `--no-supervisor` skips the watchdog install.
+
+Document: `{contract_version, ok, changed, connection: {suite_url, runtime_id, token_ref, keychain_service, dir}, deps: {bun, tmux}, watchdog: {requested, installed, kind, summary}, human_steps, error}`.
+Each human step is `{kind, text, command, url}`; kinds are `install_bun`,
+`install_tmux`, `keychain_item_missing` (its command is the `burrow secret put`
+that adds the item) and `keychain_unlock`.
+
+### `burrow harness --json [--root DIR]` and `burrow harness install claude --yes --json`
+
+`{contract_version, harnesses: [{kind, found, found_off_path, path, path_line, version, logged_in, suite_ready, install: {mode, command, url}, notes}]}`,
+one row each for `claude`, `codex`, `openclaw`, `hermes` and `deepseek`. Only the
+PATH this process was given is searched; a binary at an official install
+location but not on it is `found_off_path`, with the exact `export PATH=` line.
+Codex's login is checked in `<root>/.codex`. `install claude --yes` runs Claude
+Code's official installer; every other kind exits 3 with an `install_harness`
+step. No package manager is run.
+
+### `burrow login claude|codex [--root DIR] --json --no-browser`
+
+Runs the harness's own sign-in and prints NDJSON events: `open_url`,
+`device_code` (Codex), `human_step` (`complete_login_in_terminal`), `error`, and
+always `done {logged_in}` last. With `--no-browser`, Claude's `$BROWSER` is a
+shim that only records the localhost-callback URL, which is emitted as
+`open_url`; nothing opens a browser. burrow never chooses a login method and
+never relays a pasted code. Exit: 0 logged in, 1 failed, 2 usage, 3 finish in a
+terminal, 4 harness not installed.
+
+### `burrow claude --detach [--json]` and `burrow codex --root DIR --detach [--json]`
+
+Start (or keep) the agent's session and return without attaching or prompting.
+`{contract_version, session, state, created, pane_state, waiting_on, human_steps, error}`
+(Codex: no `pane_state` or `waiting_on`). A detached Claude start seeds exactly
+`hasCompletedOnboarding: true` into Claude Code's config before creating the
+session, answers the known launch dialogs, then reads the pane as
+`pane-status` does. No Claude sign-in exits 3 with `claude_login_required` and a
+`sign_in_claude` step (`claude auth login --claudeai`, run by a person). No Codex
+login exits 3 with `codex_login_required` and a `burrow login codex` step. A
+folder connected only by `--token-ref` is started by resolving the ref in
+memory. A launch's dialog poll claims its session, and the watchdog never
+answers a claimed one.
+
+**Consent to the launch warnings.** Claude Code's Bypass Permissions warning
+and its development-channels warning accept a risk for the person, so they are
+answered only for a session whose consent is recorded as granted
+(`src/launch_consent.ts`). A detached start records granted only with
+`--accept-launch-warnings`; without it the start stops at the screen, sends no
+key, and exits 3 with `claude_first_run_question` and `waiting_on` (e.g.
+`bypass-permissions`). The watchdog, `restore` and a restart read the same
+record, so a withheld session is never answered behind the person's back.
+`burrow consent [--root DIR] [--grant | --withhold] [--json]` shows or records
+it. A start is idempotent: a live or parked session for the folder is reused
+(its screens answered or reported), and a same-name session with no Claude Code
+in it is replaced once, on purpose.
+
+**`status --json` before bun.** With bun absent, `status --json` answers with
+the status shape (`connection: null`, `agents: []`) plus `error: bun_missing`
+and the `install_bun` step, exit 3: nothing is connected or running yet.
 
 ## Five decisions, stated rather than guessed
 

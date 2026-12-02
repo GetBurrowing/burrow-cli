@@ -155,8 +155,16 @@ describe("--remote-terminal flag", () => {
     const help = usage();
     expect(help).toContain("--remote-terminal");
     expect(help).toContain("a shell as you");
-    expect(help.toLowerCase()).not.toContain("login");
-    expect(help.toLowerCase()).not.toContain("sandbox");
+    // The flag's own description. 0.24.0 added a `login` VERB to help, so the
+    // check is scoped to the lines that describe --remote-terminal.
+    const lines = help.split("\n");
+    const flagLines = lines.filter((l, i) => l.includes("--remote-terminal") || (i > 0 && (lines[i - 1] ?? "").includes("--remote-terminal")));
+    expect(flagLines.length).toBeGreaterThanOrEqual(2);
+    for (const l of flagLines) {
+      expect(l.toLowerCase()).not.toContain("login");
+      expect(l.toLowerCase()).not.toContain("sign in");
+      expect(l.toLowerCase()).not.toContain("sandbox");
+    }
     expect(help).not.toContain("terminal-bridge");
   });
 });

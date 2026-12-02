@@ -10,6 +10,111 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.25.0
+
+**Consent before the launch warnings, and an idempotent detached start.** A
+first run of the desktop app on a fresh Mac (2026-12-01) found the CLI
+answering Claude Code's Bypass Permissions warning by itself, after the app had
+already reported the start as failed, and a Retry that failed with "tmux could
+not create" for a session that existed.
+
+- **Claude Code's two risk-accepting launch warnings need the person's
+  consent.** The Bypass Permissions warning and the development-channels
+  warning are answered only for a session whose consent is recorded as granted
+  (`<state>/burrow/sessions/<session>.consent.json`, read by the launch poll,
+  the watchdog, `restore` and a restart alike). A terminal `burrow claude`
+  records granted; `burrow claude --detach` records granted only with
+  `--accept-launch-warnings` (the desktop app passes it only after the person
+  agreed in the app), and otherwise stops at the screen, sends nothing, and
+  exits 3 with `claude_first_run_question`, `waiting_on` naming the screen and a
+  `consent_launch_warnings` step. Sessions from before this release (no
+  record) are answered as before. `burrow consent [--root DIR] [--grant |
+  --withhold] [--json]` shows or records it; the app's revoke is `--withhold`.
+  Claude Code's approved `--channels` path does not remove the
+  development-channels warning for burrow-channel: it registers only
+  allowlisted channel plugins, and burrow-channel is a local `server:` entry.
+- **A detached start is idempotent.** It answers (or reports) the screens on a
+  session it reuses, so a start on a session parked at a first-run question no
+  longer reports success. A session tmux has, whose agent the process list did
+  not show, is reused when its pane shows Claude Code, and is no longer
+  reported as "created and exited immediately". A same-name session with no
+  Claude Code in it is replaced once, on purpose, instead of failing with
+  "tmux could not create". `--detach --json` gains `waiting_on` (additive).
+- **`status --json` before bun is a status document.** With bun absent the
+  launcher answers `status --json` with the status shape (no connection, no
+  agents) plus `error: bun_missing` and the `install_bun` step, exit 3, rather
+  than the init document a reader of status cannot decode.
+
+**The desktop app contract.** The Burrow desktop app drives the CLI with no
+terminal. The verbs it runs were written on an unmerged 0.8.0 branch and never
+reached main; they are now ported onto main's per-folder store, pane-status and
+launch record, under `burrow` names. Each prints one JSON document (or NDJSON
+for `login`) on stdout, human lines on stderr, and uses the stamp contract's
+exit codes: 0 ok, 1 failed, 2 refused, 3 blocked on a person.
+
+- **`burrow secret put|delete --keychain-service S --item NAME`.** Writes or
+  deletes one macOS keychain item. The value comes from stdin only; `--value`,
+  `--token`, `--password`, `-w` and positional arguments are refused. The item
+  is labelled `Burrow CLI`. A `security` that hangs is killed after 10 s and
+  reported as a `keychain_unlock` step.
+- **`burrow init --burrow-url URL --runtime-id ID --token-ref REF
+  [--keychain-service S] [--dir PATH] [--install-bun] [--no-supervisor] --json`.**
+  The non-interactive init (`--suite-url` is accepted too). It saves `--dir`'s
+  per-folder record (default: here) and never the machine-wide `config.json`,
+  and it saves nothing until Burrow has accepted the credential. A token an
+  earlier init saved beside the record is blanked. A missing keychain item is a
+  `keychain_item_missing` step that names `burrow secret put`.
+- **The launcher answers machine callers with bun absent.** `--json` and every
+  `secret` call get the `install_bun` document (exit 3) instead of a prompt;
+  `--install-bun` is consent to run the official bun installer first.
+- **`burrow status --json`, additive under `contract_version` 1:**
+  `connection.token_ref`, `connection.token_at_rest`, `watchdog {installed,
+  loaded}`, `agents[].token_at_rest` and `agents[].token_in_child_env`. These
+  are metadata; no token value appears anywhere.
+- **`burrow harness --json [--root DIR]`** lists claude, codex, openclaw, hermes
+  and deepseek: found on the given PATH or only at an official install location
+  (with the exact PATH line), version, logged in, ready, and how to install.
+  **`burrow harness install claude --yes --json`** runs Claude Code's official
+  installer; every other harness gets an `install_harness` step. No package
+  manager is ever run.
+- **`burrow login claude|codex [--root DIR] --json --no-browser`** runs the
+  harness's OWN sign-in and streams NDJSON events (`open_url`, `device_code`,
+  `human_step`, `error`, then `done`). With `--no-browser` Claude's `$BROWSER`
+  is a shim that only records the localhost-callback URL; no browser is opened.
+  burrow never picks a login method and never relays a pasted code.
+- **`burrow claude --detach [--json]` and `burrow codex --root DIR --detach
+  [--json]`** start (or keep) the agent's session without attaching and without
+  prompting, then report `{contract_version, session, state, created, ...,
+  human_steps, error}`. A detached Claude start seeds exactly one key,
+  `hasCompletedOnboarding: true`, before the session is created, and is read as
+  pane-status reads it. No Claude sign-in exits 3 with `claude_login_required`
+  and a `sign_in_claude` step; a Codex with no login exits 3 with
+  `codex_login_required` and the `burrow login codex` step.
+- **A folder connected only by `--token-ref` now starts.** `burrow claude` and
+  `burrow codex` resolve the record's ref (the keychain through
+  `/usr/bin/security`) in memory when no token is saved beside it. Before, such
+  a folder had no token to write into Claude's entries.
+- **One answerer per session.** A launch's dialog poll holds a pid claim file
+  for its window. The watchdog's sweep and `pane-status --answer` skip a claimed
+  session, so a freshly installed watchdog can no longer send a second key onto
+  a dialog the launch is answering. A dead or stale claim lapses.
+- **A running agent no longer reads as stale without a locale.** Every tmux
+  call is made as a UTF-8 client (`tmux -u`). With no LANG (the desktop app runs
+  the CLI under launchd), tmux 3.7b/3.8 printed the TAB in `-F` output as `_`,
+  the pane parser found no session, and `burrow status` called a live agent
+  `stale`: the app's start screen never left "Starting".
+- **`curl ... | sh` can answer the replace prompt.** install.sh reads the answer
+  from `/dev/tty` whenever stdin is not a terminal and `/dev/tty` opens; before,
+  a piped install read the script itself, got nothing, and always kept the old
+  version. `BURROW_INSTALL_PROMPT_STDIN=1` reads stdin instead (the tests).
+  Behaviour change for unattended installs: `ssh -t host 'curl ... | sh'` over
+  a different installed version now waits at the y/N replace prompt instead of
+  silently keeping the old version, and there is no `--yes` override.
+- **A cancelled `burrow login` reaps its harness.** On SIGTERM/SIGINT the CLI
+  now waits for the harness to exit (SIGKILL after 2 s) before exiting itself.
+  It used to exit right after the signal, which left the harness unreaped: in a
+  container whose PID 1 does not reap, it stayed a zombie.
+
 ## 0.24.0
 
 **New verb: `burrow pi --no-session`, the bridge for the managed

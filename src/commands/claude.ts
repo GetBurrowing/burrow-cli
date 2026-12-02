@@ -52,6 +52,13 @@ import { CLAUDE_CODE_URL } from "./doctor.ts";
 import { colorEnabled } from "../ui.ts";
 import { answerLaunchDialogs, liveDialogIo, sessionLogPath, type AnswerResult, type DialogIo } from "../claude_dialogs.ts";
 import { launchRecordPath, writeLaunchRecord, type LaunchRecord } from "../claude_launch.ts";
+import { classifyPane, dialogCaptureArgv, exactTarget } from "../claude_dialogs.ts";
+import { consentPath, launchConsentRecord, writeConsent as writeConsentFile, type ConsentRecord } from "../launch_consent.ts";
+import { paneStatus, type PaneStatus } from "../claude_login.ts";
+import type { HumanStep } from "../stamp_result.ts";
+import { parseTokenRef, resolveTokenRef, type TokenRef } from "../token_ref.ts";
+import { TOKEN_KEY } from "../secrets.ts";
+import { liveSecurityExec } from "./secret.ts";
 import { authError } from "../claude_login.ts";
 import { isUnattended, seedLogLine, seedOnboarding, type SeedOutcome } from "../claude_onboarding.ts";
 import { claudeJsonPath } from "./init.ts";
@@ -660,6 +667,21 @@ export interface ClaudeDeps {
    */
   writeLaunch?(path: string, record: LaunchRecord): void;
   /**
+   * Resolves a folder record's `tokenRef` to the token, IN MEMORY, when no
+   * token is saved beside the record (a folder connected by
+   * `burrow init --token-ref`, the desktop app's path). Optional: absent, the
+   * live resolver (`/usr/bin/security`, killed if it hangs) is used.
+   */
+  resolveRef?(ref: TokenRef): Promise<string>;
+  /** `--detach --json`: the ONE document on stdout. Absent: `out`. */
+  emitJson?(text: string): void;
+  /**
+   * Records the person's consent to the launch warnings for this session
+   * (launch_consent.ts), which every answerer reads. Optional, like
+   * `writeLaunch`: a caller that supplies nothing records nothing.
+   */
+  writeConsent?(path: string, record: ConsentRecord): void;
+  /**
    * Injected so the settle wait is instant in tests and real on a machine.
    * Optional: a caller that supplies nothing gets the real one.
    */
@@ -696,9 +718,109 @@ export interface ClaudeOptions {
    * Absent or false: nothing of the bridge runs.
    */
   remoteTerminal?: boolean;
+  /**
+   * `--detach`: ensure the session, answer its launch dialogs, record it and
+   * ensure the watchdog, then exit WITHOUT attaching. For a caller with no
+   * terminal (the desktop app). An unattended start: Claude Code's onboarding
+   * mark is seeded (claude_onboarding.ts), and nobody is ever prompted.
+   */
+  detach?: boolean;
+  /** `--detach --json`: print ONE {@link DetachDocument} on stdout. */
+  json?: boolean;
+  /**
+   * `--accept-launch-warnings`: the person consented to Claude Code's
+   * Bypass Permissions and development-channels warnings being answered for
+   * them (launch_consent.ts). Only meaningful beside `--detach`: the desktop
+   * app passes it only after the person said yes in the app. Without it a
+   * detached start answers neither screen and reports the one it waits on.
+   */
+  acceptLaunchWarnings?: boolean;
+}
+
+/** The `burrow claude --detach --json` document. Additive-only, like every machine contract here. */
+export interface DetachDocument {
+  contract_version: 1;
+  session: string | null;
+  /** The session's three-way state once the launch settled. */
+  state: SessionState;
+  created: boolean;
+  /** pane-status's state for the pane (claude_login.ts), or null when there is no pane to read. */
+  pane_state: PaneStatus["state"] | null;
+  /**
+   * The Claude Code first-run screen the agent is waiting on for the person
+   * (e.g. `bypass-permissions`), or null. Additive (01a22e1d stage 6).
+   */
+  waiting_on: string | null;
+  human_steps: HumanStep[];
+  error: { code: string; message: string } | null;
+}
+
+/** Claude Code's own sign-in command. A person runs it; burrow never handles the credential. */
+export const CLAUDE_SIGN_IN_COMMAND = "claude auth login --claudeai";
+
+/**
+ * `--detach`: the session is up, but Claude needs a person: to sign in, or to
+ * consent to a launch warning. The stamp contract's "blocked".
+ */
+export const DETACH_BLOCKED_EXIT = 3;
+/** `--detach`: the session is up, but Claude never reached its input box. */
+export const DETACH_NOT_READY_EXIT = 1;
+/** `--detach` with something it cannot honour (-p). */
+export const DETACH_REFUSED_EXIT = 2;
+
+/** The human step for a Claude Code that has no working credentials. */
+export function signInClaudeStep(): HumanStep {
+  return {
+    kind: "sign_in_claude",
+    text:
+      "Claude Code is not signed in. Sign in with Claude Code's own command, then start the agent again. " +
+      "burrow never asks for, sees or relays a Claude sign-in.",
+    command: CLAUDE_SIGN_IN_COMMAND,
+    url: "https://code.claude.com/docs/en/setup",
+  };
 }
 
 export async function runClaude(deps: ClaudeDeps, options: ClaudeOptions): Promise<number> {
+  if (options.detach !== true) return await runClaudeInner(deps, options, () => {});
+  let doc: DetachDocument = {
+    contract_version: 1,
+    session: null,
+    state: "none",
+    created: false,
+    pane_state: null,
+    waiting_on: null,
+    human_steps: [],
+    error: null,
+  };
+  const code = await runClaudeInner(deps, options, (d) => {
+    doc = { ...doc, ...d };
+  });
+  if (options.json === true) {
+    const text = `${JSON.stringify(doc, null, 2)}\n`;
+    if (deps.emitJson !== undefined) deps.emitJson(text);
+    else deps.out(text.trimEnd());
+  }
+  return code;
+}
+
+async function runClaudeInner(
+  deps: ClaudeDeps,
+  options: ClaudeOptions,
+  report: (d: Partial<DetachDocument>) => void,
+): Promise<number> {
+  const detach = options.detach === true;
+  const fail = (code: number, errCode: string, message: string): number => {
+    deps.err(`${CLI_NAME} claude: ${message}`);
+    report({ error: { code: errCode, message } });
+    return code;
+  };
+  if (detach && isNonInteractive(options.userArgs)) {
+    return fail(DETACH_REFUSED_EXIT, "detach_with_print", "--detach starts a persistent session; it cannot be combined with -p/--print");
+  }
+  // Detached, nobody can answer an install offer: say how, and stop.
+  if (detach && deps.tmux.which(AGENT) === null) {
+    return fail(MISSING_AGENT_EXIT, "claude_not_found", `claude is not on PATH; install it with: ${CLI_NAME} harness install claude --yes`);
+  }
   const state = await readState(deps.statePath);
   if (!state.noticeSeen) {
     for (const line of noticeLines(deps.color)) deps.out(line);
@@ -724,8 +846,9 @@ export async function runClaude(deps: ClaudeDeps, options: ClaudeOptions): Promi
   // work: `suite init` then `suite claude`, or `suite claude` straight away.
   let config = deps.config;
   if (deps.wiring !== undefined) {
-    const wired = await wireClaude(deps, deps.wiring, await wireMode(deps, options));
-    if (typeof wired === "number") return wired;
+    const wiring = detach ? { ...deps.wiring, canPrompt: false } : deps.wiring;
+    const wired = await wireClaude(deps, wiring, await wireMode(deps, options));
+    if (typeof wired === "number") return fail(wired, "wiring_failed", `could not set up Claude Code for Burrow in ${deps.cwd}`);
     config = wired;
   }
 
@@ -755,6 +878,12 @@ export async function runClaude(deps: ClaudeDeps, options: ClaudeOptions): Promi
       deps.out(staleNotice(found.recycle));
       await deps.tmux.run(killSessionArgv(found.recycle));
     }
+    // START IS IDEMPOTENT. A session that tmux has but whose agent this
+    // process could not see (wind, 2026-12-01: Claude alive at a first-run
+    // screen, read as "none", so the retry's `new-session` failed with
+    // "duplicate session") is reused when its pane shows Claude, and
+    // replaced on purpose when it does not. Never "session exists".
+    if (sessionState !== "live") sessionState = await reconcileExisting(deps, session, sessionState);
   }
 
   const plan = decide(
@@ -773,18 +902,46 @@ export async function runClaude(deps: ClaudeDeps, options: ClaudeOptions): Promi
   if (plan.warning !== undefined) deps.err(plan.warning);
   for (const note of plan.notes) deps.out(note);
 
-  if (plan.direct !== undefined) return deps.exec(plan.direct);
+  if (plan.direct !== undefined) {
+    // No tmux: there is no session to leave behind, so a detached start is impossible.
+    if (detach) return fail(1, "tmux_missing", "--detach needs tmux, which is not on PATH");
+    return deps.exec(plan.direct);
+  }
+  report({ session });
 
   if (plan.kill !== undefined) await deps.tmux.run(plan.kill);
-  if (plan.create !== undefined && isUnattended(deps.env) && deps.seedOnboarding !== undefined) {
+  // The person's consent to the launch warnings, recorded BEFORE the session
+  // exists, so no answerer (the watchdog sweeps every minute) can see the
+  // session without it. A detached start records it every time (granted only
+  // with --accept-launch-warnings); a terminal launch on create.
+  const consent = launchConsentRecord(session, { detach, acceptLaunchWarnings: options.acceptLaunchWarnings === true });
+  if (detach || plan.create !== undefined) {
+    try {
+      deps.writeConsent?.(consentPath(deps.env.HOME ?? "", session), consent);
+    } catch (error) {
+      deps.err(`${CLI_NAME}: could not record consent for ${session}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  // A detached start is unattended by definition: nobody will see the first-run screens.
+  if (plan.create !== undefined && (detach || isUnattended(deps.env)) && deps.seedOnboarding !== undefined) {
     // Nobody will see Claude's first-run screens, so mark them done first.
     const claudeJson = claudeJsonPath(deps.env);
     deps.err(seedLogLine(deps.seedOnboarding(claudeJson), claudeJson));
   }
   if (plan.create !== undefined) {
-    const created = await deps.tmux.run(plan.create);
+    let created = await deps.tmux.run(plan.create);
+    // DUPLICATE: tmux has the name although nothing above saw it (and its pane
+    // shows no Claude Code, or it would have been reused). Replaced on
+    // purpose, once, and said so: never a "could not create" for a session
+    // that exists.
+    if (created.exitCode !== 0 && /duplicate session/i.test(created.stderr)) {
+      deps.err(`${CLI_NAME}: replacing ${session}: tmux already had it, with no Claude Code screen in it`);
+      await deps.tmux.run(killSessionArgv(session));
+      created = await deps.tmux.run(plan.create);
+    }
     if (created.exitCode !== 0) {
       deps.err(`tmux could not create ${session}: ${created.stderr.trim()}`);
+      report({ error: { code: "tmux_create_failed", message: `tmux could not create ${session}` } });
       return created.exitCode;
     }
 
@@ -818,7 +975,15 @@ export async function runClaude(deps: ClaudeDeps, options: ClaudeOptions): Promi
     // startup failure; an agent that dies an hour later is the watchdog's job,
     // not this one's.
     await (deps.sleep ?? realSleep)(SETTLE_MS);
-    const state = await detectState(session, deps.tmux);
+    let state = await detectState(session, deps.tmux);
+    // The session is still there but its agent was not recognised: Claude
+    // may be up at a first-run screen. That is NOT an agent that exited; the
+    // pane says what it is (finishDetached / the dialog poll). Reported as
+    // "exited immediately" only when tmux no longer has the session.
+    if (state !== "live" && (await paneShowsClaude(deps, session)) !== null) {
+      deps.err(`${CLI_NAME}: ${session} is up and shows Claude Code, though its process was not recognised; reading its screen`);
+      state = "live";
+    }
 
     // A FIRST RUN HAS NOTHING TO CONTINUE — handled in the pane itself, not
     // here. This check used to retry without `--continue` when the session was
@@ -840,8 +1005,10 @@ export async function runClaude(deps: ClaudeDeps, options: ClaudeOptions): Promi
           `  every new pane inherits it. \`tmux kill-server\` fixes that, and kills every session on this box.`,
         ].join("\n"),
       );
+      report({ state, error: { code: "session_died", message: `${session} was created and exited immediately` } });
       return SESSION_DIED_EXIT;
     }
+    report({ created: true });
     if (plan.created !== undefined) deps.out(plan.created);
     // Record for restore-on-boot. A by-product of launching, never a list the
     // operator maintains — a hand-curated roster is wrong exactly when needed.
@@ -908,7 +1075,10 @@ export async function runClaude(deps: ClaudeDeps, options: ClaudeOptions): Promi
   // there whether or not anyone is looking, which is the whole point.
   let answering: Promise<AnswerResult> | null = null;
   let answeringDone = false;
-  if (plan.create !== undefined && deps.dialogs !== undefined) {
+  // A DETACHED start also answers (or reports) the screens on a session it
+  // reused: Start on a session parked at a first-run question must not
+  // report success while Claude is not at its input box.
+  if ((plan.create !== undefined || detach) && deps.dialogs !== undefined) {
     const home = deps.env.HOME ?? "";
     const recordPath = launchRecordPath(home, session);
     const startedAt = new Date().toISOString();
@@ -925,6 +1095,7 @@ export async function runClaude(deps: ClaudeDeps, options: ClaudeOptions): Promi
       cwd: deps.cwd,
       home: deps.env.HOME,
       apiKey: deps.env.ANTHROPIC_API_KEY,
+      consent: consent.launch_warnings,
     })
       .then((result) => {
         // What the launch saw, for pane-status: a timeout turns a lasting
@@ -956,6 +1127,8 @@ export async function runClaude(deps: ClaudeDeps, options: ClaudeOptions): Promi
     return code;
   };
 
+  if (detach) return await finishDetached(deps, session, answering === null ? null : finish(0).then(() => answering!), report);
+
   const enter = plan.enter;
   if (enter === undefined) return finish(0);
   if (enter.kind === "refuse") {
@@ -963,6 +1136,111 @@ export async function runClaude(deps: ClaudeDeps, options: ClaudeOptions): Promi
     return finish(NESTED_REFUSAL_EXIT);
   }
   return finish(await deps.exec(enter.argv));
+}
+
+/** After a detached start's launch dialogs: one read of the pane, as pane-status would read it. */
+async function finishDetached(
+  deps: ClaudeDeps,
+  session: string,
+  answering: Promise<AnswerResult> | null,
+  report: (d: Partial<DetachDocument>) => void,
+): Promise<number> {
+  const result = answering === null ? null : await answering;
+  const detected = await detectState(session, deps.tmux);
+  const cap = await deps.tmux.run(dialogCaptureArgv(session, resolveTmux(deps.tmux.which)));
+  // The pane is readable, so the session is there: what it shows decides,
+  // not whether the process list happened to show the agent (see the settle
+  // check in runClaudeInner).
+  const shown = detected === "live" || cap.exitCode !== 0 ? null : classifyPane(cap.stdout, { cwd: deps.cwd, home: deps.env.HOME });
+  const sessionState: SessionState = shown !== null && shown.kind !== "none" ? "live" : detected;
+  const home = deps.env.HOME ?? "";
+  const status = paneStatus(session, cap.exitCode === 0 ? cap.stdout : null, { cwd: deps.cwd, home, apiKey: deps.env.ANTHROPIC_API_KEY }, new Date(), null);
+  report({ state: sessionState, pane_state: status.state === "gone" ? null : status.state });
+  deps.err(`${CLI_NAME}: ${session} is running detached; attach with \`${CLI_NAME} claude\` in ${deps.cwd}`);
+  if (result?.outcome === "needs_consent" && status.state !== "gone") {
+    const dialog = result.waiting_on ?? status.dialog ?? "a first-run screen";
+    const message =
+      `Claude Code is waiting on a first-run question (${dialog}). burrow answers it only with the person's consent ` +
+      `(--accept-launch-warnings); nothing was sent to it`;
+    deps.err(`${CLI_NAME} claude: ${message}`);
+    report({ waiting_on: dialog, error: { code: "claude_first_run_question", message }, human_steps: [consentStep(dialog)] });
+    return DETACH_BLOCKED_EXIT;
+  }
+  if (status.state === "needs_login") {
+    const message = `Claude Code is running but not signed in; a person signs in with \`${CLAUDE_SIGN_IN_COMMAND}\``;
+    deps.err(`${CLI_NAME} claude: ${message}`);
+    report({ error: { code: "claude_login_required", message }, human_steps: [signInClaudeStep()] });
+    return DETACH_BLOCKED_EXIT;
+  }
+  if (sessionState !== "live" || status.state === "gone") {
+    const message = `${session} is not running`;
+    deps.err(`${CLI_NAME} claude: ${message}`);
+    report({ error: { code: "session_died", message } });
+    return SESSION_DIED_EXIT;
+  }
+  if (result?.outcome === "timeout" || (status.state !== "ready" && result !== null)) {
+    if (status.dialog !== undefined) report({ waiting_on: status.dialog });
+    const what = status.dialog !== undefined ? `it is waiting on a first-run question (${status.dialog})` : status.state;
+    const message = `Claude Code did not reach its input box (${what}); see ${sessionLogPath(home, session)}`;
+    deps.err(`${CLI_NAME} claude: ${message}`);
+    report({ error: { code: "claude_not_ready", message } });
+    return DETACH_NOT_READY_EXIT;
+  }
+  return 0;
+}
+
+/** The human step for a launch warning that waits for the person's consent. */
+export function consentStep(dialog: string): HumanStep {
+  return {
+    kind: "consent_launch_warnings",
+    text:
+      `Claude Code is asking the ${dialog} question. The agent runs commands without asking each time, and loads ` +
+      "Burrow's own development channel; burrow answers these screens only once you have agreed to that. " +
+      "Agree in the Burrow app, or start it with --accept-launch-warnings.",
+    url: "https://code.claude.com/docs/en/security",
+  };
+}
+
+/** `tmux has-session` on the EXACT name (claude_dialogs.ts rule 3). False when tmux is absent. */
+async function sessionExists(deps: Pick<ClaudeDeps, "tmux">, session: string): Promise<boolean> {
+  if (deps.tmux.which(TMUX) === null) return false;
+  const r = await deps.tmux.run(hasSessionArgv(exactTarget(session).slice(0, -1), resolveTmux(deps.tmux.which)));
+  return r.exitCode === 0;
+}
+
+/**
+ * A session tmux has, whose agent the process list did not show: reuse it
+ * ("live") when its pane shows Claude (a dialog, a login screen or the input
+ * box). Otherwise the state is unchanged: a stale one is replaced on purpose
+ * by the plan (kill, then create), and a `new-session` that still finds the
+ * name taken replaces it once (see DUPLICATE in runClaudeInner).
+ */
+export async function reconcileExisting(
+  deps: Pick<ClaudeDeps, "tmux" | "cwd" | "env" | "err">,
+  session: string,
+  state: SessionState,
+): Promise<SessionState> {
+  if (!(await sessionExists(deps, session))) return state;
+  const shown = await paneShowsClaude(deps, session);
+  if (shown !== null) {
+    deps.err(`${CLI_NAME}: reusing ${session}: it is up and shows Claude Code (${shown})`);
+    return "live";
+  }
+  return state;
+}
+
+/**
+ * pane-status's state when the session's pane shows a Claude Code screen (a
+ * dialog, a login screen or the input box), else null: no pane, or a shell
+ * with no Claude in it.
+ */
+async function paneShowsClaude(deps: Pick<ClaudeDeps, "tmux" | "cwd" | "env">, session: string): Promise<PaneStatus["state"] | null> {
+  if (deps.tmux.which(TMUX) === null) return null;
+  const cap = await deps.tmux.run(dialogCaptureArgv(session, resolveTmux(deps.tmux.which)));
+  if (cap.exitCode !== 0) return null;
+  const ctx = { cwd: deps.cwd, home: deps.env.HOME };
+  const status = paneStatus(session, cap.stdout, ctx, new Date(), null);
+  return classifyPane(cap.stdout, ctx).kind !== "none" || status.state === "needs_login" ? status.state : null;
 }
 
 /**
@@ -1021,7 +1299,12 @@ export interface WiringIo {
  * Returns the connection to launch with, or an exit code to stop with. All
  * output goes to stderr, so a `-p` caller's captured stdout stays Claude's.
  */
-export type WireDeps = Pick<ClaudeDeps, "env" | "cwd" | "prompter" | "store" | "err" | "config">;
+export type WireDeps = Pick<ClaudeDeps, "env" | "cwd" | "prompter" | "store" | "err" | "config" | "resolveRef">;
+
+/** The live ref resolver: `/usr/bin/security`, killed if it hangs (secret.ts). */
+export function liveResolveRef(ref: TokenRef): Promise<string> {
+  return resolveTokenRef(ref, { exec: (bin, args) => liveSecurityExec(bin, args) });
+}
 
 export async function wireClaude(deps: WireDeps, wiring: WiringIo, mode: WireMode = "start"): Promise<SuiteConfig | number> {
   const io = { env: deps.env, prompter: deps.prompter, store: deps.store, out: deps.err };
@@ -1079,7 +1362,13 @@ export async function wireClaude(deps: WireDeps, wiring: WiringIo, mode: WireMod
       // (a)
       config = agentConfig(deps.env, found.record);
       dir = found.record.dir;
-      loadSavedSecrets(deps.env, dir, config, deps.store);
+      if (!loadSavedSecrets(deps.env, dir, config, deps.store) && config.tokenRef !== undefined) {
+        // Connected by reference (`burrow init --token-ref`): resolve the ref
+        // IN MEMORY. The value goes into the store, which redacts it from every
+        // argv and line; it is never printed.
+        const ref = parseTokenRef(config.tokenRef, config.keychainService !== undefined ? { keychainService: config.keychainService } : {});
+        deps.store.set(TOKEN_KEY, await (deps.resolveRef ?? liveResolveRef)(ref));
+      }
     } else {
       const entries = localEntries(deps.env, deps.cwd);
       if (entries === null || serverEntry(entries, CHANNEL_SERVER) !== undefined || serverEntry(entries, TOOLS_SERVER) !== undefined) {
@@ -1168,6 +1457,7 @@ export function restoreWirer(
 export async function liveClaudeDeps(
   env: Record<string, string | undefined> = process.env,
   prompter: Prompter = ttyPrompter(),
+  mode: { json?: boolean } = {},
 ): Promise<ClaudeDeps> {
   // Session naming: the machine's sessionNaming, this folder's runtime id.
   const config = agentConfigFor(env, process.cwd());
@@ -1186,6 +1476,7 @@ export async function liveClaudeDeps(
     dialogs: liveDialogIo(liveTmuxDeps(env), env.HOME ?? "", () => {}),
     seedOnboarding: (claudeJson) => seedOnboarding(claudeJson),
     writeLaunch: writeLaunchRecord,
+    writeConsent: writeConsentFile,
     tmux: liveTmuxDeps(env),
     platform: process.platform,
     prompter,
@@ -1195,8 +1486,10 @@ export async function liveClaudeDeps(
     config,
     statePath: statePath(env),
     color: colorEnabled(env),
-    out: (line) => console.log(line),
+    // Under --detach --json, stdout carries ONE document: every human line goes to stderr.
+    out: mode.json === true ? (line) => console.error(line) : (line) => console.log(line),
     err: (line) => console.error(line),
+    emitJson: (text) => void process.stdout.write(text),
     async exec(argv) {
       const proc = Bun.spawn(argv, {
         env: env as Record<string, string>,

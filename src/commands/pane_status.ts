@@ -17,7 +17,7 @@
  *
  * Exit status: 0 when the session exists, 1 when it is gone, 2 for bad usage.
  */
-import { answerOnce, dialogCaptureArgv, sessionLogger, type DialogIo } from "../claude_dialogs.ts";
+import { answerOnce, dialogCaptureArgv, fileClaims, sessionLogger, type DialogIo } from "../claude_dialogs.ts";
 import { launchRecordPath, readLaunchRecord, writeLaunchRecord, type LaunchRecord } from "../claude_launch.ts";
 import { authRejected, paneStatus, sessionStatusPath, writePaneStatus, type PaneStatus } from "../claude_login.ts";
 import { resolveTmux } from "../halt.ts";
@@ -109,6 +109,6 @@ export function livePaneStatusDeps(): PaneStatusDeps {
     write: writePaneStatus,
     readLaunch: readLaunchRecord,
     writeLaunch: writeLaunchRecord,
-    dialogs: { tmux, now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)), log },
+    dialogs: { tmux, now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)), log, ...fileClaims(home) },
   };
 }

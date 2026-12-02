@@ -28,7 +28,8 @@
 import { execFile } from "node:child_process";
 import { fstatSync, lstatSync, readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { EXIT_BLOCKED, EXIT_FAILED, StampFailure, refused } from "./stamp_result.ts";
+import { EXIT_BLOCKED, EXIT_FAILED, StampFailure, refused, type HumanStep } from "./stamp_result.ts";
+import { CLI_NAME } from "./version.ts";
 
 export const FILE_PREFIX = "file:";
 export const KEYCHAIN_PREFIX = "keychain:";
@@ -250,6 +251,45 @@ export async function resolveTokenRef(ref: TokenRef, deps: ResolveDeps = {}): Pr
     throw new StampFailure(EXIT_BLOCKED, "keychain_unavailable", text, [{ kind: "keychain_unlock", text }]);
   }
   return value;
+}
+
+/** `security` exit status for errSecItemNotFound (-25300): the item is not there. */
+export const SECURITY_EXIT_ITEM_NOT_FOUND = 44;
+
+/** What `security` exits with when this CLI had to kill it (it waited on UI the session cannot show). */
+export const SECURITY_TIMED_OUT = -2;
+
+/** Apple's Keychain Access guide: the official page a keychain human step links to. */
+export const KEYCHAIN_HELP_URL = "https://support.apple.com/guide/keychain-access/welcome/mac";
+
+/** A keychain item or service name: non-empty, no whitespace or control character. */
+export function isValidItem(item: string): boolean {
+  return item !== "" && !/[\s\x00-\x1f\x7f]/.test(item);
+}
+
+/**
+ * The human step for a keychain read that returned nothing, by `security`'s
+ * exit status: a missing item names the `secret put` that adds it (the value
+ * on stdin), anything else is an unlock. Names only, never a value.
+ */
+export function keychainHumanStep(ref: { item: string; service: string }, securityExit: number): HumanStep {
+  if (securityExit === SECURITY_EXIT_ITEM_NOT_FOUND) {
+    return {
+      kind: "keychain_item_missing",
+      text: `The keychain has no item ${JSON.stringify(ref.item)} in service ${JSON.stringify(ref.service)}. Add it (the value is read from stdin), then re-run.`,
+      command: `${CLI_NAME} secret put --keychain-service ${ref.service} --item ${ref.item}`,
+      url: KEYCHAIN_HELP_URL,
+    };
+  }
+  return {
+    kind: "keychain_unlock",
+    text:
+      securityExit === SECURITY_TIMED_OUT
+        ? "The keychain did not answer in time: it may be waiting on a prompt this session cannot show. Unlock the login keychain, then re-run."
+        : `The login keychain is locked, or this session may not show the unlock prompt (security exit ${securityExit}). Unlock it, then re-run.`,
+    command: "security unlock-keychain ~/Library/Keychains/login.keychain-db",
+    url: KEYCHAIN_HELP_URL,
+  };
 }
 
 export type StdinState = "tty" | "none" | "idle" | "data";

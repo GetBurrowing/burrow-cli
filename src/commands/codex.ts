@@ -40,7 +40,10 @@ import { agentConfig, readAgentConnection } from "../agent_connections.ts";
 import { createStore, TOKEN_KEY, assertNoSecretsInArgv, ttyPrompter, type Prompter } from "../secrets.ts";
 import { ensureConnection, ensureToken, hasConnection } from "../connection.ts";
 import { harnessChildEnv } from "../harness_env.ts";
-import { nameDigest, type TmuxDeps } from "../tmux.ts";
+import { detectState, liveTmuxDeps, nameDigest, type SessionState, type TmuxDeps } from "../tmux.ts";
+import { parseTokenRef, resolveTokenRef, type TokenRef } from "../token_ref.ts";
+import type { HumanStep } from "../stamp_result.ts";
+import { liveSecurityExec } from "./secret.ts";
 import { channelWsUrl, toolsHttpUrl } from "./init.ts";
 import { agentNameFromRuntimeId, liveDeepseekDeps, loadCredentials, runInSession, selfArgv, sessionNameForAgent, type DeepseekDeps } from "./deepseek.ts";
 import { liveRestoreDeps, loadRoster, recordLaunch, type RestoreDeps } from "./restore.ts";
@@ -82,6 +85,30 @@ export interface CodexOptions {
   effort?: string;
   codexHome?: string;
   codexBin?: string;
+  /** `--detach`: ensure the session and exit without attaching, even on a terminal; never prompts. */
+  detach?: boolean;
+  /** `--json` (with --detach): ONE {@link CodexDetachDocument} on stdout. */
+  json?: boolean;
+}
+
+/** The `burrow codex --detach --json` document: the shape of `burrow claude --detach --json`. */
+export interface CodexDetachDocument {
+  contract_version: 1;
+  session: string | null;
+  state: SessionState;
+  created: boolean;
+  human_steps: HumanStep[];
+  error: { code: string; message: string } | null;
+}
+
+/** The human step for a Codex with no login in this agent's CODEX_HOME. */
+export function signInCodexStep(root: string): HumanStep {
+  return {
+    kind: "sign_in_codex",
+    text: "Codex is not logged in for this agent. Log in with Codex's own device-code sign-in, then start the agent again.",
+    command: `${CLI_NAME} login codex --root ${root}`,
+    url: "https://github.com/openai/codex",
+  };
 }
 
 /**
@@ -111,6 +138,8 @@ export function parseCodexOptions(args: string[]): CodexOptions {
     };
     if (a === "--root") out.root = resolve(value());
     else if (a === "--no-session") out.noSession = true;
+    else if (a === "--detach") out.detach = true;
+    else if (a === "--json") out.json = true;
     else if (a === "--reply-mcp") out.replyMcp = true;
     else if (a === "--codex-home") out.codexHome = resolve(value());
     else if (a === "--codex") out.codexBin = value();
@@ -214,6 +243,10 @@ export interface CodexDeps {
   platform: string;
   /** The bridge, for `--no-session`. Injected so the command's tests never open a socket. */
   runBridge?(input: BridgeInput): Promise<number>;
+  /** Resolves a record's `tokenRef` in memory when no token is saved. Absent: the live resolver. */
+  resolveRef?(ref: TokenRef): Promise<string>;
+  /** `--detach --json`: the ONE document. Absent: stderr is not used for it; stdout is. */
+  emitJson?(text: string): void;
 }
 
 export interface BridgeInput {
@@ -251,6 +284,36 @@ export async function runCodex(args: string[], deps: CodexDeps): Promise<number>
     return 2;
   }
   if (opts.replyMcp) return await runReplyMcp(deps.env, VERSION);
+  if (opts.detach !== true) return await runCodexInner(opts, deps, () => {});
+  if (opts.noSession) {
+    deps.stderr.write(`${CLI_NAME} codex: --detach starts a persistent session; it cannot be combined with --no-session\n`);
+    return 2;
+  }
+  let doc: CodexDetachDocument = { contract_version: 1, session: null, state: "none", created: false, human_steps: [], error: null };
+  // Detached: nobody to prompt, nothing to attach to.
+  const detachedDeps: CodexDeps = {
+    ...deps,
+    isTTY: () => false,
+    prompter: undefined,
+    session: { ...deps.session, isTTY: () => false },
+  };
+  const code = await runCodexInner(opts, detachedDeps, (d) => {
+    doc = { ...doc, ...d };
+  });
+  if (opts.json === true) (deps.emitJson ?? ((t: string) => void process.stdout.write(t)))(`${JSON.stringify(doc, null, 2)}\n`);
+  return code;
+}
+
+/** The live ref resolver: `/usr/bin/security`, killed if it hangs (secret.ts). */
+function liveResolveRef(ref: TokenRef): Promise<string> {
+  return resolveTokenRef(ref, { exec: (bin, a) => liveSecurityExec(bin, a) });
+}
+
+async function runCodexInner(opts: CodexOptions, deps: CodexDeps, report: (d: Partial<CodexDetachDocument>) => void): Promise<number> {
+  const fail = (code: number, errCode: string, message: string, steps: HumanStep[] = []): number => {
+    report({ error: { code: errCode, message }, ...(steps.length > 0 ? { human_steps: steps } : {}) });
+    return code;
+  };
 
   // The connection: the one `suite init` saved, or the init questions asked
   // right here from a terminal — the same as `suite claude`.
@@ -272,23 +335,34 @@ export async function runCodex(args: string[], deps: CodexDeps): Promise<number>
       `${CLI_NAME} codex: ${agentDir} is not connected to Burrow yet, and there is no terminal to ask in.\n` +
         `${CLI_NAME} codex: run \`${CLI_NAME} init --dir ${agentDir}\`, or this command from a terminal.\n`,
     );
-    return 1;
+    return fail(1, "not_connected", `${agentDir} is not connected to Burrow; run ${CLI_NAME} init --dir ${agentDir}`);
   }
   const store = createStore();
   for (const [k, v] of Object.entries(await loadCredentials(config, {} as DeepseekDeps, connDir, deps.env))) store.set(k, v);
+  if (store.get(TOKEN_KEY) === undefined && config.tokenRef !== undefined) {
+    // Connected by reference (`burrow init --token-ref`): resolved IN MEMORY, never printed.
+    try {
+      const ref = parseTokenRef(config.tokenRef, config.keychainService !== undefined ? { keychainService: config.keychainService } : {});
+      store.set(TOKEN_KEY, await (deps.resolveRef ?? liveResolveRef)(ref));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      deps.stderr.write(`${CLI_NAME} codex: ${message}\n`);
+      return fail(3, "keychain_unavailable", message);
+    }
+  }
   if (store.get(TOKEN_KEY) === undefined && interactive) {
     config = await ensureToken({ env: deps.env, prompter: deps.prompter as Prompter, store, out: say }, connDir, config);
   }
   const token = store.get(TOKEN_KEY);
   if (token === undefined) {
     deps.stderr.write(`${CLI_NAME} codex: no runtime token found. Run \`${CLI_NAME} init\` to capture one.\n`);
-    return 1;
+    return fail(1, "token_missing", "no runtime token found for this agent folder");
   }
 
   const codexBin = opts.codexBin ?? deps.which(AGENT);
   if (codexBin === null) {
     deps.stderr.write(`${CLI_NAME} codex: codex is not installed; ${CODEX_INSTALL_HINT}.\n`);
-    return MISSING_CODEX_EXIT;
+    return fail(MISSING_CODEX_EXIT, "codex_not_found", `codex is not installed; ${CODEX_INSTALL_HINT}`);
   }
 
   const root = opts.root ?? deps.cwd();
@@ -302,6 +376,9 @@ export async function runCodex(args: string[], deps: CodexDeps): Promise<number>
           `${CLI_NAME} codex:   CODEX_HOME=${codexHome} codex login --device-auth\n` +
           `${CLI_NAME} codex: or run \`${CLI_NAME} codex\` from a terminal, which runs that for you.\n`,
       );
+      if (opts.detach === true) {
+        return fail(3, "codex_login_required", `Codex is not logged in (CODEX_HOME=${codexHome})`, [signInCodexStep(root)]);
+      }
       return NOT_LOGGED_IN_EXIT;
     }
     deps.stderr.write(`${CLI_NAME} codex: Codex is not logged in here (CODEX_HOME=${codexHome}). Starting Codex's own login — this CLI never sees the token.\n`);
@@ -363,10 +440,12 @@ export async function runCodex(args: string[], deps: CodexDeps): Promise<number>
   assertNoSecretsInArgv(relaunch, store);
   const home = deps.env.HOME ?? "";
   const sessionEnv = harnessChildEnv(deps.env, { TMUX: deps.env.TMUX });
-  return await runInSession(session, relaunch, root, sessionEnv, store, deps.session, {
+  let createdName: string | null = null;
+  const code = await runInSession(session, relaunch, root, sessionEnv, store, deps.session, {
     agentName: AGENT,
     tmux: deps.tmux,
     onCreated: (createArgv) => {
+      createdName = createArgv[createArgv.indexOf("-s") + 1] ?? session;
       if (deps.restore) recordLaunch(deps.restore, home, { session, command: createArgv, cwd: root, kind: "codex" });
       if (deps.supervisorIo) {
         void ensureSupervision(deps.supervisorIo, {
@@ -381,7 +460,19 @@ export async function runCodex(args: string[], deps: CodexDeps): Promise<number>
     },
     wasRecorded: () => deps.restore !== undefined && loadRoster(deps.restore, home).some((e) => e.session === session),
   });
+  if (opts.detach === true) {
+    const name = createdName ?? session;
+    const tmux = deps.tmux ?? liveTmuxDeps(sessionEnv);
+    const state = await detectState(name, tmux, AGENT);
+    report({ session: name, created: createdName !== null, state });
+    if (code === 0 && state !== "live") return fail(SESSION_DIED_CODEX_EXIT, "session_died", `${name} is not running`);
+    if (code !== 0) return fail(code, "session_failed", `could not start ${name}`);
+  }
+  return code;
 }
+
+/** `--detach`: the session was started (or found) and its agent is not running. */
+export const SESSION_DIED_CODEX_EXIT = 5;
 
 /* ------------------------------------------------------------------------- */
 /* The bridge process (`--no-session`)                                        */

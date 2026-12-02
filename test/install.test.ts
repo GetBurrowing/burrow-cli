@@ -9,7 +9,7 @@
  *
  * All fixture values are invented. Nothing here is a real host, id or token.
  */
-import { describe, expect, test, beforeAll, afterAll } from "bun:test";
+import { describe, expect, test, beforeAll, afterAll, setDefaultTimeout } from "bun:test";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, existsSync, writeFileSync, chmodSync, readFileSync, symlinkSync, lstatSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -33,6 +33,34 @@ const VERSION: string = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"),
 
 let workRoot: string;
 let tarball: string;
+/** A bun package cache warmed once in beforeAll and shared by every install. */
+let bunCache: string;
+
+/** What a GitHub archive of this repo holds that install.sh reads. bun.lock included: a real archive has it. */
+// MUTATION-ANCHOR install-fixture-lockfile
+const ARCHIVE_ENTRIES = ["install.sh", "package.json", "bun.lock", "src", "bin", "assets"];
+
+/*
+ * THE INTERMITTENT STALL (01a22e1d v2 stage 3). install.sh ends with `bun
+ * install --production`. This fixture used to hand it an archive WITHOUT
+ * bun.lock and a fresh HOME, so a cold bun cache, on every one of ~55 installs
+ * per run: each one resolved `yaml` against registry.npmjs.org. One slow
+ * registry answer and that install sat there (rock, 2026-12-02: 1 red run in
+ * 10, one install 50.4 s). MEASURED: with bun.lock and a warm cache, `bun
+ * install --production` succeeds with the network black-holed; without
+ * bun.lock it waits on the registry even with a warm cache. So the archive
+ * carries bun.lock, the cache is warmed once, and every install runs with the
+ * network refused (OFFLINE): a dependency fetch fails at once, by name,
+ * instead of stalling.
+ */
+const OFFLINE: Record<string, string> = {
+  HTTPS_PROXY: "http://127.0.0.1:9",
+  HTTP_PROXY: "http://127.0.0.1:9",
+  https_proxy: "http://127.0.0.1:9",
+  http_proxy: "http://127.0.0.1:9",
+  NO_PROXY: "127.0.0.1,localhost",
+  no_proxy: "127.0.0.1,localhost",
+};
 
 /** Build a tarball of the working tree, laid out like a GitHub archive. */
 beforeAll(() => {
@@ -45,14 +73,26 @@ beforeAll(() => {
   // is precisely what let the installer ship without assets/ unnoticed: the
   // tests could not have caught it, because the thing they installed from
   // never had the directory in the first place.
-  for (const entry of ["install.sh", "package.json", "src", "bin", "assets"]) {
+  for (const entry of ARCHIVE_ENTRIES) {
     const cp = spawnSync("cp", ["-R", join(REPO_ROOT, entry), join(pkgDir, entry)]);
     expect(cp.status).toBe(0);
   }
   tarball = join(workRoot, "suite-cli.tar.gz");
   const tar = spawnSync("tar", ["-czf", tarball, "-C", stage, "suite-cli-main"]);
   expect(tar.status).toBe(0);
-});
+  // The one networked step in this file: fill the shared cache from the lock.
+  bunCache = join(workRoot, "bun-cache");
+  const warm = join(workRoot, "warm");
+  mkdirSync(warm);
+  for (const f of ["package.json", "bun.lock"]) writeFileSync(join(warm, f), readFileSync(join(REPO_ROOT, f)));
+  const filled = spawnSync("bun", ["install", "--production"], {
+    cwd: warm,
+    env: { ...process.env, BUN_INSTALL_CACHE_DIR: bunCache },
+    encoding: "utf8",
+    timeout: 120_000,
+  });
+  expect(filled.status).toBe(0);
+}, 130_000);
 
 afterAll(() => {
   rmSync(workRoot, { recursive: true, force: true });
@@ -113,7 +153,21 @@ function ghlessPath(): string {
  * stdin is handed to the installer through fd 3: a non-interactive sh points a
  * background job's stdin at /dev/null before any `<&0` is applied.
  */
-const STALL_SECONDS = 60;
+// BURROW_TEST_INSTALL_STALL_SECONDS lowers the bound for a diagnosis run, so
+// a stall shorter than 60 s still prints what was running (01a22e1d v2 stage 3).
+const STALL_SECONDS = Number(process.env.BURROW_TEST_INSTALL_STALL_SECONDS ?? "") || 60;
+
+/*
+ * A test's budget is the watchdog's bound per install plus slack. bun's own
+ * 5 s default was SHORTER than the watchdog: when an install stalled, bun
+ * killed the watchdog's sh at 5 s and the run then waited, unbounded, on the
+ * pipe the orphaned installer still held, so the failure read "timed out after
+ * 5000ms" with no process list (rock, 2026-12-02: 50.4 s). With the budget
+ * above the watchdog, the watchdog fires first and names the stalled step.
+ * Not a looser bound: each install is still killed at STALL_SECONDS.
+ */
+const installBudget = (installs: number): number => (installs * STALL_SECONDS + 30) * 1000;
+setDefaultTimeout(installBudget(1));
 const WATCHDOG = [
   'installer=$1 log=$2 secs=$3 dogpath=$4',
   'exec 3<&0',
@@ -165,7 +219,9 @@ function runInstallSh(
   const r = spawnSync("sh", ["-c", WATCHDOG, "install-watchdog", script, log, String(stallSeconds), "/usr/bin:/bin"], {
     input,
     encoding: "utf8",
-    env,
+    // The prompt reads stdin, which these tests drive. Without this, a run
+    // from a developer's terminal would wait on /dev/tty (install.sh ask()).
+    env: { BURROW_INSTALL_PROMPT_STDIN: "1", BUN_INSTALL_CACHE_DIR: bunCache, ...OFFLINE, ...env },
     // Backstop only: the watchdog fires first and says why.
     timeout: (stallSeconds + 30) * 1000,
     killSignal: "SIGKILL",
@@ -248,6 +304,52 @@ describe("install.sh", () => {
     rmSync(dir, { recursive: true, force: true });
   }, 30_000);
 
+  /*
+   * FORCED STALL with the REAL install.sh: a registry that accepts the
+   * connection and never answers (a proxy that only listens), a cold cache.
+   * This is the shape of the 50.4 s red run. The watchdog must fire inside the
+   * test's budget and name `bun install --production`; before the budget
+   * fix, bun's 5 s timeout killed the watchdog first and nothing was named.
+   */
+  test("the watchdog names a registry stall in the real installer's bun install", () => {
+    const hole = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+    const proxy = `http://127.0.0.1:${hole.port}`;
+    const home = makeHome();
+    let message = "";
+    try {
+      runInstallSh(
+        {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          HOME: home,
+          XDG_BIN_HOME: join(home, ".local", "bin"),
+          XDG_DATA_HOME: join(home, ".local", "share"),
+          SUITE_CLI_TARBALL_URL: `file://${tarball}`,
+          BUN_INSTALL_CACHE_DIR: mkdtempSync(join(workRoot, "cold-cache.")),
+          HTTPS_PROXY: proxy,
+          HTTP_PROXY: proxy,
+          https_proxy: proxy,
+          http_proxy: proxy,
+        },
+        "",
+        { stallSeconds: 6 },
+      );
+    } catch (e) {
+      message = e instanceof Error ? e.message : String(e);
+    } finally {
+      hole.stop(true);
+    }
+    expect(message).toContain("install.sh stalled: still running after 6s");
+    expect(message).toContain("install --production");
+  }, 40_000);
+
+  test("CONTROL: the shared cache and bun.lock make an install need no network", () => {
+    // OFFLINE refuses every connection, so this exits 0 only when bun install
+    // took yaml from the warm cache.
+    const r = runInstaller(makeHome());
+    expect(r.stderr).not.toContain("could not install runtime dependencies");
+    expect(r.status).toBe(0);
+  });
+
   test("installs the entrypoint into a scratch HOME and exits 0", () => {
     const r = runInstaller(makeHome());
     expect(r.status).toBe(0);
@@ -291,7 +393,7 @@ describe("install.sh", () => {
     const a = spawnSync(first.dest, ["--version"], { encoding: "utf8" }).stdout;
     const b = spawnSync(second.dest, ["--version"], { encoding: "utf8" }).stdout;
     expect(b).toBe(a);
-  });
+  }, installBudget(2));
 
   test("names the existing version and prompts before replacing a different burrow", () => {
     const home = makeHome();
@@ -312,7 +414,7 @@ describe("install.sh", () => {
     expect(accepted.stdout).toContain("burrow 0.0.9 is already installed");
     expect(spawnSync(dest, ["--version"], { encoding: "utf8" }).stdout.trim()).toBe(VERSION);
     expect(existsSync(accepted.alias)).toBe(false);
-  });
+  }, installBudget(2));
 
   test("a failed fetch leaves NO file at the destination and exits non-zero", () => {
     const home = makeHome();
@@ -512,13 +614,57 @@ describe("install.sh", () => {
     expect(existsSync(join(xdg, "burrow", "cli", "src", "cli.ts"))).toBe(true);
   });
 
+  /*
+   * `curl ... | sh` (Ryan, wind, 2026-12-02): the script is stdin, so the
+   * replace prompt must be answered from the terminal. A real pty is the
+   * controlling terminal here and the installer is fed through a pipe, as curl
+   * feeds it; the person types y at the prompt.
+   */
+  test("piped through sh under a terminal, the replace prompt reads the terminal: y replaces", async () => {
+    const home = makeHome();
+    const dest = join(home, ".local", "bin", "burrow");
+    writeFileSync(dest, '#!/bin/sh\nprintf "0.0.9\\n"\n');
+    chmodSync(dest, 0o755);
+    let output = "";
+    let answered = false;
+    const proc = Bun.spawn(["sh", "-c", 'cat "$1" | sh', "piped-install", INSTALL_SH], {
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: home,
+        XDG_BIN_HOME: join(home, ".local", "bin"),
+        XDG_DATA_HOME: join(home, ".local", "share"),
+        SUITE_CLI_TARBALL_URL: `file://${tarball}`,
+        BUN_INSTALL_CACHE_DIR: bunCache,
+        ...OFFLINE,
+      },
+      terminal: {
+        cols: 120,
+        rows: 40,
+        data: (t: { write(d: string): void }, d: Uint8Array) => {
+          output += new TextDecoder().decode(d);
+          if (!answered && output.includes("replace it with")) {
+            answered = true;
+            t.write("y\r");
+          }
+        },
+      },
+    } as unknown as Parameters<typeof Bun.spawn>[1]) as unknown as { exited: Promise<number>; kill(): void };
+    const timer = setTimeout(() => proc.kill(), STALL_SECONDS * 1000);
+    const code = await proc.exited;
+    clearTimeout(timer);
+    expect(answered).toBe(true);
+    expect(output).not.toContain("nothing changed");
+    expect(code).toBe(0);
+    expect(spawnSync(dest, ["--version"], { encoding: "utf8" }).stdout.trim()).toBe(VERSION);
+  }, installBudget(1));
+
   test("a reinstall over itself is announced under `burrow`", () => {
     const home = makeHome();
     expect(runInstaller(home).status).toBe(0);
     const second = runInstaller(home);
     expect(second.status).toBe(0);
     expect(second.stdout).toContain(`burrow ${VERSION} is already installed`);
-  });
+  }, installBudget(2));
 
   /*
    * The version a pre-rename host reports. 0.7.3 is the last `suite`-only
@@ -751,7 +897,7 @@ describe("install.sh: refs and the repo name", () => {
     const stage = mkdtempSync(join(workRoot, "renamed."));
     const root = join(stage, `burrow-cli-${SHA}`);
     mkdirSync(root, { recursive: true });
-    for (const entry of ["install.sh", "package.json", "src", "bin", "assets"]) {
+    for (const entry of ARCHIVE_ENTRIES) {
       expect(spawnSync("cp", ["-R", join(REPO_ROOT, entry), join(root, entry)]).status).toBe(0);
     }
     const archive = join(stage, "burrow-cli.tar.gz");
