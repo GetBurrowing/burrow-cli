@@ -138,7 +138,8 @@ function channelEntry(bx: Box, agent: Agent): unknown {
   return {
     type: "stdio",
     // 0.26.0: the channel runs through `burrow channel-run` (init.ts channelCommand).
-    command: resolve(bx.fx.home, ".local", "bin", "burrow"),
+    // 0.26.1: through a burrow that EXISTS (a dead command is stale): the fixture's.
+    command: resolve(bx.fx.bin, "burrow"),
     args: ["channel-run", "--", "bun", resolve(defaultCheckout(bx.fx.env), "src", "index.ts")],
     env: {
       SUITE_URL: channelWsUrl(agent.url),

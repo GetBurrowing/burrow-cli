@@ -55,6 +55,7 @@ import {
 import { claimsPhrase, inventoryRows, parseClaudeJson, type InventoryRow, type InventorySource } from "../agent_inventory.ts";
 import { localEntries, projectKeys } from "../claude_wiring.ts";
 import { registeredId } from "../legacy_names.ts";
+import { isExecutableFile } from "../supervisor.ts";
 import { parseRoster, rosterPath } from "../roster.ts";
 import { burrowName, suiteName, type FallbackSuffix } from "../env_names.ts";
 import {
@@ -854,7 +855,7 @@ export async function runChecks(deps: DoctorDeps): Promise<CheckResult[]> {
   const toolsEntry = claudePath === null ? null : await deps.run([claudePath, "mcp", "get", toolsId]);
   checks.push(tokensCheck(claudePath, entry, toolsEntry));
 
-  checks.push(await channelCheck(deps, claudePath, pluginOk, channelId));
+  checks.push(await channelCheck(deps, claudePath, pluginOk, channelId, local?.[channelId]?.command));
 
   // 9. The tools endpoint — an AUTHENTICATED call, not a reachability ping ---
   checks.push(await toolsCheck(deps, claudePath, toolsEntry));
@@ -1293,12 +1294,30 @@ async function channelCheck(
   claudePath: string | null,
   pluginOk: boolean,
   channelId: string = CHANNEL_SERVER,
+  entryCommand?: string,
 ): Promise<CheckResult> {
   if (claudePath === null) {
     return { id: "channel", label: "channel", status: "skip", reason: "needs the claude cli" };
   }
   if (!pluginOk) {
     return { id: "channel", label: "channel", status: "skip", reason: "needs a working plugin path" };
+  }
+  // The entry's command is what Claude spawns. One that does not exist (the
+  // 0.26.0 `~/.local/bin/burrow` on a host whose launcher lives elsewhere)
+  // fails at spawn, and nothing else names the path.
+  if (entryCommand !== undefined && entryCommand.startsWith("/") && !isExecutableFile(entryCommand)) {
+    return {
+      id: "channel",
+      label: "channel",
+      status: "fail",
+      value: "command missing",
+      detail: entryCommand,
+      consequence: [
+        `the ${CHANNEL_SERVER} entry runs a command that does not exist or is not`,
+        "executable, so Claude Code cannot start the channel.",
+      ],
+      remedy: `${CLI_NAME} claude (its next start rewrites the entry)`,
+    };
   }
   const status = await channelStatus(deps, claudePath, channelId);
   if (status.state === "connected") {

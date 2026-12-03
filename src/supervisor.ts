@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { CLI_REPO_NAME, webUrl, type Env } from "./repo_source.ts";
 import { burrowName, envValue, suiteName } from "./env_names.ts";
 import { CLI_NAME } from "./version.ts";
@@ -487,24 +487,88 @@ export function burrowBinaryFor(binary: string): string {
 }
 
 /**
- * Absolute path of the running burrow executable, for baking into the unit.
+ * Whether `path` names a regular file this process may execute. Follows
+ * symlinks (a per-home `~/.local/bin/burrow` link to the image's launcher
+ * counts), so a dangling link is NOT executable. Never throws.
+ */
+export function isExecutableFile(path: string): boolean {
+  try {
+    accessSync(path, fsConstants.X_OK);
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export interface SelfBinaryDeps {
+  /** The executable check. Defaults to {@link isExecutableFile}; injected so unit tests stay pure. */
+  isExecutable?: (path: string) => boolean;
+}
+
+/** The env var the rendered launcher (bin/burrow.template) exports: its own absolute path. */
+export const BURROW_SELF_ENV = "BURROW_SELF";
+
+/**
+ * Absolute path of the running burrow executable, for baking into a unit and
+ * into the Claude channel entry (`<this> channel-run -- bun <index>`).
  *
- * A service gets a minimal PATH, so a bare `burrow` in ExecStart fails to start
- * with nothing useful in the log. `argv[1]` is preferred when it is already
- * absolute (a source checkout run under bun); otherwise the installed location.
- * An argv naming the `suite` alias bakes its `burrow` sibling instead.
+ * A service gets a minimal PATH, so a bare `burrow` fails to start with
+ * nothing useful in the log. Candidates, in order:
+ *
+ *   (a) `argv[1]` when it is absolute and ends `/burrow` (a source checkout's
+ *       bin); one ending `/suite` maps to its `burrow` sibling. Unchanged.
+ *   (b) `BURROW_SELF`, which the installed launcher renders to its own final
+ *       path, when absolute and executable. Under the launcher `argv[1]` is
+ *       `<lib>/src/cli.ts`, so (a) never matches an installed CLI.
+ *   (c) the default install location `~/.local/bin/burrow`, when executable.
+ *   (d) the first absolute `PATH` entry holding an executable `burrow`.
+ *   (e) otherwise THROW, naming every candidate tried.
+ *
+ * 0.26.0 returned (c) unconditionally. An image that installs the launcher
+ * elsewhere (XDG_BIN_HOME=/usr/local/bin) then baked a path that does not
+ * exist into every channel entry, and Claude could not spawn the channel.
+ * A path that fails the executable check is never returned.
  */
 export function resolveSelfBinary(
   env: Record<string, string | undefined>,
   argv: string[],
+  deps: SelfBinaryDeps = {},
 ): string {
-  const installed = installedBinary(env.HOME ?? "");
+  const isExecutable = deps.isExecutable ?? isExecutableFile;
   const self = argv[1];
   if (self && self.startsWith("/")) {
     if (self.endsWith("/burrow")) return self;
     if (self.endsWith("/suite")) return burrowBinaryFor(self);
   }
-  return installed;
+  const tried: string[] = [];
+  const consider = (label: string, path: string | undefined): string | null => {
+    if (path === undefined || path === "") return null;
+    if (!path.startsWith("/")) {
+      tried.push(`${label} ${path} (not absolute)`);
+      return null;
+    }
+    if (isExecutable(path)) return path;
+    tried.push(`${label} ${path} (missing or not executable)`);
+    return null;
+  };
+  const fromEnv = consider(BURROW_SELF_ENV, env[BURROW_SELF_ENV]);
+  if (fromEnv !== null) return fromEnv;
+  const home = env.HOME ?? "";
+  if (home !== "") {
+    const installed = consider("install location", installedBinary(home));
+    if (installed !== null) return installed;
+  }
+  for (const dir of (env.PATH ?? "").split(":")) {
+    if (!dir.startsWith("/")) continue;
+    const found = consider("PATH", `${dir.replace(/\/+$/, "")}/burrow`);
+    if (found !== null) return found;
+  }
+  if (self) tried.unshift(`argv[1] ${self} (not an absolute burrow executable)`);
+  if (home === "") tried.push("install location (HOME is not set)");
+  throw new Error(
+    `cannot find the burrow executable to run (tried: ${tried.length > 0 ? tried.join("; ") : "nothing"}). ` +
+      `Reinstall the CLI, or put burrow on PATH.`,
+  );
 }
 
 /**

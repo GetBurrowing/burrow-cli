@@ -10,6 +10,31 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.26.1
+
+**The Claude channel entry names a burrow executable that exists.** 0.26.0
+wrote `~/.local/bin/burrow` into every `burrow-channel` entry
+(`<burrow> channel-run -- bun <index>`) whenever the CLI ran under its
+installed launcher, without checking that the file was there. A host that
+installs the launcher elsewhere (`XDG_BIN_HOME=/usr/local/bin`, as the agent
+host image does) got an entry Claude Code could not spawn, so the channel never
+started and the agent showed offline. Machines installed to the default
+location (the curl install and the Mac app) were not affected.
+
+- The rendered launcher now exports `BURROW_SELF`, its own absolute final path
+  (install.sh substitutes it, like the library dir and the version).
+- `resolveSelfBinary` tries, in order: an absolute argv `burrow` (a source
+  checkout), `BURROW_SELF`, `~/.local/bin/burrow`, then `burrow` on `PATH`,
+  and returns only a path that is an executable file. When none is, it throws
+  naming every candidate: `burrow claude` fails with "could not set up Claude
+  Code for Burrow: ..." and `burrow watch` installs no unit.
+- A channel entry whose command does not exist now reads `stale`, so the next
+  start rewrites it. This heals hosts 0.26.0 already broke. An entry whose
+  command exists at a different path (a source checkout, a per-home symlink to
+  the launcher) is still left alone.
+- `burrow doctor` fails the channel check, naming the path, when the
+  registered channel command does not exist.
+
 ## 0.26.0
 
 **`status --json` reports whether each Claude agent's channel is really

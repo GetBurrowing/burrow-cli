@@ -295,7 +295,7 @@ describe("locating the binary to bake into the unit", () => {
    * installer puts it. Never a bare name: a service's PATH would not find it.
    */
   test("falls back to the install path, absolute, for a source-run invocation", () => {
-    const b = resolveSelfBinary({ HOME: "/h" }, ["bun", "src/cli.ts"]);
+    const b = resolveSelfBinary({ HOME: "/h" }, ["bun", "src/cli.ts"], { isExecutable: (p) => p === "/h/.local/bin/burrow" });
     expect(b).toBe("/h/.local/bin/burrow");
     expect(b.startsWith("/")).toBe(true);
   });

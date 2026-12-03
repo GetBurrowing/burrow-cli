@@ -1,6 +1,6 @@
 #!/bin/sh
-# Rendered by install.sh: @BURROW_LIB_DIR@ and @BURROW_VERSION@ are
-# substituted at install time. POSIX sh, because this file must answer
+# Rendered by install.sh: the library dir, the version and this launcher's
+# own final absolute path are substituted at install time. POSIX sh, because this file must answer
 # --version even on a machine where bun is not installed yet.
 #
 # install.sh renders this file once, as `burrow`. (Before 0.10.0 it also
@@ -9,11 +9,16 @@ set -eu
 
 BURROW_LIB_DIR="@BURROW_LIB_DIR@"
 BURROW_VERSION="@BURROW_VERSION@"
+# This launcher's absolute path, rendered rather than taken from "$0" (which is
+# relative when invoked as ./burrow). The CLI bakes it into the Claude channel
+# entry and the watch unit (src/supervisor.ts resolveSelfBinary), because under
+# this launcher argv[1] is src/cli.ts, never the launcher itself.
+BURROW_SELF="@BURROW_SELF@"
 # The SUITE_* names are exported too: `burrow update` to an older pinned ref
 # installs a library that reads only SUITE_LIB_DIR / SUITE_VERSION.
 SUITE_LIB_DIR="$BURROW_LIB_DIR"
 SUITE_VERSION="$BURROW_VERSION"
-export BURROW_LIB_DIR BURROW_VERSION SUITE_LIB_DIR SUITE_VERSION
+export BURROW_LIB_DIR BURROW_VERSION BURROW_SELF SUITE_LIB_DIR SUITE_VERSION
 
 case "${1:-}" in
 --version | -V)

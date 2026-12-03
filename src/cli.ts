@@ -401,10 +401,19 @@ export async function run(
     // it installs is marked so it does not reinstall itself on every restart.
     if (shouldSelfInstall(opts, process.env)) {
       const home = process.env.HOME ?? "";
+      // A unit that names a missing executable restarts forever and logs
+      // nothing useful, so no burrow executable means no unit: say so, stop.
+      let binary: string;
+      try {
+        binary = resolveSelfBinary(process.env, process.argv);
+      } catch (error) {
+        console.error(`${CLI_NAME} watch: not installing the watch service: ${(error as Error).message}`);
+        return 1;
+      }
       const plan = supervisorPlan({
         platform: process.platform,
         home,
-        binary: resolveSelfBinary(process.env, process.argv),
+        binary,
         inheritedPath: process.env.PATH,
         inheritedLocale: process.env.LANG ?? process.env.LC_ALL,
         intervalSeconds: opts.intervalSeconds,

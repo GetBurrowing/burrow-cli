@@ -305,14 +305,42 @@ describe("wiring: the channel entry runs through channel-run", () => {
       BURROW_TOKEN: entry.tokenLiteral,
     };
     const want = { ...entry, headers: [] };
-    expect(channelState({ type: "stdio", command: "bun", args: [entry.indexPath], env }, want)).toBe("stale");
+    const exists = () => true;
+    expect(channelState({ type: "stdio", command: "bun", args: [entry.indexPath], env }, want, exists)).toBe("stale");
     expect(
-      channelState({ type: "stdio", command: "/abs/bin/burrow", args: ["channel-run", "--", "bun", entry.indexPath], env }, want),
+      channelState({ type: "stdio", command: "/abs/bin/burrow", args: ["channel-run", "--", "bun", entry.indexPath], env }, want, exists),
     ).toBe("current");
     // Another burrow executable (installed vs a checkout) is still the right shape: no rewrite churn.
     expect(
-      channelState({ type: "stdio", command: "/other/bin/burrow", args: ["channel-run", "--", "bun", entry.indexPath], env }, want),
+      channelState({ type: "stdio", command: "/other/bin/burrow", args: ["channel-run", "--", "bun", entry.indexPath], env }, want, exists),
     ).toBe("current");
+  });
+
+  /**
+   * 0.26.0 wrote `~/.local/bin/burrow` into the entry on a host whose launcher
+   * lives in /usr/local/bin. The shape was right, so the entry read `current`
+   * and was never rewritten. A command that does not exist is stale.
+   */
+  test("channelState: an entry whose command does not exist is stale, whatever its shape", () => {
+    const env = { BURROW_URL: channelWsUrl(entry.suiteUrl), BURROW_RUNTIME_ID: RUNTIME, BURROW_TOKEN: entry.tokenLiteral };
+    const want = { ...entry, headers: [] };
+    const checked: string[] = [];
+    const onlyAbs = (p: string) => {
+      checked.push(p);
+      return p === "/abs/bin/burrow";
+    };
+    const shape = ["channel-run", "--", "bun", entry.indexPath];
+    expect(channelState({ type: "stdio", command: "/home/a/.local/bin/burrow", args: shape, env }, want, onlyAbs)).toBe("stale");
+    expect(checked).toEqual(["/home/a/.local/bin/burrow"]);
+    expect(channelState({ type: "stdio", command: "/abs/bin/burrow", args: shape, env }, want, onlyAbs)).toBe("current");
+  });
+
+  test("channelState: an existing command at a DIFFERENT path than this run would write is current (no flip-flop)", () => {
+    const env = { BURROW_URL: channelWsUrl(entry.suiteUrl), BURROW_RUNTIME_ID: RUNTIME, BURROW_TOKEN: entry.tokenLiteral };
+    const want = { ...entry, headers: [], selfBinary: "/usr/local/bin/burrow" };
+    const shape = ["channel-run", "--", "bun", entry.indexPath];
+    // A per-home ~/.local/bin/burrow that exists (the operator's symlink) stays.
+    expect(channelState({ type: "stdio", command: "/home/a/.local/bin/burrow", args: shape, env }, want, () => true)).toBe("current");
   });
 
   test("a new tmux session carries BURROW_SESSION=<its name>, so the channel knows whose file it writes", () => {
