@@ -381,7 +381,9 @@ cp -R "$src_root/assets" "$staged_lib/assets" ||
 	die "could not stage assets/ — burrow deepseek needs the bundled plugin"
 
 staged_bin="$TMPDIR_SUITE/burrow"
-sed -e "s|@BURROW_LIB_DIR@|$lib_dir|g" -e "s|@BURROW_VERSION@|$version|g" \
+# @BURROW_SELF@ is the FINAL path ($dest), not the staged copy: the launcher is
+# moved there below, and the CLI bakes this value into the Claude channel entry.
+sed -e "s|@BURROW_LIB_DIR@|$lib_dir|g" -e "s|@BURROW_VERSION@|$version|g" -e "s|@BURROW_SELF@|$dest|g" \
 	"$src_root/bin/burrow.template" >"$staged_bin" ||
 	die "could not render the burrow entrypoint"
 chmod 0755 "$staged_bin" || die "could not make the burrow entrypoint executable"

@@ -74,7 +74,7 @@ import {
   type Runner,
 } from "./commands/init.ts";
 import { CLI_NAME } from "./version.ts";
-import { resolveSelfBinary } from "./supervisor.ts";
+import { isExecutableFile, resolveSelfBinary } from "./supervisor.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -92,6 +92,8 @@ export interface WiringDeps {
   pin?: string;
   /** The burrow executable the channel entry runs `channel-run` through. Defaults to supervisor.ts resolveSelfBinary. */
   selfBinary?: string;
+  /** The executable check for the channel entry's command. Defaults to supervisor.ts isExecutableFile. */
+  isExecutable?: (path: string) => boolean;
 }
 
 export interface WiringOptions {
@@ -160,7 +162,11 @@ export interface DesiredEntries {
  * was saved still has a working entry, and re-asking for a token to rewrite an
  * entry that is already right would be exactly the friction this removes.
  */
-export function channelState(entry: McpEntry | undefined, want: DesiredEntries): EntryState {
+export function channelState(
+  entry: McpEntry | undefined,
+  want: DesiredEntries,
+  isExecutable: (path: string) => boolean = isExecutableFile,
+): EntryState {
   if (entry === undefined) return "missing";
   const env = entry.env ?? {};
   const args = entry.args ?? [];
@@ -177,6 +183,12 @@ export function channelState(entry: McpEntry | undefined, want: DesiredEntries):
   // from a source checkout and once from the installed CLI must not be
   // rewritten back and forth.
   if (!channelRunShape(entry.command, args, want.indexPath)) return "stale";
+  // 0.26.1: ...but a command that does not exist is stale, whatever its shape.
+  // 0.26.0 wrote `~/.local/bin/burrow` on hosts whose launcher lives elsewhere;
+  // read as `current`, that entry was never rewritten and Claude could not
+  // spawn the channel. A working path (a source checkout, the installed
+  // launcher, a per-home symlink to it) is left alone: no flip-flop.
+  if (entry.command !== undefined && !isExecutable(entry.command)) return "stale";
   if (want.tokenLiteral !== null && !entryAgrees(env, "TOKEN", want.tokenLiteral)) return "stale";
   return "current";
 }
@@ -238,12 +250,16 @@ export function legacyAliases(env: Env, cwd: string): string[] {
   return found;
 }
 
-export function planMcp(deps: Pick<WiringDeps, "env" | "cwd" | "store" | "selfBinary">, config: SuiteConfig, checkout: string): McpPlan {
+export function planMcp(
+  deps: Pick<WiringDeps, "env" | "cwd" | "store" | "selfBinary" | "isExecutable">,
+  config: SuiteConfig,
+  checkout: string,
+): McpPlan {
   const want: DesiredEntries = {
     suiteUrl: config.suiteUrl,
     runtimeId: config.runtimeId,
     indexPath: resolve(checkout, "src", "index.ts"),
-    selfBinary: deps.selfBinary ?? resolveSelfBinary(deps.env, process.argv),
+    selfBinary: deps.selfBinary ?? resolveSelfBinary(deps.env, process.argv, { isExecutable: deps.isExecutable }),
     tokenLiteral: tokenLiteralFor(config, deps.store),
     headers: config.headerNames.map((name) => ({ name, value: deps.store.get(name) })),
   };
@@ -251,7 +267,7 @@ export function planMcp(deps: Pick<WiringDeps, "env" | "cwd" | "store" | "selfBi
   const legacy = legacyAliases(deps.env, deps.cwd);
   if (entries === null) return { channel: "missing", tools: "missing", want, legacy };
   return {
-    channel: channelState(entries[CHANNEL_SERVER], want),
+    channel: channelState(entries[CHANNEL_SERVER], want, deps.isExecutable),
     tools: toolsState(entries[TOOLS_SERVER], want),
     want,
     legacy,

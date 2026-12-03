@@ -146,7 +146,8 @@ function currentChannel(fx: CleanEnv): unknown {
   return {
     type: "stdio",
     // 0.26.0: the channel runs through `burrow channel-run` (init.ts channelCommand).
-    command: resolve(fx.home, ".local", "bin", "burrow"),
+    // 0.26.1: through a burrow that EXISTS (a dead command is stale): the fixture's.
+    command: resolve(fx.bin, "burrow"),
     args: ["channel-run", "--", "bun", resolve(defaultCheckout(fx.env), "src", "index.ts")],
     env: {
       SUITE_URL: channelWsUrl(SUITE_URL),
@@ -368,16 +369,18 @@ describe("channel staleness reads both generations (01a14b9f stage 3)", () => {
     args: ["channel-run", "--", "bun", "/x/src/index.ts"],
     env,
   });
+  /** The fixture command `/x/bin/burrow` is treated as existing: these cases are about the env names. */
+  const exists = () => true;
   const suiteOnly = { SUITE_URL: channelWsUrl(SUITE_URL), SUITE_RUNTIME_ID: RUNTIME_ID, SUITE_TOKEN: TOKEN };
   const burrowOnly = { BURROW_URL: channelWsUrl(SUITE_URL), BURROW_RUNTIME_ID: RUNTIME_ID, BURROW_TOKEN: TOKEN };
 
   test("a 0.7.3 entry carrying only SUITE_* with current values is CURRENT, not stale", () => {
-    expect(channelState(entry(suiteOnly), want)).toBe("current");
+    expect(channelState(entry(suiteOnly), want, exists)).toBe("current");
   });
 
   test("an entry carrying both, agreeing, is current; BURROW_* alone is current", () => {
-    expect(channelState(entry({ ...suiteOnly, ...burrowOnly }), want)).toBe("current");
-    expect(channelState(entry(burrowOnly), want)).toBe("current");
+    expect(channelState(entry({ ...suiteOnly, ...burrowOnly }), want, exists)).toBe("current");
+    expect(channelState(entry(burrowOnly), want, exists)).toBe("current");
   });
 
   test("BURROW_* right but SUITE_* wrong is STALE: the pinned plugin reads SUITE_*, so it runs on the wrong half", () => {

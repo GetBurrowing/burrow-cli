@@ -13,6 +13,7 @@ import {
   tmuxSupervisorArgv,
   parseEnvFile,
   readTelemetryAuth,
+  resolveSelfBinary,
   restoreLaunchdPlist,
   restoreUnit,
   restoreUnitPlan,
@@ -440,5 +441,71 @@ describe("locale in the service environment", () => {
   test("the restore unit carries it as well", () => {
     const plan = restoreUnitPlan({ ...base, platform: "linux" });
     expect(plan?.contents).toContain("Environment=LANG=");
+  });
+});
+
+describe("resolveSelfBinary: an executable that exists, or a named failure", () => {
+  /** Only the listed paths exist; every check is recorded in order. */
+  function fs(...present: string[]) {
+    const checked: string[] = [];
+    return {
+      checked,
+      isExecutable: (p: string) => {
+        checked.push(p);
+        return present.includes(p);
+      },
+    };
+  }
+  const LAUNCHER_ARGV = ["bun", "/usr/local/share/burrow/cli/src/cli.ts"];
+
+  test("(a) an absolute argv burrow wins without any fs check; a suite argv maps to its sibling", () => {
+    const f = fs();
+    expect(resolveSelfBinary({ HOME: "/h" }, ["bun", "/opt/x/burrow"], f)).toBe("/opt/x/burrow");
+    expect(resolveSelfBinary({ HOME: "/h" }, ["bun", "/opt/x/suite"], f)).toBe("/opt/x/burrow");
+    expect(f.checked).toEqual([]);
+  });
+
+  test("(b) under the installed launcher, BURROW_SELF wins when it is executable", () => {
+    const f = fs("/usr/local/bin/burrow", "/h/.local/bin/burrow");
+    expect(resolveSelfBinary({ HOME: "/h", BURROW_SELF: "/usr/local/bin/burrow" }, LAUNCHER_ARGV, f)).toBe("/usr/local/bin/burrow");
+  });
+
+  test("(b) a relative or missing BURROW_SELF is skipped", () => {
+    const f = fs("/h/.local/bin/burrow");
+    expect(resolveSelfBinary({ HOME: "/h", BURROW_SELF: "./burrow" }, LAUNCHER_ARGV, f)).toBe("/h/.local/bin/burrow");
+    expect(resolveSelfBinary({ HOME: "/h", BURROW_SELF: "/gone/burrow" }, LAUNCHER_ARGV, f)).toBe("/h/.local/bin/burrow");
+    // The unrendered template placeholder is not absolute, so it is skipped too.
+    expect(resolveSelfBinary({ HOME: "/h", BURROW_SELF: "@BURROW_SELF@" }, LAUNCHER_ARGV, f)).toBe("/h/.local/bin/burrow");
+  });
+
+  test("(c) the default install location only when it exists", () => {
+    const f = fs("/h/.local/bin/burrow");
+    expect(resolveSelfBinary({ HOME: "/h" }, LAUNCHER_ARGV, f)).toBe("/h/.local/bin/burrow");
+  });
+
+  test("(d) a PATH lookup, absolute entries only, when nothing earlier exists", () => {
+    const f = fs("rel/burrow", "/usr/local/bin/burrow", "/usr/bin/burrow");
+    expect(resolveSelfBinary({ HOME: "/h", PATH: "rel:/nope:/usr/local/bin/:/usr/bin" }, LAUNCHER_ARGV, f)).toBe(
+      "/usr/local/bin/burrow",
+    );
+    expect(f.checked).toEqual(["/h/.local/bin/burrow", "/nope/burrow", "/usr/local/bin/burrow"]);
+  });
+
+  test("(e) nothing executable: throws naming every candidate tried, never returns a dead path", () => {
+    const f = fs();
+    let message = "";
+    try {
+      resolveSelfBinary({ HOME: "/h", BURROW_SELF: "/gone/burrow", PATH: "/usr/bin" }, LAUNCHER_ARGV, f);
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    expect(message).toContain("cannot find the burrow executable");
+    for (const p of ["/gone/burrow", "/h/.local/bin/burrow", "/usr/bin/burrow", "src/cli.ts"]) expect(message).toContain(p);
+  });
+
+  test("the default check follows the real filesystem: a missing install location is never returned", () => {
+    expect(() => resolveSelfBinary({ HOME: "/nonexistent-home-for-test", PATH: "" }, ["bun", "src/cli.ts"])).toThrow(
+      "cannot find the burrow executable",
+    );
   });
 });

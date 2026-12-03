@@ -47,6 +47,8 @@ export interface CleanEnvOptions {
   env?: Record<string, string | undefined>;
   /** Prefix for the scratch directory name, to make failures readable. */
   label?: string;
+  /** Leave `burrow` itself off PATH (by default a stub stands in for the installed CLI). */
+  noBurrow?: boolean;
 }
 
 export interface CleanEnv {
@@ -100,6 +102,11 @@ export function createCleanEnv(options: CleanEnvOptions = {}): CleanEnv {
   writeFileSync(logFile, "");
 
   for (const [name, body] of Object.entries(options.bodies ?? {})) writeStub(bin, name, body);
+  // The CLI under test IS burrow, so this machine has a burrow executable: on
+  // PATH, as an install leaves it. From 0.26.1 resolveSelfBinary returns only a
+  // burrow that exists (it threw here before this stub, since nothing did), and
+  // the channel entry it bakes must name one. `noBurrow` opts out.
+  if (options.noBurrow !== true && !("burrow" in (options.bodies ?? {}))) writeStub(bin, "burrow", "exit 0");
 
   const env: Record<string, string | undefined> = {
     // PATH is the stub directory and NOTHING else: a tool the test did not ask
