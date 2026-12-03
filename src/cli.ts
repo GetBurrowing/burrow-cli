@@ -257,6 +257,7 @@ export function usage(): string {
     row("openclaw", "stamp an OpenClaw agent root and run its gateway (--stamp-only: JSON contract)"),
     row("codex", "run a Codex agent through codex app-server, federated into Burrow, in a persistent session"),
     row("", "--root DIR --detach [--json]: start (or keep) the session without attaching, never prompting"),
+    row("", "--remote-terminal / --no-remote-terminal: as for claude, for the burrow-<agent> session"),
     row("pi", "run the managed openai_compatible agent (pi over RPC) under the agent host: --no-session"),
     row("doctor", "diagnose a broken setup"),
     row("status", "show every agent folder, session state and stamped agents (kind, root, live/stale, last verdict)"),

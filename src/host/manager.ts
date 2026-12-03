@@ -47,6 +47,7 @@ import { remoteTerminalPermission } from "../terminal/permission.ts";
 import { HostOps } from "./ops.ts";
 import type { SessionOps } from "./session.ts";
 import { HostSocket, type TopicHandle } from "./socket.ts";
+import { findOtherTmuxServer, tmuxSocketDir } from "../terminal/servers.ts";
 import { attachTerminal, remoteTerminalOf, sessionAlive, setRemoteTerminal, type TerminalAttachment, type TerminalDeps } from "../terminal/host.ts";
 import { connectionKind } from "./access.ts";
 
@@ -215,14 +216,25 @@ export class HostManager {
         if (alive || this.terminals.get(dir) !== have) return;
         this.endTerminal(dir);
         const keep = this.deps.keepTerminal?.(dir, have.session) ?? false;
+        let tail: string;
         if (keep !== false) {
           this.dormant.add(dir);
           const why = keep === "machine default" ? "the machine remote-terminal default is on" : "it was launched with --remote-terminal";
-          this.deps.log(`terminal ${want.runtimeId}: agent session is gone; detached, and kept on for when ${have.session} is back (${why})`);
-          return;
+          tail = `detached, and kept on for when ${have.session} is back (${why})`;
+        } else {
+          setRemoteTerminal(this.deps.env, dir, null);
+          tail = "remote terminal off";
         }
-        setRemoteTerminal(this.deps.env, dir, null);
-        this.deps.log(`terminal ${want.runtimeId}: agent session is gone; remote terminal off`);
+        // Gone from the DEFAULT server. Started by hand under `tmux -L <name>`,
+        // it is still running: say where, since the terminal cannot serve it
+        // (src/terminal/servers.ts). A read-only has-session probe per socket.
+        void findOtherTmuxServer(have.session, (argv) => terminal.tmux(argv), tmuxSocketDir(this.deps.env)).then((server) => {
+          const what =
+            server === null
+              ? "agent session is gone"
+              : `agent session ${have.session} is on tmux server '${server}', which the remote terminal does not serve`;
+          this.deps.log(`terminal ${want.runtimeId}: ${what}; ${tail}`);
+        });
       });
     }
   }

@@ -46,7 +46,8 @@ import type { HumanStep } from "../stamp_result.ts";
 import { liveSecurityExec } from "./secret.ts";
 import { channelWsUrl, toolsHttpUrl } from "./init.ts";
 import { agentNameFromRuntimeId, liveDeepseekDeps, loadCredentials, runInSession, selfArgv, sessionNameForAgent, type DeepseekDeps } from "./deepseek.ts";
-import { liveRestoreDeps, loadRoster, recordLaunch, type RestoreDeps } from "./restore.ts";
+import { liveRestoreDeps, loadRoster, recordLaunch, recordLaunchTerminal, type RestoreDeps } from "./restore.ts";
+import { launchRemoteTerminal } from "../terminal/host.ts";
 import { ensureSupervision, installedBinary, liveSupervisorIo, type SupervisorIo } from "../supervisor.ts";
 import { VERSION, CLI_NAME } from "../version.ts";
 import { migrateAgentRootOrSay } from "../agent_root_names.ts";
@@ -89,6 +90,13 @@ export interface CodexOptions {
   detach?: boolean;
   /** `--json` (with --detach): ONE {@link CodexDetachDocument} on stdout. */
   json?: boolean;
+  /**
+   * `--remote-terminal` (true) / `--no-remote-terminal` (false): this launch's
+   * remote-terminal opt-in for the `burrow-<agent>` session. Absent: the
+   * machine default decides (src/terminal/default.ts). Applied by the OUTER
+   * launch only; neither flag is passed to the pane's `--no-session` relaunch.
+   */
+  remoteTerminal?: boolean;
 }
 
 /** The `burrow codex --detach --json` document: the shape of `burrow claude --detach --json`. */
@@ -114,7 +122,8 @@ export function signInCodexStep(root: string): HumanStep {
 /**
  * Ours: `--root DIR`, `--no-session`, `--approvals accept|decline`,
  * `--sandbox MODE|profile`, `--model ID`, `--effort LEVEL`, `--codex-home DIR`,
- * `--codex BIN`, and the internal `--reply-mcp`. Anything else is refused by name — a typo silently ignored
+ * `--codex BIN`, `--remote-terminal` / `--no-remote-terminal` (both together is
+ * an error), and the internal `--reply-mcp`. Anything else is refused by name — a typo silently ignored
  * would be an agent running with a policy nobody chose.
  *
  * DEFAULTS: `--approvals accept --sandbox danger-full-access`, the parity of
@@ -129,6 +138,8 @@ export function signInCodexStep(root: string): HumanStep {
  */
 export function parseCodexOptions(args: string[]): CodexOptions {
   const out: CodexOptions = { noSession: false, replyMcp: false, approvals: "accept", sandbox: "danger-full-access" };
+  let terminalOn = false;
+  let terminalOff = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     const value = (): string => {
@@ -141,6 +152,8 @@ export function parseCodexOptions(args: string[]): CodexOptions {
     else if (a === "--detach") out.detach = true;
     else if (a === "--json") out.json = true;
     else if (a === "--reply-mcp") out.replyMcp = true;
+    else if (a === "--remote-terminal") terminalOn = true;
+    else if (a === "--no-remote-terminal") terminalOff = true;
     else if (a === "--codex-home") out.codexHome = resolve(value());
     else if (a === "--codex") out.codexBin = value();
     else if (a === "--approvals") {
@@ -161,6 +174,9 @@ export function parseCodexOptions(args: string[]): CodexOptions {
       out.effort = v;
     } else throw new Error(`unknown option ${a}`);
   }
+  if (terminalOn && terminalOff) throw new Error("--remote-terminal and --no-remote-terminal cannot be used together");
+  if (terminalOn) out.remoteTerminal = true;
+  else if (terminalOff) out.remoteTerminal = false;
   return out;
 }
 
@@ -396,6 +412,10 @@ async function runCodexInner(opts: CodexOptions, deps: CodexDeps, report: (d: Pa
   }
 
   if (opts.noSession) {
+    // The pane's own process (or a service manager's): there is no tmux
+    // session of its own for a terminal to serve, so the opt-in is never
+    // touched here; the outer launch that started the pane applied it.
+    if (opts.remoteTerminal === true) deps.stderr.write("remote terminal: refused: --no-session runs no tmux session for it to serve\n");
     // Only the bridge process renames the root's pre-0.10.2 names: it is the
     // one that writes `.burrow-codex/`, and an attaching run must not move the
     // directory out from under a bridge already running in this root.
@@ -441,12 +461,32 @@ async function runCodexInner(opts: CodexOptions, deps: CodexDeps, report: (d: Pa
   const home = deps.env.HOME ?? "";
   const sessionEnv = harnessChildEnv(deps.env, { TMUX: deps.env.TMUX });
   let createdName: string | null = null;
+  // THE REMOTE TERMINAL, as `burrow claude` decides it: this launch's flag,
+  // else the machine default (src/terminal/default.ts). Only this OUTER launch
+  // applies it, once the session exists; the opt-in rides `burrow watch`'s
+  // shared socket and never touches the agent.
+  const applyTerminal = (name: string, created: boolean): void => {
+    const note = launchRemoteTerminal(deps.env, root, name, opts.remoteTerminal);
+    if (note !== null) say(note);
+    // Attached rather than created: the roster entry still says what the last launch asked for.
+    if (!created && deps.restore) recordLaunchTerminal(deps.restore, home, name, opts.remoteTerminal);
+  };
   const code = await runInSession(session, relaunch, root, sessionEnv, store, deps.session, {
     agentName: AGENT,
     tmux: deps.tmux,
     onCreated: (createArgv) => {
       createdName = createArgv[createArgv.indexOf("-s") + 1] ?? session;
-      if (deps.restore) recordLaunch(deps.restore, home, { session, command: createArgv, cwd: root, kind: "codex" });
+      if (deps.restore) {
+        recordLaunch(deps.restore, home, {
+          session,
+          command: createArgv,
+          cwd: root,
+          kind: "codex",
+          // Tri-state, as claude: absent for a plain launch (follow the default).
+          ...(opts.remoteTerminal === undefined ? {} : { remoteTerminal: opts.remoteTerminal }),
+        });
+      }
+      applyTerminal(createdName, true);
       if (deps.supervisorIo) {
         void ensureSupervision(deps.supervisorIo, {
           platform: deps.platform as NodeJS.Platform,
@@ -459,6 +499,7 @@ async function runCodexInner(opts: CodexOptions, deps: CodexDeps, report: (d: Pa
       }
     },
     wasRecorded: () => deps.restore !== undefined && loadRoster(deps.restore, home).some((e) => e.session === session),
+    onAttached: (attached) => applyTerminal(attached, false),
   });
   if (opts.detach === true) {
     const name = createdName ?? session;

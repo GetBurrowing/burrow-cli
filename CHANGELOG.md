@@ -10,6 +10,59 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.27.0
+
+**The remote terminal follows a machine default, and `burrow doctor` says,
+per folder, whether it is on and why.** A minor release: the default that
+decides a plain launch changed (off before, now this machine's setting).
+
+- **`burrow remote-terminal default [on|off]`** sets the machine default in
+  `<config>/burrow/remote-terminal.json` (`$XDG_CONFIG_HOME/burrow`, else
+  `~/.config/burrow`). With no argument it prints the value and the path. A
+  missing, unreadable or malformed file reads as `off`. `on` writes only that
+  file. `off` also clears the opt-in of every folder whose latest launch was
+  not made with `--remote-terminal`, naming each one.
+- **`--no-remote-terminal`** on `burrow claude`, `burrow hermes` and `burrow
+  codex`: off for this launch, whatever the default. Both flags together is
+  refused (exit 2), and neither ever reaches the harness's own argv.
+- **One precedence, everywhere** (launch, `burrow restore`, `burrow watch`):
+  this launch's flag, then the roster entry's (`true` for `--remote-terminal`,
+  `false` for `--no-remote-terminal`), then the machine default, then off. A
+  plain launch writes NO `remoteTerminal` key, so the entry follows the default
+  rather than freezing today's value into it. The opt-in is still per launch:
+  a plain relaunch after `--no-remote-terminal` returns to the default.
+- **The default only supplies the opt-in.** Permission is unchanged
+  (`src/terminal/permission.ts` is untouched): a kind outside the enableable
+  list stays off, and under the default a launch says so once ("machine
+  default is on, but refused: ...") instead of staying silent.
+- **`burrow watch`** serves a folder with the default on and no marker (its
+  latest roster session, unless launched with `--no-remote-terminal`), through
+  the same permission check, and keeps the opt-in across the session's end.
+- **`burrow codex --remote-terminal` / `--no-remote-terminal`**, with the same
+  roster recording as `burrow claude`. Only the outer launch applies it; the
+  pane's `burrow codex --no-session` relaunch carries neither flag and never
+  writes the marker, and `--no-session --remote-terminal` is refused out loud,
+  as for Hermes. This is step 1 of the backlog task "burrow codex
+  --remote-terminal so agent-host stops writing burrow-cli's record" (01a1f4e7)
+  for the persistent-session path only. Its `--no-session` shell session, the
+  core `BURROW_CLI_REF` bump and the removal of agent-host's own marker writer
+  stay with that task.
+- **`burrow doctor` has a `remote-terminal` check** (install connection). It
+  prints the machine default and its path once, then one line per agent folder:
+  `<dir>  on|off  why: <reasons>  session: <name> <where>`. Reasons name every
+  source holding it on (`flag`, `machine default`, `marker only` for a marker
+  nothing else explains), or why it is off (`explicit off`, `not permitted:
+  <reason>`, `no opt-in, machine default off`). Informational only: it never
+  changes the exit code. Its tmux probes are read-only `has-session`.
+- **A session on another tmux server is REPORTED, not supported.** The remote
+  terminal serves only the default tmux server: the marker carries only a
+  session name and every tmux command the bridge runs names no `-L`. A session
+  started by hand under `tmux -L <name>` is found by listing the sockets in
+  `${TMUX_TMPDIR:-/tmp}/tmux-<uid>/`, and doctor reports it as `on tmux server
+  '<name>' (tmux -L <name>)`. `burrow watch` logs `agent session <name> is on
+  tmux server '<server>', which the remote terminal does not serve` instead of
+  only "agent session is gone". Relaunch such a session on the default server.
+
 ## 0.26.1
 
 **The Claude channel entry names a burrow executable that exists.** 0.26.0
