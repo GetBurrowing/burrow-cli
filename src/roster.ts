@@ -37,11 +37,16 @@ export interface RosterEntry {
   /** ISO timestamp of the most recent launch. */
   recordedAt: string;
   /**
-   * The launch asked for the remote terminal (`--remote-terminal`). `burrow
-   * restore` switches it back on when it replays the entry, and `burrow watch`
-   * keeps it on while the session is down. Absent is off.
+   * The launch's remote-terminal opt-in, tri-state:
+   *  - `true`: launched with `--remote-terminal`. `burrow restore` switches it
+   *    back on when it replays the entry, and `burrow watch` keeps it on while
+   *    the session is down.
+   *  - `false`: launched with `--no-remote-terminal`. Off, whatever the machine
+   *    default says.
+   *  - absent: follow the machine default (src/terminal/default.ts). An older
+   *    CLI drops `false` and reads it as absent, which there is still off.
    */
-  remoteTerminal?: true;
+  remoteTerminal?: boolean;
 }
 
 export const ROSTER_VERSION = 1;
@@ -84,7 +89,7 @@ export function parseRoster(text: string): RosterEntry[] {
       cwd: e.cwd,
       kind: e.kind === "deepseek" || e.kind === "hermes" || e.kind === "openclaw" || e.kind === "codex" ? e.kind : "claude",
       recordedAt: typeof e.recordedAt === "string" ? e.recordedAt : "",
-      ...(e.remoteTerminal === true ? { remoteTerminal: true as const } : {}),
+      ...(typeof e.remoteTerminal === "boolean" ? { remoteTerminal: e.remoteTerminal } : {}),
     });
   }
   return out;

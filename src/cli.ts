@@ -10,6 +10,7 @@
 import { HostManager } from "./host/manager.ts";
 import { liveHostDeps } from "./host/live.ts";
 import { parseAccess, setConfigAccess } from "./host/access.ts";
+import { runRemoteTerminalDefault } from "./terminal/default.ts";
 import { VERSION, CLI_NAME } from "./version.ts";
 import { row, nextCommand } from "./ui.ts";
 import { liveDeps, runInit } from "./commands/init.ts";
@@ -90,6 +91,7 @@ export type Verb =
   | "update"
   | "watch"
   | "config-access"
+  | "remote-terminal"
   | "restore"
   | "pane-status"
   | "secret"
@@ -104,7 +106,7 @@ export interface Dispatch {
   args: string[];
 }
 
-const VERBS = new Set(["init", "claude", "deepseek", "hermes", "openclaw", "codex", "pi", "doctor", "status", "update", "watch", "restore", "pane-status", "config-access", "secret", "harness", "login", "consent", "channel-run"]);
+const VERBS = new Set(["init", "claude", "deepseek", "hermes", "openclaw", "codex", "pi", "doctor", "status", "update", "watch", "restore", "pane-status", "config-access", "remote-terminal", "secret", "harness", "login", "consent", "channel-run"]);
 
 /**
  * Pure: map argv to a verb plus untouched passthrough arguments.
@@ -249,6 +251,8 @@ export function usage(): string {
     row("", "--json [--dir PATH]: one JSON document on stdout (see README, Status contract)"),
     row("watch", "recover halted agent sessions (--dry-run, --once, --interval N, --force SESSION, --host-only)"),
     row("config-access", "let the Burrow install edit THIS agent's config files: [DIR] off|owner|admins"),
+    row("remote-terminal", "default [on|off]: this machine's remote-terminal default (no argument: show it and its file)"),
+    row("", "off also switches off every folder not launched with --remote-terminal"),
     row("pane-status", "one agent session's state as JSON, for a supervisor (--session NAME, --answer)"),
     row("restore", "bring recorded agents back up (--adopt, --dry-run, --forget NAME)"),
     row("update", `install the latest ${CLI_NAME} CLI`),
@@ -466,6 +470,10 @@ export async function run(
       }
       await deps.sleep(opts.intervalSeconds * 1000);
     }
+  }
+  if (verb === "remote-terminal") {
+    const { args } = parse(argv);
+    return runRemoteTerminalDefault(env, args, { out: (l) => console.log(l), err: (l) => console.error(l) }, CLI_NAME);
   }
   if (verb === "config-access") {
     const { args } = parse(argv);
