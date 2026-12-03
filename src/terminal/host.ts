@@ -8,12 +8,21 @@
  * `terminal:<runtime id>` to it (never `runtime:<id>`, never a second socket)
  * and runs the bridge in-process. No inbound port is opened.
  *
- * Off by default and per launch: the marker is cleared by the next launch that
- * has no flag, and when the agent session ends unless the launch's roster
- * entry asked for the terminal (then it is kept for the session's return, and
- * `burrow restore` sets it again). `burrow hermes --remote-terminal` records it
- * the same way. A kind outside ENABLEABLE_KINDS cannot be switched on, opted
- * in or not.
+ * Whether a launch opts in is decided per launch by ONE resolver
+ * (src/terminal/default.ts, task 01a23dcd): this launch's flag
+ * (`--remote-terminal` on, `--no-remote-terminal` off), else the machine
+ * default in `<config>/burrow/remote-terminal.json` (`burrow remote-terminal
+ * default on|off`; missing or malformed reads as off). A launch with neither
+ * flag follows the default, so a plain relaunch after an explicit off returns
+ * to it. The roster entry records the flag as `true`, `false`, or ABSENT for a
+ * plain launch, and restore and the watch resolve an absent entry against the
+ * default again, so the default is never frozen into an entry.
+ *
+ * When the agent session ends the marker is cleared, unless the launch's roster
+ * entry asked for the terminal or follows a default that is on (then it is kept
+ * for the session's return, and `burrow restore` sets it again). `burrow
+ * hermes` records it the same way. The default only supplies the opt-in: a
+ * kind outside ENABLEABLE_KINDS cannot be switched on, opted in or not.
  */
 import { chmodSync, renameSync, writeFileSync } from "node:fs";
 import { agentConfigPath, canonicalDir, readAgentConnection, readAgentRecordExact, serializeAgentRecord, type AgentRecord } from "../agent_connections.ts";
@@ -24,6 +33,7 @@ import { remoteTerminalPermission } from "./permission.ts";
 import type { SpawnPty } from "./pty.ts";
 import type { HostSocket } from "../host/socket.ts";
 import { connectionKind } from "../host/access.ts";
+import { readMachineDefault, resolveRemoteTerminal } from "./default.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -112,25 +122,34 @@ export async function sessionAlive(deps: TerminalDeps, session: string): Promise
 }
 
 /**
- * What `burrow claude` does about the terminal at launch. Returns a one-line
- * note for the operator, or null when there is nothing to say.
+ * What a launch (claude, hermes) or a restore does about the terminal. Returns
+ * a one-line note for the operator, or null when there is nothing to say.
  *
- * Without the flag a stale marker from an earlier launch is cleared: the opt-in
- * is per launch.
+ * `optIn` is tri-state: `true` (`--remote-terminal`, or a roster entry launched
+ * with it), `false` (`--no-remote-terminal`), `undefined` (neither: the machine
+ * default decides, through {@link resolveRemoteTerminal}). Off clears a stale
+ * marker from an earlier launch. On goes through setRemoteTerminal, which may
+ * refuse the kind; under the default that refusal is said once, not swallowed.
  */
-export function launchRemoteTerminal(env: Env, cwd: string, session: string, enabled: boolean): string | null {
+export function launchRemoteTerminal(env: Env, cwd: string, session: string, optIn: boolean | undefined): string | null {
+  let on = optIn === true;
   try {
+    const decided = resolveRemoteTerminal({ launch: optIn, roster: undefined, machineDefault: readMachineDefault(env) });
+    on = decided.on;
+    const byDefault = decided.why === "machine default";
     const found = readAgentConnection(env, cwd).connection;
-    if (!enabled) {
+    if (!on) {
       if (found !== null && remoteTerminalOf(found.record) !== null) setRemoteTerminal(env, found.record.dir, null);
       return null;
     }
-    if (found === null) return `remote terminal: ${cwd} is not connected; run \`burrow init\` first`;
+    // The default applies to connected folders; an unconnected one has nothing to serve.
+    if (found === null) return byDefault ? null : `remote terminal: ${cwd} is not connected; run \`burrow init\` first`;
     const res = setRemoteTerminal(env, found.record.dir, session);
-    if (!res.ok) return `remote terminal: refused: ${res.reason}`;
-    return `remote terminal: on for ${session}. \`burrow watch\` serves it on its next pass (read-only until switched; a read-write terminal is a shell as you)`;
+    if (!res.ok) return byDefault ? `remote terminal: machine default is on, but refused: ${res.reason}` : `remote terminal: refused: ${res.reason}`;
+    const why = byDefault ? " (machine default)" : "";
+    return `remote terminal: on for ${session}${why}. \`burrow watch\` serves it on its next pass (read-only until switched; a read-write terminal is a shell as you)`;
   } catch (err) {
     // A launch must never fail because the opt-in could not be read or written.
-    return enabled ? `remote terminal: could not record the opt-in: ${(err as Error).message}` : null;
+    return on ? `remote terminal: could not record the opt-in: ${(err as Error).message}` : null;
   }
 }

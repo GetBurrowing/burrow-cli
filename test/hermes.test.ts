@@ -2021,7 +2021,9 @@ describe("--remote-terminal: the owner can open burrow-<name> from the web", () 
   }
 
   test("the flag parses, is off by default, and never reaches the gateway", () => {
-    expect(parseHermesOptions(stampArgs()).remoteTerminal).toBe(false);
+    // Tri-state since 0.27.0: absent (neither flag) follows the machine default.
+    expect(parseHermesOptions(stampArgs()).remoteTerminal).toBeUndefined();
+    expect(parseHermesOptions(stampArgs(["--no-remote-terminal"])).remoteTerminal).toBe(false);
     const o = parseHermesOptions(stampArgs(["--remote-terminal"]));
     expect(o.remoteTerminal).toBe(true);
     expect(o.rest).toEqual([]);

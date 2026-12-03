@@ -21,11 +21,17 @@
  * resolved once in the background and the pass is run again. A folder with a
  * feature on and no token is said once, not skipped silently.
  *
+ * With the machine default on (src/terminal/default.ts), a folder with NO
+ * marker is served too: `defaultSession` names its latest roster session
+ * unless that launch said `--no-remote-terminal`. It passes the same
+ * remoteTerminalPermission check as a marker.
+ *
  * When the agent session the terminal serves is gone, the terminal detaches.
  * The opt-in is cleared too, UNLESS the launch that recorded the session asked
- * for the terminal (`keepTerminal`, the roster's `remoteTerminal`): then it
- * stays on, and the terminal re-attaches when the session is back after a
- * restart, a reboot or `burrow restore`.
+ * for the terminal, or follows a machine default that is on (`keepTerminal`,
+ * the roster's `remoteTerminal`): then it stays on, and the terminal
+ * re-attaches when the session is back after a restart, a reboot or `burrow
+ * restore`.
  *
  * `sync()` is called once per watch pass; it opens what is newly enabled,
  * replaces a connection whose URL or access changed, and closes what is
@@ -61,10 +67,18 @@ export interface HostDeps {
   /** What the remote terminal needs (a pty and tmux). Absent: the terminal is never attached. */
   terminal?: TerminalDeps;
   /**
-   * Did the launch that recorded `session` in `dir` ask for the remote
-   * terminal? Then its end does not clear the opt-in. Absent: never.
+   * Does the launch that recorded `session` in `dir` want the remote terminal
+   * kept? Then its end does not clear the opt-in. A string names the reason
+   * (`"flag"`, `"machine default"`); `true` reads as `"flag"`. Absent: never.
    */
-  keepTerminal?(dir: string, session: string): boolean;
+  keepTerminal?(dir: string, session: string): boolean | "flag" | "machine default";
+  /**
+   * The session the machine default serves in `dir` when its record carries
+   * no marker (the folder's latest roster session, unless it was launched with
+   * `--no-remote-terminal`), or null. Still gated by the same
+   * remoteTerminalPermission check as a marker. Absent: markers only.
+   */
+  defaultSession?(dir: string): string | null;
   /** Resolves a `keychain:` ref. Defaults to {@link resolveTokenRef}. */
   resolveRef?(ref: TokenRef): Promise<string>;
 }
@@ -124,7 +138,9 @@ export class HostManager {
       const dir = conn.record.dir;
       const access = accessOf(conn.record);
       this.access.set(dir, access);
-      const session = this.deps.terminal === undefined ? null : remoteTerminalOf(conn.record);
+      // The marker, else the session the machine default serves: both go
+      // through the SAME permission check below.
+      const session = this.deps.terminal === undefined ? null : (remoteTerminalOf(conn.record) ?? this.deps.defaultSession?.(dir) ?? null);
       const terminalOn = session !== null && remoteTerminalPermission(connectionKind(conn.record), true).enabled;
       if (access === "off" && !terminalOn) continue;
       const found = this.tokenOf(conn);
@@ -198,9 +214,11 @@ export class HostManager {
       void sessionAlive(terminal, have.session).then((alive) => {
         if (alive || this.terminals.get(dir) !== have) return;
         this.endTerminal(dir);
-        if (this.deps.keepTerminal?.(dir, have.session) === true) {
+        const keep = this.deps.keepTerminal?.(dir, have.session) ?? false;
+        if (keep !== false) {
           this.dormant.add(dir);
-          this.deps.log(`terminal ${want.runtimeId}: agent session is gone; detached, and kept on for when ${have.session} is back (it was launched with --remote-terminal)`);
+          const why = keep === "machine default" ? "the machine remote-terminal default is on" : "it was launched with --remote-terminal";
+          this.deps.log(`terminal ${want.runtimeId}: agent session is gone; detached, and kept on for when ${have.session} is back (${why})`);
           return;
         }
         setRemoteTerminal(this.deps.env, dir, null);
