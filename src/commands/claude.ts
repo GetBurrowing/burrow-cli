@@ -768,9 +768,10 @@ export interface ClaudeOptions {
   /** `--session NAME`, honoured by stage 4's naming rule. */
   explicitSession?: string;
   /**
-   * `--remote-terminal`: start the terminal bridge beside the session. Already
-   * stripped from `userArgs` by the CLI parser, so Claude never sees it.
-   * Absent or false: nothing of the bridge runs.
+   * `--remote-terminal` (true) / `--no-remote-terminal` (false): this
+   * launch's remote-terminal opt-in. Absent: the machine default decides.
+   * Already stripped from `userArgs` by the CLI parser, so Claude never sees
+   * either flag.
    */
   remoteTerminal?: boolean;
   /**
@@ -1105,7 +1106,10 @@ async function runClaudeInner(
         command: plan.create,
         cwd: deps.cwd,
         kind: "claude",
-        ...(options.remoteTerminal === true ? { remoteTerminal: true as const } : {}),
+        // Tri-state: the flag (true), the off flag (false), or ABSENT for a
+        // plain launch, so the entry follows the machine default rather than
+        // freezing today's value into it.
+        ...(options.remoteTerminal === undefined ? {} : { remoteTerminal: options.remoteTerminal }),
       });
     }
 
@@ -1141,15 +1145,15 @@ async function runClaudeInner(
     }
   }
 
-  // The remote terminal is opt-in, per launch: it only records the opt-in on
+  // The remote terminal is decided per launch: this launch's flag, else the
+  // machine default (src/terminal/default.ts). It only records the opt-in on
   // this folder's connection, and `burrow watch` attaches it to the folder's
-  // shared socket. Without the flag nothing is recorded (and a stale marker is
-  // cleared). The bridge only ever attaches to this session; it never touches
-  // the agent.
-  const terminalNote = launchRemoteTerminal(deps.env, deps.cwd, session, options.remoteTerminal === true);
+  // shared socket. Off clears a stale marker. The bridge only ever attaches to
+  // this session; it never touches the agent.
+  const terminalNote = launchRemoteTerminal(deps.env, deps.cwd, session, options.remoteTerminal);
   if (terminalNote !== null) deps.err(terminalNote);
   // Attached rather than created: the roster entry still says what the last launch asked for.
-  if (deps.restore && plan.create === undefined) recordLaunchTerminal(deps.restore, deps.env.HOME ?? "", session, options.remoteTerminal === true);
+  if (deps.restore && plan.create === undefined) recordLaunchTerminal(deps.restore, deps.env.HOME ?? "", session, options.remoteTerminal);
 
   // ANSWER THE PRE-LAUNCH DIALOGS — only for a session this call created, and
   // CONCURRENTLY with the attach, so a person who is watching sees it happen

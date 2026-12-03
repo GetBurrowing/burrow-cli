@@ -1,9 +1,10 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { parseClaudeOptions, usage } from "../src/cli.ts";
 import { agentArgv, runClaude, type ClaudeDeps } from "../src/commands/claude.ts";
-import { emptyConfig } from "../src/config.ts";
+import { emptyConfig, serializeConfig } from "../src/config.ts";
 import { createStore } from "../src/secrets.ts";
 import { PhoenixChannel, decodeBinaryFrame, encodeBinaryPush, type SocketLike } from "../src/codex/phoenix.ts";
 import { TerminalBridge, attachClientArgv, type BridgeChannel } from "../src/terminal/bridge.ts";
@@ -39,7 +40,9 @@ import { liveRestoreDeps, runRestore, type RestoreDeps } from "../src/commands/r
 import { parseRoster } from "../src/roster.ts";
 import { ENABLEABLE_KINDS as HOST_ENABLEABLE_KINDS, setConfigAccess } from "../src/host/access.ts";
 import { HostManager, type HostDeps } from "../src/host/manager.ts";
-import { rosterKeepsTerminal } from "../src/host/live.ts";
+import { liveHostDeps, rosterDefaultSession, rosterKeepsTerminal } from "../src/host/live.ts";
+import * as access from "../src/host/access.ts";
+import { parseHermesOptions, recordHostFolder, relaunchArgv, type HermesOptions } from "../src/commands/hermes.ts";
 import { rosterPath } from "../src/roster.ts";
 import { HostSocket } from "../src/host/socket.ts";
 import { launchRemoteTerminal, remoteTerminalOf, setRemoteTerminal } from "../src/terminal/host.ts";
@@ -143,6 +146,24 @@ describe("--remote-terminal flag", () => {
     expect(agentNew).not.toContain("--remote-terminal");
     // After `--` the word is Claude's, as every other wrapper option is.
     expect(parseClaudeOptions(["--", "--remote-terminal"])).toEqual({ rest: ["--", "--remote-terminal"] });
+    // The explicit off is ours too, and never Claude's.
+    const off = parseClaudeOptions(["--no-remote-terminal", "--model", "x"]);
+    expect(off.remoteTerminal).toBe(false);
+    expect(off.rest).toEqual(["--model", "x"]);
+    expect(agentArgv(off.rest)).not.toContain("--no-remote-terminal");
+    const r2 = launch(false);
+    await runClaude(r2.deps, { ...r2.options, userArgs: off.rest });
+    expect(r2.ran.flat().some((a) => a === "--no-remote-terminal" || a === "--remote-terminal")).toBe(false);
+    expect(parseClaudeOptions(["--", "--no-remote-terminal"])).toEqual({ rest: ["--", "--no-remote-terminal"] });
+  });
+
+  test("--remote-terminal with --no-remote-terminal is refused, naming both", () => {
+    const both = parseClaudeOptions(["--remote-terminal", "--no-remote-terminal"]);
+    expect(both.error).toContain("--remote-terminal");
+    expect(both.error).toContain("--no-remote-terminal");
+    const reversed = parseClaudeOptions(["--no-remote-terminal", "--remote-terminal"]);
+    expect(reversed.error).toBeDefined();
+    expect(parseClaudeOptions(["--remote-terminal"]).error).toBeUndefined();
   });
 
   test("no launch argv anywhere carries kill-session or kill-server", async () => {
@@ -956,5 +977,314 @@ describe("the opt-in survives a restore", () => {
     setRemoteTerminal(r.folder.env, r.folder.agent, null);
     await runRestore(restoreOn(r.folder.env, written), r.folder.env.HOME, { apply: false });
     expect(r.marker()).toBeNull();
+  });
+});
+
+/* ------------------------------- the machine default (task 01a23dcd stage 2) */
+
+/**
+ * Switch the machine default on with RAW fs, not stage 1's module, so this
+ * file's first test fails on 0.26.1 on its assertion rather than an import.
+ */
+function machineDefaultOn(env: { HOME: string }): void {
+  const p = resolve(env.HOME, ".config", "burrow", "remote-terminal.json");
+  mkdirSync(dirname(p), { recursive: true });
+  writeFileSync(p, '{"default": "on"}\n');
+}
+
+describe("the machine default", () => {
+  test("with the machine default on, a plain relaunch leaves the terminal on", async () => {
+    const r = launch(true);
+    await runClaude(r.deps, r.options);
+    expect(r.marker()).toBe(r.agentSession());
+    machineDefaultOn(r.folder.env);
+    await runClaude(r.deps, { ...r.options, remoteTerminal: undefined });
+    expect(r.marker()).toBe(r.agentSession());
+  });
+});
+
+/** A roster written by restoreOn, copied to where the watch's live hooks read it ({@link rosterPath} under `env`). */
+function syncRosterFile(env: { HOME: string }, written: Record<string, string>): void {
+  const text = written[rosterPath(env.HOME)];
+  if (text === undefined) return;
+  const p = rosterPath(env.HOME, env);
+  mkdirSync(dirname(p), { recursive: true });
+  writeFileSync(p, text);
+}
+
+/** HostManager on the watch's LIVE hooks (keepTerminal, defaultSession), with fake sockets and a fake tmux. */
+function hostLive(env: { HOME: string }, alive: () => boolean = () => true) {
+  const sockets: FakeBinarySocket[] = [];
+  const logs: string[] = [];
+  const { sessionFor: _none, ...live } = liveHostDeps(env, (l) => logs.push(l));
+  const mgr = new HostManager({
+    ...live,
+    socket: (url) => {
+      const s = new FakeBinarySocket(url);
+      sockets.push(s);
+      return s;
+    },
+    setTimer: () => 0,
+    clearTimer: () => {},
+    terminal: {
+      spawn: () => ({ write: () => {}, resize: () => {}, kill: () => {} }),
+      tmux: async (argv) => ({ exitCode: argv.includes("has-session") && !alive() ? 1 : 0, stdout: "", stderr: "" }),
+    },
+  });
+  return { mgr, sockets, logs };
+}
+
+describe("the machine default: launch, restore and the watch", () => {
+  test("a plain launch writes NO remoteTerminal key into the roster, and the marker follows the default", async () => {
+    const r = launch(undefined);
+    machineDefaultOn(r.folder.env);
+    const written: Record<string, string> = {};
+    r.deps.restore = restoreOn(r.folder.env, written);
+    await runClaude(r.deps, r.options);
+    expect(r.marker()).toBe(r.agentSession());
+    const entry = parseRoster(written[rosterPath(r.folder.env.HOME)] ?? "")[0];
+    expect(entry?.session).toBe(r.agentSession()!);
+    expect(entry !== undefined && "remoteTerminal" in entry).toBe(false);
+    expect(r.err.join("\n")).toContain("(machine default)");
+  });
+
+  test("an attach (no create) under the default keeps the marker and leaves the roster key absent", async () => {
+    const r = launch(undefined);
+    machineDefaultOn(r.folder.env);
+    const written: Record<string, string> = {};
+    r.deps.restore = restoreOn(r.folder.env, written);
+    await runClaude(r.deps, r.options);
+    const session = r.agentSession()!;
+    // The session is now live: the next launch attaches instead of creating.
+    const run = r.deps.tmux.run;
+    r.deps.tmux = {
+      ...r.deps.tmux,
+      run: async (argv) => (argv.includes("has-session") ? { exitCode: 0, stdout: "", stderr: "" } : run(argv)),
+    };
+    const before = r.ran.filter((a) => a.includes("new-session")).length;
+    await runClaude(r.deps, { ...r.options, remoteTerminal: undefined });
+    expect(r.ran.filter((a) => a.includes("new-session")).length).toBe(before);
+    expect(r.marker()).toBe(session);
+    const entry = parseRoster(written[rosterPath(r.folder.env.HOME)] ?? "")[0];
+    expect(entry !== undefined && "remoteTerminal" in entry).toBe(false);
+  });
+
+  test("the explicit off wins over the default, and restore keeps it off", async () => {
+    const r = launch(false);
+    machineDefaultOn(r.folder.env);
+    const written: Record<string, string> = {};
+    r.deps.restore = restoreOn(r.folder.env, written);
+    await runClaude(r.deps, r.options);
+    expect(r.marker()).toBeNull();
+    expect(parseRoster(written[rosterPath(r.folder.env.HOME)] ?? "")[0]?.remoteTerminal).toBe(false);
+    const res = await runRestore(restoreOn(r.folder.env, written), r.folder.env.HOME);
+    expect(res.started).toEqual([r.agentSession()!]);
+    expect(r.marker()).toBeNull();
+  });
+
+  test("a plain relaunch after an explicit off returns to the default (the opt-in is per launch)", async () => {
+    const r = launch(false);
+    machineDefaultOn(r.folder.env);
+    const written: Record<string, string> = {};
+    r.deps.restore = restoreOn(r.folder.env, written);
+    await runClaude(r.deps, r.options);
+    expect(r.marker()).toBeNull();
+    await runClaude(r.deps, { ...r.options, remoteTerminal: undefined });
+    expect(r.marker()).toBe(r.agentSession());
+    const entry = parseRoster(written[rosterPath(r.folder.env.HOME)] ?? "")[0];
+    expect(entry !== undefined && "remoteTerminal" in entry).toBe(false);
+  });
+
+  test("a non-enableable kind stays off under the default: nothing is recorded, and ONE refusal note is said", () => {
+    const f = connectedFolder();
+    machineDefaultOn(f.env);
+    const spy = spyOn(access, "connectionKind").mockImplementation(() => "guest_agent");
+    try {
+      const note = launchRemoteTerminal(f.env, f.agent, "burrow-x", undefined);
+      expect(note).toStartWith("remote terminal: machine default is on, but refused: ");
+      expect(note).toBe("remote terminal: machine default is on, but refused: remote terminal is not available for this kind of connection (guest_agent)");
+      expect(note!.split("\n")).toHaveLength(1);
+      expect(remoteTerminalOf(readAgentRecordExact(f.env, f.agent)!.record)).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test("restore of an entry with no flag, under the default, turns the terminal on", async () => {
+    const r = launch(undefined);
+    const written: Record<string, string> = {};
+    r.deps.restore = restoreOn(r.folder.env, written);
+    await runClaude(r.deps, r.options);
+    const session = r.agentSession()!;
+    expect(r.marker()).toBeNull();
+    machineDefaultOn(r.folder.env);
+    await runRestore(restoreOn(r.folder.env, written), r.folder.env.HOME);
+    expect(r.marker()).toBe(session);
+  });
+
+  test("the watch serves a folder with the default on and NO marker: `terminal <id>: attached for session <name>`", async () => {
+    const r = launch(undefined);
+    machineDefaultOn(r.folder.env);
+    const written: Record<string, string> = {};
+    r.deps.restore = restoreOn(r.folder.env, written);
+    await runClaude(r.deps, r.options);
+    const session = r.agentSession()!;
+    syncRosterFile(r.folder.env, written);
+    // No marker at all: the machine default alone is what serves the folder.
+    setRemoteTerminal(r.folder.env, r.folder.agent, null);
+    expect(r.marker()).toBeNull();
+    const h = hostLive(r.folder.env);
+    h.mgr.sync();
+    await settle();
+    expect(h.sockets).toHaveLength(1);
+    h.sockets[0]!.open();
+    expect(h.sockets[0]!.json.filter((x) => x[3] === "phx_join").map((x) => x[2])).toEqual(["terminal:rt-a-00000000"]);
+    expect(h.mgr.terminalFolders()).toEqual([canonicalDir(r.folder.agent)]);
+    const line = h.logs.find((l) => l.startsWith("terminal rt-a-00000000: attached"));
+    expect(line).toBe(`terminal rt-a-00000000: attached for session ${session}`);
+    console.log(`watch log: ${line}`);
+  });
+
+  test("the watch derives no session for a folder whose latest launch said --no-remote-terminal", async () => {
+    const r = launch(false);
+    machineDefaultOn(r.folder.env);
+    const written: Record<string, string> = {};
+    r.deps.restore = restoreOn(r.folder.env, written);
+    await runClaude(r.deps, r.options);
+    syncRosterFile(r.folder.env, written);
+    const h = hostLive(r.folder.env);
+    h.mgr.sync();
+    await settle();
+    expect(h.sockets).toHaveLength(0);
+    expect(h.mgr.terminalFolders()).toEqual([]);
+  });
+
+  test("the derived session still passes the permission check: a non-enableable kind gets no terminal", async () => {
+    const r = launch(undefined);
+    machineDefaultOn(r.folder.env);
+    const written: Record<string, string> = {};
+    r.deps.restore = restoreOn(r.folder.env, written);
+    await runClaude(r.deps, r.options);
+    syncRosterFile(r.folder.env, written);
+    setRemoteTerminal(r.folder.env, r.folder.agent, null);
+    const spy = spyOn(access, "connectionKind").mockImplementation(() => "guest_agent");
+    try {
+      const h = hostLive(r.folder.env);
+      h.mgr.sync();
+      await settle();
+      expect(h.sockets).toHaveLength(0);
+      expect(h.mgr.terminalFolders()).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test("the session ends with the default on: the watch keeps the opt-in dormant and says why", async () => {
+    const r = launch(undefined);
+    machineDefaultOn(r.folder.env);
+    const written: Record<string, string> = {};
+    r.deps.restore = restoreOn(r.folder.env, written);
+    await runClaude(r.deps, r.options);
+    const session = r.agentSession()!;
+    syncRosterFile(r.folder.env, written);
+    expect(r.marker()).toBe(session);
+    let alive = true;
+    const h = hostLive(r.folder.env, () => alive);
+    h.mgr.sync();
+    await settle();
+    expect(h.mgr.terminalFolders()).toHaveLength(1);
+    alive = false;
+    h.mgr.sync();
+    await settle();
+    expect(h.mgr.terminalFolders()).toEqual([]);
+    expect(r.marker()).toBe(session);
+    const kept = h.logs.find((l) => l.includes("kept on"));
+    expect(kept).toContain("machine remote-terminal default is on");
+    expect(kept).not.toContain("launched with --remote-terminal");
+    for (let i = 0; i < 3; i++) {
+      h.mgr.sync();
+      await settle();
+    }
+    expect(h.mgr.terminalFolders()).toEqual([]);
+    alive = true;
+    h.mgr.sync();
+    await settle();
+    expect(h.mgr.terminalFolders()).toEqual([canonicalDir(r.folder.agent)]);
+  });
+
+  test("rosterKeepsTerminal / rosterDefaultSession under the default: never for an explicit off", () => {
+    const base = { session: "burrow-dingus", command: ["tmux"], cwd: "/a/dingus", kind: "hermes" as const, recordedAt: "" };
+    expect(rosterKeepsTerminal([base], "/a/dingus", "burrow-dingus", "on")).toBe(true);
+    expect(rosterKeepsTerminal([base], "/a/dingus", "burrow-dingus", "off")).toBe(false);
+    expect(rosterKeepsTerminal([{ ...base, remoteTerminal: false }], "/a/dingus", "burrow-dingus", "on")).toBe(false);
+    expect(rosterKeepsTerminal([{ ...base, remoteTerminal: true }], "/a/dingus", "burrow-dingus", "off")).toBe(true);
+    expect(rosterDefaultSession(base, "on")).toBe("burrow-dingus");
+    expect(rosterDefaultSession(base, "off")).toBeNull();
+    expect(rosterDefaultSession({ ...base, remoteTerminal: false }, "on")).toBeNull();
+    expect(rosterDefaultSession(null, "on")).toBeNull();
+  });
+
+  test("the CLI refuses --remote-terminal with --no-remote-terminal: exit 2, naming both", () => {
+    const home = mkdtempSync(resolve(tmpdir(), "rt-home-"));
+    homes.push(home);
+    const env = {
+      PATH: process.env.PATH ?? "",
+      HOME: home,
+      XDG_CONFIG_HOME: resolve(home, ".config"),
+      XDG_STATE_HOME: resolve(home, ".local", "state"),
+      XDG_DATA_HOME: resolve(home, ".local", "share"),
+      TMUX_TMPDIR: resolve(home, "tmux"),
+    };
+    const r = spawnSync(process.execPath, [resolve(import.meta.dir, "..", "src", "cli.ts"), "claude", "--remote-terminal", "--no-remote-terminal"], { cwd: home, env, encoding: "utf8" });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("--remote-terminal and --no-remote-terminal");
+  });
+});
+
+describe("hermes and the machine default", () => {
+  function hermesRoot() {
+    const f = connectedFolder();
+    const root = resolve(f.env.HOME, "dingus");
+    mkdirSync(root);
+    const tokenPath = resolve(f.env.HOME, "runtime.token");
+    writeFileSync(tokenPath, `tok-${crypto.randomUUID()}\n`, { mode: 0o600 });
+    writeFileSync(resolve(root, "burrow.json"), serializeConfig({ ...emptyConfig(), suiteUrl: "https://one.example.invalid", runtimeId: "rt-h-00000000", tokenRef: `file:${tokenPath}` }));
+    const args = (extra: string[]) => ["--root", root, "--suite-url", "https://one.example.invalid", "--runtime-id", "rt-h-00000000", "--token-ref", `file:${tokenPath}`, ...extra];
+    const marker = () => {
+      const found = readAgentRecordExact(f.env, canonicalDir(root));
+      return found === null ? null : remoteTerminalOf(found.record);
+    };
+    return { env: f.env, root, args, marker };
+  }
+
+  test("--no-remote-terminal parses (tri-state), both flags are refused, and neither reaches the gateway", () => {
+    const h = hermesRoot();
+    expect(parseHermesOptions(h.args([])).remoteTerminal).toBeUndefined();
+    expect(parseHermesOptions(h.args(["--remote-terminal"])).remoteTerminal).toBe(true);
+    const off = parseHermesOptions(h.args(["--no-remote-terminal"]));
+    expect(off.remoteTerminal).toBe(false);
+    expect(relaunchArgv([], off, "/bin/hermes")).not.toContain("--no-remote-terminal");
+    let thrown: { exitCode?: number; message?: string } | undefined;
+    try {
+      parseHermesOptions(h.args(["--remote-terminal", "--no-remote-terminal"]));
+    } catch (e) {
+      thrown = e as { exitCode?: number; message?: string };
+    }
+    expect(thrown?.exitCode).toBe(2);
+    expect(thrown?.message).toContain("--remote-terminal and --no-remote-terminal");
+  });
+
+  test("a plain hermes launch follows the default; --no-remote-terminal clears it", () => {
+    const h = hermesRoot();
+    machineDefaultOn(h.env);
+    const say: string[] = [];
+    const deps = { env: h.env, stderr: (l: string) => void say.push(l) };
+    const opts = (extra: string[]): HermesOptions => parseHermesOptions(h.args(extra));
+    recordHostFolder(opts([]), deps, "burrow-dingus");
+    expect(h.marker()).toBe("burrow-dingus");
+    recordHostFolder(opts(["--no-remote-terminal"]), deps, "burrow-dingus");
+    expect(h.marker()).toBeNull();
+    recordHostFolder(opts([]), deps, "burrow-dingus");
+    expect(h.marker()).toBe("burrow-dingus");
   });
 });

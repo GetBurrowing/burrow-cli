@@ -61,8 +61,9 @@ export interface RestoreDeps {
   wire?(entry: RosterEntry): Promise<number | null>;
   /**
    * Makes a started entry's folder's remote-terminal opt-in match the entry:
-   * on for an entry launched with `--remote-terminal`, off otherwise (as a
-   * launch without the flag does). Returns a note for the log, or null.
+   * on for an entry launched with `--remote-terminal`, off for one launched
+   * with `--no-remote-terminal`, and the machine default for one with neither
+   * (as a plain launch does). Returns a note for the log, or null.
    * Optional: a caller that supplies nothing leaves the opt-in alone.
    */
   remoteTerminal?(entry: RosterEntry): string | null;
@@ -85,7 +86,8 @@ export function liveRestoreDeps(env = process.env): RestoreDeps {
     now: () => new Date(),
     log: (line) => console.log(`${CLI_NAME} restore: ${line}`),
     dialogs: liveDialogIo(liveTmuxDeps(env), env.HOME ?? "", (line) => console.log(`${CLI_NAME} restore: ${line}`)),
-    remoteTerminal: (entry) => launchRemoteTerminal(env, entry.cwd, entry.session, entry.remoteTerminal === true),
+    // Tri-state: an entry with no flag follows the machine default again.
+    remoteTerminal: (entry) => launchRemoteTerminal(env, entry.cwd, entry.session, entry.remoteTerminal),
   };
 }
 
@@ -117,17 +119,19 @@ export function recordLaunch(
 }
 
 /**
- * Set or drop the `remoteTerminal` flag on `session`'s existing roster entry,
+ * Set the tri-state `remoteTerminal` flag on `session`'s existing roster entry,
  * for a launch that attached to a running session instead of recording a new
- * one. No entry, no change. Never throws.
+ * one: `true` or `false` is written, `undefined` (a plain launch) removes the
+ * key so the entry follows the machine default. No entry, no change. Never
+ * throws.
  */
-export function recordLaunchTerminal(deps: RestoreDeps, home: string, session: string, on: boolean): void {
+export function recordLaunchTerminal(deps: RestoreDeps, home: string, session: string, value: boolean | undefined): void {
   try {
     const entries = loadRoster(deps, home);
     const at = entries.findIndex((e) => e.session === session);
-    if (at === -1 || (entries[at]!.remoteTerminal === true) === on) return;
-    const { remoteTerminal: _off, ...rest } = entries[at]!;
-    entries[at] = on ? { ...rest, remoteTerminal: true } : rest;
+    if (at === -1 || entries[at]!.remoteTerminal === value) return;
+    const { remoteTerminal: _old, ...rest } = entries[at]!;
+    entries[at] = value === undefined ? rest : { ...rest, remoteTerminal: value };
     deps.writeRoster(rosterPath(home), serializeRoster(entries));
   } catch {
     // Never let bookkeeping stop an agent from starting.

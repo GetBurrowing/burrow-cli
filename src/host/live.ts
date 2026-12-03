@@ -10,6 +10,7 @@ import { stateEntry } from "../paths.ts";
 import { liveRestartDeps, panePid, restartSession } from "../session_restart.ts";
 import { SessionOps } from "./session.ts";
 import { snapshotTools } from "./tools.ts";
+import { readMachineDefault, type MachineDefault } from "../terminal/default.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -27,12 +28,39 @@ function rosterFor(env: Env, dir: string): RosterEntry | null {
 }
 
 /**
- * Did the launch recorded for `session` in `dir` ask for the remote terminal?
- * Then `burrow watch` keeps the opt-in while that session is down. Pure.
+ * Does the launch recorded for `session` in `dir` want the remote terminal
+ * kept while that session is down? Then `burrow watch` keeps the opt-in. Pure.
+ * True when it was launched with `--remote-terminal`, or with neither flag (or
+ * has no entry) while the machine default is on. NEVER for an entry launched
+ * with `--no-remote-terminal`.
  */
-export function rosterKeepsTerminal(entries: RosterEntry[], dir: string, session: string): boolean {
+export function rosterKeepsTerminal(entries: RosterEntry[], dir: string, session: string, machineDefault: MachineDefault = "off"): boolean {
+  return rosterKeepReason(entries, dir, session, machineDefault) !== false;
+}
+
+/** {@link rosterKeepsTerminal}, naming the reason for the watch's log. Pure. */
+export function rosterKeepReason(
+  entries: RosterEntry[],
+  dir: string,
+  session: string,
+  machineDefault: MachineDefault = "off",
+): false | "flag" | "machine default" {
   const canon = canonicalDir(dir);
-  return entries.some((e) => e.session === session && e.remoteTerminal === true && canonicalDir(e.cwd) === canon);
+  const mine = entries.filter((e) => e.session === session && canonicalDir(e.cwd) === canon);
+  if (mine.some((e) => e.remoteTerminal === true)) return "flag";
+  if (mine.some((e) => e.remoteTerminal === false)) return false;
+  return machineDefault === "on" ? "machine default" : false;
+}
+
+/**
+ * The session the machine default serves in `dir` with no marker: the folder's
+ * latest roster session, when the default is on and that launch did not say
+ * `--no-remote-terminal`. Null otherwise. Pure. The caller still asks
+ * remoteTerminalPermission before attaching anything.
+ */
+export function rosterDefaultSession(entry: RosterEntry | null, machineDefault: MachineDefault): string | null {
+  if (machineDefault !== "on" || entry === null || entry.remoteTerminal === false) return null;
+  return entry.session;
 }
 
 function readRoster(env: Env): RosterEntry[] {
@@ -98,6 +126,7 @@ export function liveHostDeps(env: Env, log: (line: string) => void): HostDeps {
     harnessFor: (dir) => harnessOf(rosterFor(env, dir), dir),
     codexHomeFor: (dir) => codexHomeOf(rosterFor(env, dir)),
     terminal: liveTerminalDeps(env),
-    keepTerminal: (dir, session) => rosterKeepsTerminal(readRoster(env), dir, session),
+    keepTerminal: (dir, session) => rosterKeepReason(readRoster(env), dir, session, readMachineDefault(env)),
+    defaultSession: (dir) => rosterDefaultSession(rosterFor(env, dir), readMachineDefault(env)),
   };
 }

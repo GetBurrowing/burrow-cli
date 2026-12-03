@@ -246,6 +246,7 @@ again from the same place and you are back in the same session.
 | `burrow hermes\|openclaw --stamp-only` | Stamps only, and prints one JSON document. See [the stamp contract](#stamp-contract---stamp-only) |
 | `burrow update` | Re-runs the installer to replace this install with the latest published CLI |
 | `burrow doctor` | Diagnoses a broken setup in two halves, **install connection** (`→ burrow init`) and **claude harness** (mostly `→ burrow claude`), with one runnable remedy per failure. A stale session is never reported green. The `agents` check reports any cross-wired agent folder on the machine |
+| `burrow remote-terminal default [on\|off]` | This machine's remote-terminal default. No argument: show it and its file. See [The remote terminal](#the-remote-terminal) |
 | `burrow status` | Shows every agent folder with its runtime and install (and a legacy machine connection, if any), the state and age of each session, and each stamped agent's kind, root, state and last verdict |
 | `burrow status --json [--dir PATH]` | One JSON document on stdout for every agent on the machine. See [the status contract](#status-contract-status---json) |
 | `burrow pane-status --session NAME [--answer]` | One JSON document on stdout, also written to `<state>/burrow/sessions/NAME.status.json` (0600): `state` is `ready`, `dialog`, `needs_login` (with `login.step` and, on the sign-in screen, the `login.url` Claude Code printed), `unknown_dialog`, `starting`, `stuck` or `gone`. `--answer` first answers one known launch dialog or the first-run theme picker. **Login screens are reported, never answered**: logging in is Anthropic's flow, done by the person. For supervisors with no terminal, such as Burrow's agent host |
@@ -292,10 +293,53 @@ local entry of its own. The check reads `~/.claude.json` directly and never runs
 `claude mcp get` or `claude mcp list`: those health-check the channel by
 starting a second copy of it. It writes nothing.
 
+**Whether each folder's remote terminal is on, and why.** The `remote terminal`
+check prints the machine default and its file once, then one line per agent
+folder: `<dir>  on|off  why: <reasons>  session: <name> <where>`. It never
+fails the run. See [The remote terminal](#the-remote-terminal).
+
 One state is deliberately neither: `⏸ Pending approval` in `claude mcp list` is
 a *project-approval* state, not a connectivity verdict. A pending server is
 routinely delivering messages, so doctor reports it as `⋯ skipped — awaiting
 project approval` and does not fail the run on that account.
+
+## The remote terminal
+
+The owner of an agent can open its tmux session from the web. `burrow watch`
+serves it over the folder's existing socket; nothing listens on a port. It is
+read-only until switched, and read-write is a shell as you.
+
+```
+burrow remote-terminal default            # show this machine's default and its file
+burrow remote-terminal default on         # every plain launch opts in
+burrow remote-terminal default off        # and switch off folders not launched with the flag
+burrow claude --remote-terminal           # on for this launch
+burrow claude --no-remote-terminal        # off for this launch, whatever the default
+```
+
+The same two flags work on `burrow hermes` and `burrow codex`. Both together is
+refused, and neither ever reaches the harness.
+
+**Precedence**, the same for a launch, `burrow restore` and `burrow watch`:
+
+1. this launch's flag;
+2. the roster entry's flag: `true` for a launch made with `--remote-terminal`,
+   `false` for `--no-remote-terminal`, absent for a plain launch;
+3. the machine default in `<config>/burrow/remote-terminal.json`
+   (`$XDG_CONFIG_HOME/burrow`, else `~/.config/burrow`); missing, unreadable or
+   malformed reads as off;
+4. off.
+
+The choice is per launch: a plain relaunch after `--no-remote-terminal`
+returns to the default. The default only supplies the opt-in: a connection kind
+that cannot have a terminal stays off whatever the default says, and the launch
+says so once.
+
+**Only the default tmux server.** The terminal attaches to the session by name
+on the default tmux server. A session started by hand under `tmux -L <name>`
+is not served; `burrow doctor` reports it as `on tmux server '<name>' (tmux -L
+<name>)` and `burrow watch` logs the server's name. burrow never starts a
+session on another server; relaunch it with `burrow claude`/`hermes`/`codex`.
 
 ## `burrow deepseek`
 
@@ -605,6 +649,11 @@ burrow codex                    connection, Codex login, then tmux session burro
   well as new ones. Unset, Codex's config decides.
 - **Supervision.** The same as `burrow claude`: tmux session `burrow-<agent>`,
   recorded for `burrow restore`, and the watchdog ensured on create.
+- **Remote terminal.** `--remote-terminal` / `--no-remote-terminal`, or the
+  machine default with neither, as for `burrow claude` (see [The remote
+  terminal](#the-remote-terminal)). Only the outer launch applies it: the
+  pane's `--no-session` process never touches it, and `--no-session
+  --remote-terminal` is refused.
   `--no-session` runs the bridge in the foreground for a service manager. If
   the app-server exits, the bridge exits non-zero rather than idling.
 - **Not yet:** meeting transcripts are not bridged. Also, core's runtime

@@ -10,6 +10,7 @@
 import { HostManager } from "./host/manager.ts";
 import { liveHostDeps } from "./host/live.ts";
 import { parseAccess, setConfigAccess } from "./host/access.ts";
+import { runRemoteTerminalDefault } from "./terminal/default.ts";
 import { VERSION, CLI_NAME } from "./version.ts";
 import { row, nextCommand } from "./ui.ts";
 import { liveDeps, runInit } from "./commands/init.ts";
@@ -90,6 +91,7 @@ export type Verb =
   | "update"
   | "watch"
   | "config-access"
+  | "remote-terminal"
   | "restore"
   | "pane-status"
   | "secret"
@@ -104,7 +106,7 @@ export interface Dispatch {
   args: string[];
 }
 
-const VERBS = new Set(["init", "claude", "deepseek", "hermes", "openclaw", "codex", "pi", "doctor", "status", "update", "watch", "restore", "pane-status", "config-access", "secret", "harness", "login", "consent", "channel-run"]);
+const VERBS = new Set(["init", "claude", "deepseek", "hermes", "openclaw", "codex", "pi", "doctor", "status", "update", "watch", "restore", "pane-status", "config-access", "remote-terminal", "secret", "harness", "login", "consent", "channel-run"]);
 
 /**
  * Pure: map argv to a verb plus untouched passthrough arguments.
@@ -139,15 +141,19 @@ export function parse(argv: string[]): Dispatch {
  */
 export function parseClaudeOptions(args: string[]): {
   session?: string;
+  /** `--remote-terminal` (true), `--no-remote-terminal` (false), neither (absent: the machine default). */
   remoteTerminal?: boolean;
   detach?: true;
   json?: true;
   acceptLaunchWarnings?: true;
+  /** A refusal (exit 2): both terminal flags at once. */
+  error?: string;
   rest: string[];
 } {
   const rest: string[] = [];
   let session: string | undefined;
-  let remoteTerminal = false;
+  let terminalOn = false;
+  let terminalOff = false;
   // `--detach` (and `--json`, ONLY beside `--detach`) are ours too, before a
   // `--`. A lone `--json` stays Claude's: it is a wrapper flag only when the
   // caller asked for the machine form of a detached start.
@@ -163,9 +169,14 @@ export function parseClaudeOptions(args: string[]): {
       rest.push(...args.slice(i));
       break;
     }
-    // Ours too, and likewise never Claude's: opt-in, off unless named.
+    // Ours too, and likewise never Claude's: the remote-terminal opt-in, and
+    // its explicit off. Neither: the machine default (src/terminal/default.ts).
     if (arg === "--remote-terminal") {
-      remoteTerminal = true;
+      terminalOn = true;
+      continue;
+    }
+    if (arg === "--no-remote-terminal") {
+      terminalOff = true;
       continue;
     }
     if (arg === "--detach") continue;
@@ -187,9 +198,11 @@ export function parseClaudeOptions(args: string[]): {
     }
     if (arg !== undefined) rest.push(arg);
   }
+  const remoteTerminal = terminalOn ? true : terminalOff ? false : undefined;
   return {
     ...(session === undefined ? {} : { session }),
-    ...(remoteTerminal ? { remoteTerminal } : {}),
+    ...(remoteTerminal === undefined ? {} : { remoteTerminal }),
+    ...(terminalOn && terminalOff ? { error: "--remote-terminal and --no-remote-terminal cannot be used together" } : {}),
     ...(detach ? { detach: true as const } : {}),
     ...(acceptLaunchWarnings ? { acceptLaunchWarnings: true as const } : {}),
     ...(json ? { json: true as const } : {}),
@@ -232,23 +245,27 @@ export function usage(): string {
     row("", "--dir PATH: the agent folder (default: here); --from-mcp-json: adopt PATH/.mcp.json"),
     row("", "--burrow-url URL --runtime-id ID --token-ref REF [--keychain-service S] --json: no prompts (README)"),
     row("claude", "set up Claude Code for Burrow in this folder if needed, then run it in a persistent session"),
-    row("", "--remote-terminal: let the owner open this session from the web (off by default; read-only until"),
-    row("", "switched, and read-write is a shell as you)"),
+    row("", "--remote-terminal: let the owner open this session from the web (default: this machine's"),
+    row("", "`remote-terminal default`, off unless set; read-only until switched, and read-write is a shell as you)"),
+    row("", "--no-remote-terminal: off for this launch, whatever the machine default"),
     row("", "--detach [--json]: start (or keep) the session without attaching, never prompting"),
     row("", "--accept-launch-warnings: with --detach, answer Claude Code's bypass and dev-channels screens (the person agreed)"),
     row("claude new", "force a new session"),
     row("deepseek", "run a DeepSeek Harness agent federated into Burrow"),
     row("hermes", "stamp a Hermes agent root and run its gateway (--stamp-only: JSON contract)"),
-    row("", "--remote-terminal: as for claude, for the burrow-<name> session (kept across restarts and restore)"),
+    row("", "--remote-terminal / --no-remote-terminal: as for claude, for the burrow-<name> session (kept across restarts and restore)"),
     row("openclaw", "stamp an OpenClaw agent root and run its gateway (--stamp-only: JSON contract)"),
     row("codex", "run a Codex agent through codex app-server, federated into Burrow, in a persistent session"),
     row("", "--root DIR --detach [--json]: start (or keep) the session without attaching, never prompting"),
+    row("", "--remote-terminal / --no-remote-terminal: as for claude, for the burrow-<agent> session"),
     row("pi", "run the managed openai_compatible agent (pi over RPC) under the agent host: --no-session"),
     row("doctor", "diagnose a broken setup"),
     row("status", "show every agent folder, session state and stamped agents (kind, root, live/stale, last verdict)"),
     row("", "--json [--dir PATH]: one JSON document on stdout (see README, Status contract)"),
     row("watch", "recover halted agent sessions (--dry-run, --once, --interval N, --force SESSION, --host-only)"),
     row("config-access", "let the Burrow install edit THIS agent's config files: [DIR] off|owner|admins"),
+    row("remote-terminal", "default [on|off]: this machine's remote-terminal default (no argument: show it and its file)"),
+    row("", "off also switches off every folder not launched with --remote-terminal"),
     row("pane-status", "one agent session's state as JSON, for a supervisor (--session NAME, --answer)"),
     row("restore", "bring recorded agents back up (--adopt, --dry-run, --forget NAME)"),
     row("update", `install the latest ${CLI_NAME} CLI`),
@@ -324,12 +341,16 @@ export async function run(
     // Everything after the verb is Claude's, verbatim, EXCEPT `--session NAME`
     // before a `--`. That one flag is ours; see parseClaudeOptions.
     const { args } = parse(argv);
-    const { session, rest, remoteTerminal, detach, json, acceptLaunchWarnings } = parseClaudeOptions(args);
+    const { session, rest, remoteTerminal, detach, json, acceptLaunchWarnings, error } = parseClaudeOptions(args);
+    if (error !== undefined) {
+      console.error(`${CLI_NAME} ${verb}: ${error}`);
+      return 2;
+    }
     const go = async (emitJson?: (text: string) => void): Promise<number> => {
       const deps = await liveClaudeDeps(env, ttyPrompter(), { json: json === true });
       return runClaude(emitJson === undefined ? deps : { ...deps, emitJson }, {
         userArgs: rest,
-        remoteTerminal: remoteTerminal === true,
+        ...(remoteTerminal === undefined ? {} : { remoteTerminal }),
         force: verb === "claude new",
         explicitSession: session,
         detach: detach === true,
@@ -466,6 +487,10 @@ export async function run(
       }
       await deps.sleep(opts.intervalSeconds * 1000);
     }
+  }
+  if (verb === "remote-terminal") {
+    const { args } = parse(argv);
+    return runRemoteTerminalDefault(env, args, { out: (l) => console.log(l), err: (l) => console.error(l) }, CLI_NAME);
   }
   if (verb === "config-access") {
     const { args } = parse(argv);

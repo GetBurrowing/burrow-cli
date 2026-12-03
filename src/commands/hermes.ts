@@ -313,11 +313,13 @@ export interface HermesOptions {
   /** Internal to the session relaunch: run the stamped gateway, stamp nothing. */
   gatewayOnly: boolean;
   /**
-   * `--remote-terminal`: let the owner open the `burrow-<name>` session from
-   * the web (src/terminal/host.ts). Off by default and per launch; needs a
-   * session, so it is refused with `--no-session`. Never reaches the gateway.
+   * `--remote-terminal` (true) / `--no-remote-terminal` (false): this launch's
+   * opt-in for the owner to open the `burrow-<name>` session from the web
+   * (src/terminal/host.ts). Absent: the machine default decides. Per launch;
+   * the flag needs a session, so it is refused with `--no-session`. Neither
+   * flag reaches the gateway.
    */
-  remoteTerminal: boolean;
+  remoteTerminal?: boolean;
   /** Everything after `--`, handed to `hermes gateway run`. */
   rest: string[];
   /** Our own arguments as given, minus `--stamp-only`: the session command. */
@@ -342,9 +344,10 @@ const VALUE_FLAGS: Record<string, keyof HermesOptions> = {
   "--hermes-home": "hermesHome",
 };
 
-const BOOL_FLAGS: Record<string, "installHermes" | "fullToolset" | "stampOnly" | "noSession" | "gatewayOnly" | "remoteTerminal"> = {
+const BOOL_FLAGS: Record<string, "installHermes" | "fullToolset" | "stampOnly" | "noSession" | "gatewayOnly" | "remoteTerminal" | "noRemoteTerminal"> = {
   "--install-hermes": "installHermes",
   "--remote-terminal": "remoteTerminal",
+  "--no-remote-terminal": "noRemoteTerminal",
   "--full-toolset": "fullToolset",
   "--stamp-only": "stampOnly",
   "--no-session": "noSession",
@@ -368,7 +371,7 @@ export function wantsStampOnly(args: string[]): boolean {
 export function parseHermesOptions(args: string[], cwd: string = process.cwd()): HermesOptions {
   const { tokenRef, keychainService, rest } = takeTokenRefFlags(args);
   const raw: Record<string, string> = {};
-  const bools = { installHermes: false, fullToolset: false, stampOnly: false, noSession: false, gatewayOnly: false, remoteTerminal: false };
+  const bools = { installHermes: false, fullToolset: false, stampOnly: false, noSession: false, gatewayOnly: false, remoteTerminal: false, noRemoteTerminal: false };
   let gatewayArgs: string[] = [];
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i] ?? "";
@@ -397,6 +400,11 @@ export function parseHermesOptions(args: string[], cwd: string = process.cwd()):
         : `${CLI_NAME} hermes: unexpected positional argument (not repeated here, in case it is a value); gateway arguments go after --`,
     );
   }
+  if (bools.remoteTerminal && bools.noRemoteTerminal) {
+    throw refused("flag_conflict", "--remote-terminal and --no-remote-terminal cannot be used together");
+  }
+  const { remoteTerminal: terminalOn, noRemoteTerminal: terminalOff, ...flags } = bools;
+  const remoteTerminal = terminalOn ? true : terminalOff ? false : undefined;
   const rootArg = raw["--root"];
   if (rootArg === undefined) throw refused("root_required", "--root DIR is required");
   const root = resolve(cwd, rootArg);
@@ -431,7 +439,8 @@ export function parseHermesOptions(args: string[], cwd: string = process.cwd()):
     allowedUsers: raw["--allowed-users"],
     hermes: raw["--hermes"],
     hermesHome,
-    ...bools,
+    ...flags,
+    ...(remoteTerminal === undefined ? {} : { remoteTerminal }),
     rest: gatewayArgs,
     sessionArgs,
   };
@@ -1622,8 +1631,9 @@ export function relaunchArgv(self: string[], opts: HermesOptions, bin: string): 
 
 /**
  * Record the stamped root as an agent folder, so `burrow watch` can serve its
- * host features, then apply this launch's `--remote-terminal` opt-in (on with
- * the flag, cleared without it). The record holds the identity's token REF,
+ * host features, then apply this launch's remote-terminal opt-in (on with
+ * `--remote-terminal`, off with `--no-remote-terminal`, the machine default
+ * with neither). The record holds the identity's token REF,
  * never a value, and no credentials file is written. Never fails the launch.
  */
 export function recordHostFolder(opts: HermesOptions, deps: Pick<HermesDeps, "env" | "stderr">, session: string): void {
@@ -1631,13 +1641,13 @@ export function recordHostFolder(opts: HermesOptions, deps: Pick<HermesDeps, "en
   try {
     const identity = parseConfig(readFileSync(join(opts.root, IDENTITY_FILE), "utf8"));
     if (identity.suiteUrl === "" || identity.runtimeId === "" || identity.tokenRef === undefined) {
-      if (opts.remoteTerminal) say(`remote terminal: ${join(opts.root, IDENTITY_FILE)} names no Burrow URL, runtime id and token ref; not recorded`);
+      if (opts.remoteTerminal === true) say(`remote terminal: ${join(opts.root, IDENTITY_FILE)} names no Burrow URL, runtime id and token ref; not recorded`);
       return;
     }
     writeAgentRecord(deps.env, opts.root, identity);
   } catch (e) {
     say(`${CLI_NAME} hermes: could not record ${opts.root} for \`${CLI_NAME} watch\`: ${(e as Error).message}`);
-    if (!opts.remoteTerminal) return;
+    if (opts.remoteTerminal !== true) return;
   }
   const note = launchRemoteTerminal(deps.env, opts.root, session, opts.remoteTerminal);
   if (note !== null) say(note);
@@ -1795,7 +1805,7 @@ export async function runHermes(args: string[], deps: HermesDeps): Promise<numbe
   const bin = writer.state.bin as string;
 
   if (opts.noSession) {
-    if (opts.remoteTerminal) deps.stderr("remote terminal: refused: --no-session runs no tmux session for it to serve\n");
+    if (opts.remoteTerminal === true) deps.stderr("remote terminal: refused: --no-session runs no tmux session for it to serve\n");
     const argv = gatewayArgv(bin, opts.rest);
     assertNoSecretsInArgv(argv, createStore());
     return await deps.session.exec(argv, { cwd: opts.root, env: gatewayEnv(deps, opts) });
@@ -1821,7 +1831,8 @@ export async function runHermes(args: string[], deps: HermesDeps): Promise<numbe
           command: createArgv,
           cwd: opts.root,
           kind: "hermes",
-          ...(opts.remoteTerminal ? { remoteTerminal: true as const } : {}),
+          // Tri-state, as claude: absent for a plain launch (follow the default).
+          ...(opts.remoteTerminal === undefined ? {} : { remoteTerminal: opts.remoteTerminal }),
         });
       }
     },

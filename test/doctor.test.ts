@@ -1,7 +1,7 @@
-import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import {
   CLAUDE_VERSION_FLOOR,
   renderLeftovers,
@@ -37,7 +37,17 @@ import {
   type DoctorDeps,
   type ProbeRequest,
   type ProbeResult,
+  type RemoteTerminalSource,
+  folderTerminalState,
+  liveRemoteTerminalSource,
 } from "../src/commands/doctor.ts";
+import { canonicalDir, writeAgentConnection } from "../src/agent_connections.ts";
+import { rosterPath, serializeRoster, type RosterEntry } from "../src/roster.ts";
+import { setRemoteTerminal } from "../src/terminal/host.ts";
+import * as access from "../src/host/access.ts";
+import { HostManager } from "../src/host/manager.ts";
+import { liveHostDeps } from "../src/host/live.ts";
+import type { SocketLike } from "../src/codex/phoenix.ts";
 import type { InventorySource } from "../src/agent_inventory.ts";
 import { CHANNEL_SERVER, TOOLS_SERVER } from "../src/commands/init.ts";
 import { emptyConfig, type SuiteConfig } from "../src/config.ts";
@@ -108,6 +118,20 @@ interface FakeOptions {
   utf8?: boolean;
   /** The agent inventory doctor's `agents` check reads. Default: one folder, wired as itself. */
   inventory?: () => InventorySource;
+  /** The remote-terminal picture. Default: no folders, machine default off, no socket directory. */
+  remoteTerminal?: () => RemoteTerminalSource;
+}
+
+/** No agent folders and the machine default off: the `remote-terminal` check passes with nothing to list. */
+function emptyRemoteTerminal(): RemoteTerminalSource {
+  return {
+    records: [],
+    roster: [],
+    machineDefault: "off",
+    defaultPath: "/fixture/home/.config/burrow/remote-terminal.json",
+    defaultFile: "missing",
+    socketDir: "/fixture/no-such-tmux-dir",
+  };
 }
 
 /** A healthy inventory: the session folder recorded, its entries naming the same runtime and host. */
@@ -253,6 +277,7 @@ function fakeDeps(options: FakeOptions = {}): DoctorDeps & { lines: string[]; ar
     config: options.config === undefined ? config() : options.config,
     configFile: "/fixture/home/.config/suite/config.json",
     inventory: options.inventory ?? healthyInventory,
+    remoteTerminal: options.remoteTerminal ?? emptyRemoteTerminal,
     tmux: { env: {}, which: (name) => (has(name) ? `/fixture/bin/${name}` : null), run },
     probe:
       options.probe ??
@@ -286,22 +311,23 @@ async function report(options: FakeOptions = {}): Promise<{ text: string; code: 
 /* ------------------------------------------------------------------------- */
 
 describe("an all-healthy machine", () => {
-  test("passes all twelve checks and exits 0", async () => {
+  test("passes all thirteen checks and exits 0", async () => {
     const { text, code, checks } = await report();
-    expect(checks).toHaveLength(12);
-    expect(checks.filter((c) => c.status === "pass")).toHaveLength(12);
+    expect(checks).toHaveLength(13);
+    expect(checks.filter((c) => c.status === "pass")).toHaveLength(13);
     expect(code).toBe(0);
-    expect(text).toContain("12 checks passed.");
+    expect(text).toContain("13 checks passed.");
     expect(text).not.toContain("✘");
     expect(text).not.toContain("⋯");
   });
 
-  test("the twelve checks are listed in dependency order: install connection, then the claude harness", async () => {
+  test("the thirteen checks are listed in dependency order: install connection, then the claude harness", async () => {
     const { checks, text } = await report();
     expect(checks.map((c) => c.id)).toEqual([
       "install",
       "agents",
       "tmux",
+      "remote-terminal",
       "claude",
       "auth",
       "bun",
@@ -525,7 +551,7 @@ describe("a broken upstream check skips its dependants rather than reddening the
     expect(text).toContain("skipped — needs a working plugin path");
     // Exactly one failure, not a wall of red pointing at one real cause.
     expect(checks.filter((c) => c.status === "fail")).toHaveLength(1);
-    expect(text).toContain("1 of 12 failed.");
+    expect(text).toContain("1 of 13 failed.");
   });
 
   test("no claude at all skips everything that needs it, and still exits 1", async () => {
@@ -537,7 +563,7 @@ describe("a broken upstream check skips its dependants rather than reddening the
       ),
     ).toEqual(["skip", "skip", "skip", "skip", "skip", "skip"]);
     expect(code).toBe(1);
-    expect(text).toContain("1 of 12 failed.");
+    expect(text).toContain("1 of 13 failed.");
   });
 });
 
@@ -621,7 +647,7 @@ describe("the report obeys the design rules", () => {
   test("(d) the closing line is a count and an instruction, not a paragraph", async () => {
     const { text } = await report({ auth: APIKEY_AUTH, exists: () => false });
     const last = text.trimEnd().split("\n").pop() ?? "";
-    expect(last).toContain("2 of 12 failed.");
+    expect(last).toContain("2 of 13 failed.");
     expect(last).toContain("Fix the first one, run burrow doctor again.");
     expect(last.split(".").filter((s) => s.trim() !== "")).toHaveLength(2);
   });
@@ -1390,5 +1416,187 @@ describe("the pre-0.9.0 leftovers section", () => {
 
   test("nothing left: no section at all", () => {
     expect(renderLeftovers([])).toEqual([]);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* The remote terminal, per folder (task 01a23dcd stage 3)                    */
+/* ------------------------------------------------------------------------- */
+
+const RECORD_BASE = { suiteUrl: SUITE_URL, runtimeId: "rt-x", headerNames: [] as string[] };
+const rec = (dir: string, marker?: string) => ({ ...RECORD_BASE, dir, ...(marker === undefined ? {} : { remoteTerminal: marker }) });
+const entryFor = (dir: string, session: string, remoteTerminal?: boolean): RosterEntry => ({
+  session,
+  command: ["tmux"],
+  cwd: dir,
+  kind: "claude",
+  recordedAt: "2026-12-03T00:00:00Z",
+  ...(remoteTerminal === undefined ? {} : { remoteTerminal }),
+});
+
+describe("folderTerminalState: every reason", () => {
+  test("on: flag, machine default, both, and a marker nothing else explains", () => {
+    expect(folderTerminalState(rec("/a", "s"), entryFor("/a", "s", true), "off")).toEqual({ on: true, reasons: ["flag"], session: "s" });
+    expect(folderTerminalState(rec("/a", "s"), entryFor("/a", "s", true), "on")).toEqual({ on: true, reasons: ["flag", "machine default"], session: "s" });
+    expect(folderTerminalState(rec("/b"), entryFor("/b", "s"), "on")).toEqual({ on: true, reasons: ["machine default"], session: "s" });
+    expect(folderTerminalState(rec("/h", "s"), entryFor("/h", "s"), "off")).toEqual({ on: true, reasons: ["marker only"], session: "s" });
+    expect(folderTerminalState(rec("/h", "s"), null, "off")).toEqual({ on: true, reasons: ["marker only"], session: "s" });
+  });
+
+  test("off: explicit off, not permitted, no opt-in with the default off", () => {
+    expect(folderTerminalState(rec("/c"), entryFor("/c", "s", false), "on")).toEqual({ on: false, reasons: ["explicit off"], session: "s" });
+    expect(folderTerminalState(rec("/d", "s"), entryFor("/d", "s", true), "on", "guest_agent")).toEqual({
+      on: false,
+      reasons: ["not permitted: remote terminal is not available for this kind of connection (guest_agent)"],
+      session: "s",
+    });
+    expect(folderTerminalState(rec("/n"), entryFor("/n", "s"), "off")).toEqual({ on: false, reasons: ["no opt-in, machine default off"], session: "s" });
+  });
+
+  test("an unreadable default file reads as off, and doctor says so", () => {
+    const home = mkdtempSync(resolve(tmpdir(), "doctor-rt-bad-"));
+    try {
+      const env = { HOME: home, XDG_CONFIG_HOME: resolve(home, ".config"), XDG_STATE_HOME: resolve(home, ".local", "state") };
+      mkdirSync(resolve(home, ".config", "burrow"), { recursive: true });
+      writeFileSync(resolve(home, ".config", "burrow", "remote-terminal.json"), "{not json");
+      const src = liveRemoteTerminalSource(env);
+      expect(src.machineDefault).toBe("off");
+      expect(src.defaultFile).toBe("unreadable");
+      expect(liveRemoteTerminalSource({ ...env, XDG_CONFIG_HOME: resolve(home, "none") }).defaultFile).toBe("missing");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+/** A socket that records frames and never connects anywhere. */
+class SilentSocket implements SocketLike {
+  readyState = 0;
+  frames: string[] = [];
+  onopen: ((ev: unknown) => void) | null = null;
+  onclose: ((ev: unknown) => void) | null = null;
+  onerror: ((ev: unknown) => void) | null = null;
+  onmessage: ((ev: { data: unknown }) => void) | null = null;
+  constructor(readonly url: string) {}
+  send(data: string | Uint8Array): void {
+    if (typeof data === "string") this.frames.push(data);
+  }
+  close(): void {
+    this.readyState = 3;
+  }
+}
+
+describe.if(HAVE_TMUX)("the remote-terminal check against a real tmux, with a session on `tmux -L lan`", () => {
+  // Its OWN private TMUX_TMPDIR: the `lan` server and the default server below
+  // exist only in it. Cleanup kills only what this block created.
+  const RT_SOCK = mkdtempSync(resolve(tmpdir(), "doctor-rt-tmux-"));
+  const HOME_DIR = mkdtempSync(resolve(tmpdir(), "doctor-rt-home-"));
+  const env: Record<string, string | undefined> = {
+    HOME: HOME_DIR,
+    XDG_CONFIG_HOME: resolve(HOME_DIR, ".config"),
+    XDG_STATE_HOME: resolve(HOME_DIR, ".local", "state"),
+    XDG_DATA_HOME: resolve(HOME_DIR, ".local", "share"),
+    TMUX_TMPDIR: RT_SOCK,
+    PATH: process.env.PATH,
+    TMUX: "",
+  };
+  const tmux = liveTmuxDeps(env);
+  const lan = (args: string[]) => Bun.spawnSync(["tmux", "-L", "lan", ...args], { env: { ...process.env, TMUX_TMPDIR: RT_SOCK, TMUX: "" } });
+  const dirs = { a: "", b: "", c: "", d: "", e: "" };
+  const kindSpy = spyOn(access, "connectionKind");
+
+  beforeAll(async () => {
+    for (const k of Object.keys(dirs) as (keyof typeof dirs)[]) {
+      const dir = resolve(HOME_DIR, k);
+      mkdirSync(dir, { recursive: true });
+      writeAgentConnection(env, dir, { suiteUrl: "https://one.example.invalid", runtimeId: `rt-${k}-00000000`, headerNames: [] }, { token: `tok-${crypto.randomUUID()}`, headers: {} }, { probe: { repoRoot: () => null, isIgnored: () => false } });
+      dirs[k] = canonicalDir(dir);
+    }
+    // The machine default on (raw file: the format is the contract).
+    mkdirSync(resolve(HOME_DIR, ".config", "burrow"), { recursive: true });
+    writeFileSync(resolve(HOME_DIR, ".config", "burrow", "remote-terminal.json"), '{"default": "on"}\n');
+    // a/ launched with --remote-terminal, b/ plainly, c/ with --no-remote-terminal, d/ a kind that cannot have one.
+    const roster = [entryFor(dirs.a, "burrow-a", true), entryFor(dirs.b, "burrow-b"), entryFor(dirs.c, "burrow-c", false), entryFor(dirs.d, "burrow-d")];
+    const rp = rosterPath(HOME_DIR, env);
+    mkdirSync(dirname(rp), { recursive: true });
+    writeFileSync(rp, serializeRoster(roster));
+    setRemoteTerminal(env, dirs.a, "burrow-a");
+    setRemoteTerminal(env, dirs.b, "burrow-b");
+    // e/ names a session that was started by hand on ANOTHER tmux server.
+    setRemoteTerminal(env, dirs.e, "burrow-hermesish");
+    kindSpy.mockImplementation((r) => (canonicalDir(r.dir) === dirs.d ? "guest_agent" : access.FEDERATION_OWN_AGENT));
+    // b/'s session on the private DEFAULT server; e/'s only on `lan`.
+    expect((await tmux.run(newSessionArgv({ session: "burrow-b", command: ["sleep", "600"] }))).exitCode).toBe(0);
+    expect(lan(["new-session", "-d", "-s", "burrow-hermesish", "sleep 600"]).exitCode).toBe(0);
+  });
+
+  afterAll(async () => {
+    kindSpy.mockRestore();
+    await tmux.run(killSessionArgv("burrow-b"));
+    lan(["kill-session", "-t", "=burrow-hermesish"]);
+    rmSync(HOME_DIR, { recursive: true, force: true });
+    rmSync(RT_SOCK, { recursive: true, force: true });
+  });
+
+  const realDeps = (drop: string[] = []) => {
+    const deps = fakeDeps({
+      env,
+      remoteTerminal: () => {
+        const src = liveRemoteTerminalSource(env);
+        return { ...src, records: src.records.filter((r) => !drop.includes(r.dir)) };
+      },
+    });
+    const argvs: string[][] = [];
+    const run = async (argv: string[]) => {
+      argvs.push(argv);
+      return argv[0] === "tmux" ? tmux.run(argv) : deps.run(argv);
+    };
+    return { ...deps, tmux: { ...tmux, run }, argvs };
+  };
+
+  test("one line per folder: on/off, every reason, the session and where it runs; the default and its path once", async () => {
+    const deps = realDeps();
+    const code = await runDoctor(deps);
+    const text = deps.lines.join("\n");
+    const line = (dir: string) => deps.lines.find((l) => l.trim().startsWith(`${dir}  `)) ?? "";
+
+    expect(text).toContain(`machine default: on  ${resolve(HOME_DIR, ".config", "burrow", "remote-terminal.json")}`);
+    expect(text.split("\n").filter((l) => l.includes("machine default:"))).toHaveLength(1);
+    expect(line(dirs.a)).toContain("  on  why: flag, machine default  session: burrow-a not running");
+    expect(line(dirs.b)).toContain("  on  why: machine default  session: burrow-b on the default tmux server");
+    expect(line(dirs.c)).toContain("  off  why: explicit off  session: burrow-c not running");
+    expect(line(dirs.d)).toContain("  off  why: not permitted: remote terminal is not available for this kind of connection (guest_agent)");
+    expect(line(dirs.e)).toContain(
+      "session: burrow-hermesish on tmux server 'lan' (tmux -L lan): the remote terminal serves only the default server; relaunch it there",
+    );
+    expect(line(dirs.e)).not.toContain("not running");
+    // Informational only: e/ does not change the exit code.
+    const without = realDeps([dirs.e]);
+    expect(await runDoctor(without)).toBe(code);
+    expect(without.lines.join("\n")).not.toContain("tmux -L lan");
+    // Read-only: no argv doctor ran kills anything.
+    for (const a of [...deps.argvs, ...without.argvs]) expect(a.some((x) => x.startsWith("kill-"))).toBe(false);
+    expect(deps.argvs.some((a) => a.includes("-S") && a.includes("has-session"))).toBe(true);
+  });
+
+  test("the watch names the other server instead of only 'agent session is gone'", async () => {
+    const logs: string[] = [];
+    const { sessionFor: _none, ...live } = liveHostDeps(env, (l) => logs.push(l));
+    const mgr = new HostManager({
+      ...live,
+      socket: (url) => new SilentSocket(url),
+      setTimer: () => 0,
+      clearTimer: () => {},
+      terminal: { spawn: () => ({ write: () => {}, resize: () => {}, kill: () => {} }), tmux: (argv) => tmux.run(argv) },
+    });
+    mgr.sync();
+    mgr.sync();
+    const found = await until(
+      async () => logs.find((l) => l.startsWith("terminal rt-e-00000000: agent session")),
+      (v) => v !== undefined,
+      5_000,
+    );
+    expect(found).toContain("agent session burrow-hermesish is on tmux server 'lan', which the remote terminal does not serve");
+    mgr.stopAll();
   });
 });

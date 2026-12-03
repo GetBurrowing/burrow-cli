@@ -701,6 +701,12 @@ export interface SessionOptions {
    * exit code. This is where a verb renames its root's pre-0.10.2 names.
    */
   beforeCreate?(): number | undefined;
+  /**
+   * Called with the session's name when a LIVE session is attached to instead
+   * of created (never on a create), before the attach blocks. A launch applies
+   * its per-launch settings for that session here.
+   */
+  onAttached?(session: string): void;
 }
 
 /**
@@ -785,6 +791,7 @@ export async function runInSession(
     options.onCreated?.(create);
   } else {
     deps.stderr.write(`${CLI_NAME}: attaching to ${session}\n`);
+    options.onAttached?.(session);
   }
 
   // NOT A TERMINAL — create and leave. A service manager starting this agent

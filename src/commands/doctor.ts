@@ -86,6 +86,13 @@ import {
   type TmuxDeps,
 } from "../tmux.ts";
 import { CLI_NAME } from "../version.ts";
+import type { AgentRecord } from "../agent_connections.ts";
+import type { RosterEntry } from "../roster.ts";
+import { connectionKind } from "../host/access.ts";
+import { remoteTerminalPermission } from "../terminal/permission.ts";
+import { remoteTerminalOf } from "../terminal/host.ts";
+import { latestRosterEntry, machineDefaultPath, parseMachineDefault, type MachineDefault } from "../terminal/default.ts";
+import { findSessionServer, otherServerText, tmuxSocketDir } from "../terminal/servers.ts";
 
 /* ------------------------------------------------------------------------- */
 /* The shape of a check result                                                */
@@ -103,6 +110,8 @@ export interface Pass extends Base {
   value: string;
   /** Faint trailing column: a path, a version, a bound. */
   detail?: string;
+  /** Informational lines under the check, one per item (the remote-terminal folders). */
+  lines?: string[];
 }
 
 export interface Failure extends Base {
@@ -131,6 +140,7 @@ export const CHECK_IDS = [
   "install",
   "agents",
   "tmux",
+  "remote-terminal",
   "claude",
   "auth",
   "bun",
@@ -154,7 +164,7 @@ export type CheckId = (typeof CHECK_IDS)[number];
 export type CheckGroup = "install connection" | "claude harness";
 
 export function groupOf(id: string): CheckGroup {
-  return id === "install" || id === "agents" || id === "tmux" ? "install connection" : "claude harness";
+  return id === "install" || id === "agents" || id === "tmux" || id === "remote-terminal" ? "install connection" : "claude harness";
 }
 
 /* ------------------------------------------------------------------------- */
@@ -615,7 +625,7 @@ export function renderCheck(check: CheckResult, options: RenderOptions): string[
   const pad = check.value.length >= VALUE_WIDTH ? `${check.value}  ` : check.value.padEnd(VALUE_WIDTH, " ");
   const value = detail === "" ? check.value : pad;
   const head = `  ${glyph}  ${label}${value}${paint(detail, SGR.faint, options.color)}`.trimEnd();
-  if (check.status === "pass") return [head];
+  if (check.status === "pass") return [head, ...(check.lines ?? []).map((l) => `     ${paint(l, SGR.faint, options.color)}`)];
 
   const lines = [head];
   for (const line of check.consequence) lines.push(`     ${paint(line, SGR.faint, options.color)}`);
@@ -700,6 +710,13 @@ export interface DoctorDeps {
    * Informational only; it never changes the exit code.
    */
   leftovers?(): Leftover[];
+  /**
+   * The remote-terminal picture, ALREADY READ: every agent folder's record, the
+   * roster, the machine default and where tmux keeps its sockets. Optional:
+   * absent, the `remote-terminal` check is skipped. Its tmux probes go through
+   * {@link DoctorDeps.tmux} and are read-only (`has-session`).
+   */
+  remoteTerminal?(): RemoteTerminalSource;
   tmux: TmuxDeps;
   color: boolean;
   utf8: boolean;
@@ -753,6 +770,10 @@ export async function runChecks(deps: DoctorDeps): Promise<CheckResult[]> {
           detail: tmuxPath,
         },
   );
+
+  // 0c. Per folder: is the remote terminal on, why, and where is its session.
+  // Informational only: always pass or skip, never a failure.
+  checks.push(await remoteTerminalCheck(deps));
 
   // 1. Claude Code itself, and its version floor ------------------------
   const claudePath = deps.which(CLAUDE);
@@ -1028,6 +1049,130 @@ export function liveInventorySource(env: Record<string, string | undefined>): In
     tokenSaved: (dir) => (readAgentSecrets(env, dir)?.token ?? "") !== "",
     channelRecord: (key) => (home === "" ? null : readChannelRecord(channelRecordPath(env, key))),
     pidAlive,
+  };
+}
+
+/* ------------------------------------------------------------------------- */
+/* The remote terminal, per folder (task 01a23dcd)                            */
+/* ------------------------------------------------------------------------- */
+
+/** What the `remote-terminal` check reads; see {@link DoctorDeps.remoteTerminal}. */
+export interface RemoteTerminalSource {
+  records: AgentRecord[];
+  roster: RosterEntry[];
+  machineDefault: MachineDefault;
+  /** `<config>/burrow/remote-terminal.json`. */
+  defaultPath: string;
+  /** Whether that file exists and says on/off, is missing, or could not be read as either (read as off). */
+  defaultFile: "set" | "missing" | "unreadable";
+  /** `${TMUX_TMPDIR:-/tmp}/tmux-<uid>`, scanned for servers other than `default`. */
+  socketDir: string;
+}
+
+export interface FolderTerminalState {
+  on: boolean;
+  /** Every source holding it on, or the one reason it is off. */
+  reasons: string[];
+  /** The session it serves (the marker, else the folder's latest roster session), or null. */
+  session: string | null;
+}
+
+/**
+ * Whether one folder's remote terminal is on, and EVERY reason. Pure.
+ *
+ * On: `flag` (the latest roster entry was launched with --remote-terminal),
+ * `machine default` (the default is on and that launch did not say
+ * --no-remote-terminal), `marker only` (the record's marker, with neither of
+ * those behind it: hand-set, or written by an older CLI). Off: `not permitted:
+ * <reason>` (remoteTerminalPermission, which no opt-in overrides), `explicit
+ * off` (--no-remote-terminal), `no opt-in, machine default off`.
+ */
+export function folderTerminalState(
+  record: AgentRecord,
+  entry: RosterEntry | null,
+  machineDefault: MachineDefault,
+  kind: string = connectionKind(record),
+): FolderTerminalState {
+  const marker = remoteTerminalOf(record);
+  const session = marker ?? entry?.session ?? null;
+  const permission = remoteTerminalPermission(kind, true);
+  if (!permission.enabled) return { on: false, reasons: [`not permitted: ${permission.reason}`], session };
+  const reasons: string[] = [];
+  if (entry?.remoteTerminal === true) reasons.push("flag");
+  if (machineDefault === "on" && entry?.remoteTerminal !== false && session !== null) reasons.push("machine default");
+  if (marker !== null && reasons.length === 0) reasons.push("marker only");
+  if (reasons.length > 0) return { on: true, reasons, session };
+  if (entry?.remoteTerminal === false) return { on: false, reasons: ["explicit off"], session };
+  if (machineDefault === "off") return { on: false, reasons: ["no opt-in, machine default off"], session };
+  return { on: false, reasons: ["machine default on, but no launch recorded"], session };
+}
+
+/** Where a session is, as the doctor line says it. Read-only probes through `deps.tmux`. */
+async function whereIs(deps: DoctorDeps, session: string, socketDir: string): Promise<string> {
+  const found = await findSessionServer(session, deps.env, (argv) => deps.tmux.run(argv), socketDir);
+  if (found.where === "default") return "on the default tmux server";
+  if (found.where === "other") return otherServerText(found.server);
+  return "not running";
+}
+
+async function remoteTerminalCheck(deps: DoctorDeps): Promise<CheckResult> {
+  const id = "remote-terminal";
+  const label = "remote terminal";
+  if (deps.remoteTerminal === undefined) return { id, label, status: "skip", reason: "agent folders not read" };
+  let source: RemoteTerminalSource;
+  try {
+    source = deps.remoteTerminal();
+  } catch {
+    return { id, label, status: "skip", reason: "agent folders could not be read" };
+  }
+  const fileNote = source.defaultFile === "missing" ? " (no file: off)" : source.defaultFile === "unreadable" ? " (unreadable or malformed: read as off)" : "";
+  const lines = [`machine default: ${source.machineDefault}${fileNote}  ${source.defaultPath}`];
+  let on = 0;
+  for (const record of source.records) {
+    const state = folderTerminalState(record, latestRosterEntry(source.roster, record.dir), source.machineDefault);
+    if (state.on) on++;
+    const where = state.session === null ? "" : ` ${await whereIs(deps, state.session, source.socketDir)}`;
+    lines.push(`${record.dir}  ${state.on ? "on" : "off"}  why: ${state.reasons.join(", ")}  session: ${state.session ?? "none"}${where}`);
+  }
+  return {
+    id,
+    label,
+    status: "pass",
+    value: `default ${source.machineDefault}`,
+    detail: `${source.records.length} folders, ${on} on`,
+    lines,
+  };
+}
+
+/** The remote-terminal source as this machine has it, read from disk. Never a token. */
+export function liveRemoteTerminalSource(env: Record<string, string | undefined>): RemoteTerminalSource {
+  const defaultPath = machineDefaultPath(env);
+  let defaultFile: RemoteTerminalSource["defaultFile"] = "missing";
+  let machineDefault: MachineDefault = "off";
+  if (existsSync(defaultPath)) {
+    try {
+      const text = readFileSync(defaultPath, "utf8");
+      machineDefault = parseMachineDefault(text);
+      const raw = JSON.parse(text) as { default?: unknown };
+      defaultFile = raw?.default === "on" || raw?.default === "off" ? "set" : "unreadable";
+    } catch {
+      defaultFile = "unreadable";
+    }
+  }
+  const home = env.HOME ?? "";
+  let roster: RosterEntry[] = [];
+  try {
+    roster = home === "" ? [] : parseRoster(readFileSync(rosterPath(home, env), "utf8"));
+  } catch {
+    roster = [];
+  }
+  return {
+    records: listAgentConnections(env).map((c) => c.record),
+    roster,
+    machineDefault,
+    defaultPath,
+    defaultFile,
+    socketDir: tmuxSocketDir(env),
   };
 }
 
@@ -1628,6 +1773,7 @@ export async function liveDoctorDeps(
     tokenSaved: own === null ? false : (readAgentSecrets(env, own.record.dir)?.token ?? "") !== "",
     inventory: () => liveInventorySource(env),
     leftovers: () => legacyLeftovers(env),
+    remoteTerminal: () => liveRemoteTerminalSource(env),
     tmux,
     color: colorEnabled(env),
     utf8: utf8Enabled(env),
