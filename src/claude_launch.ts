@@ -47,6 +47,12 @@ export interface LaunchRecord {
    * The notice can scroll away; the launch's credential stays rejected.
    */
   auth_rejected?: boolean;
+  /**
+   * 0.26.0: the first 16 hex of HMAC-SHA256 (local key) of the token the
+   * session started with (token_fingerprint.ts). Never the token. Absent for a
+   * session started by 0.25.0 or earlier.
+   */
+  token_fp?: string;
 }
 
 /** `<state>/burrow/sessions/<session>.launch.json`, beside the session log (claude_dialogs.ts sessionLogPath). */

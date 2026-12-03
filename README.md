@@ -803,7 +803,8 @@ Each `agents` row:
 | `runtime_id` | string or null | The folder's record, else its own local Claude entry, else its own `burrow.json`. Never the legacy or machine connection |
 | `suite_url` | string or null | The install URL, from the same sources in the same order |
 | `state` | string | `live`, `stale` or `none`. A roster agent with no session is `stale`, never `none`; a folder with no roster entry is `none` unless a session by its name exists |
-| `channel` | string | `unknown` for now. The channel state-file read is a later addition |
+| `channel` | string | 0.26.0. The Claude channel's state, from the file `burrow channel-run` keeps for the session (`<state>/burrow/sessions/<session>.channel.json`): `connected` (the channel joined Burrow), `connecting`, `not_connected` (its socket closed or its join failed; it keeps retrying), `refused` (Burrow refused the token: two failed connects and a credential probe answered `rejected`) or `unknown` (no file, the channel's process is gone, the session is not live, or a kind that does not record it: Hermes, OpenClaw, Codex, DeepSeek). Before 0.26.0 always `unknown`. A reader must treat any other value as `unknown` |
+| `channel_since` | string or null | 0.26.0. When the channel entered that state (ISO 8601), or null when `channel` is `unknown` |
 | `verdict` | string or null | The last stamp verdict for `hermes` and `openclaw`; null for other kinds |
 | `recorded` | boolean | Whether the folder has a saved per-folder connection |
 | `wiring` | string | `match`: the record, the local Claude entry and `.mcp.json` agree. `cross_wired`: two of them name different runtimes or hosts. `unrecorded`: no record and nothing disagrees. `unknown`: nothing to compare, or `~/.claude.json` unreadable |
@@ -901,6 +902,15 @@ login exits 3 with `codex_login_required` and a `burrow login codex` step. A
 folder connected only by `--token-ref` is started by resolving the ref in
 memory. A launch's dialog poll claims its session, and the watchdog never
 answers a claimed one.
+
+**A changed token restarts the session (0.26.0).** Each Claude session's
+launch record carries `token_fp`, a keyed fingerprint (HMAC-SHA256 under a
+local 0600 key, first 16 hex) of the token it started with, never the token. A
+detached start of a live session whose token now resolves to a different
+fingerprint kills and recreates it, and the document then carries
+`restarted: "token_changed"` (absent otherwise). A session started by 0.25.0 or
+earlier has no fingerprint and is restarted only when its channel is not
+`connected`.
 
 **Consent to the launch warnings.** Claude Code's Bypass Permissions warning
 and its development-channels warning accept a risk for the person, so they are

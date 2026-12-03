@@ -34,6 +34,12 @@ export interface ForwardOptions {
   stdinIsTTY?: boolean;
   /** Called once the child exists, with its pid. For tests and logs. */
   onSpawn?(pid: number): void;
+  /**
+   * When given, the child's stderr is PIPED (stdin and stdout stay inherited)
+   * and handed here; the run resolves only once this has drained it. Whoever
+   * takes it owns re-emitting it (`burrow channel-run`).
+   */
+  onStderr?(stream: ReadableStream<Uint8Array>): Promise<void>;
 }
 
 /** Whether a signal received by the wrapper should be re-sent to the child. */
@@ -53,7 +59,14 @@ export function exitStatus(exitCode: number | null, signalCode: string | null): 
  * before resolving.
  */
 export async function runForwardingSignals(argv: string[], options: ForwardOptions): Promise<number> {
-  const child: Subprocess = Bun.spawn(argv, { cwd: options.cwd, env: options.env, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+  const piped = options.onStderr !== undefined;
+  const child: Subprocess = Bun.spawn(argv, {
+    cwd: options.cwd,
+    env: options.env,
+    stdin: "inherit",
+    stdout: "inherit",
+    stderr: piped ? "pipe" : "inherit",
+  });
   const tty = options.stdinIsTTY ?? process.stdin.isTTY === true;
   const handlers = FORWARDED_SIGNALS.map((signal) => {
     const handler = (): void => {
@@ -73,7 +86,8 @@ export async function runForwardingSignals(argv: string[], options: ForwardOptio
   // failing intermittently, 3s wait, child still alive).
   options.onSpawn?.(child.pid);
   try {
-    await child.exited;
+    const drained = piped ? options.onStderr!(child.stderr as ReadableStream<Uint8Array>) : Promise.resolve();
+    await Promise.all([child.exited, drained]);
   } finally {
     for (const { signal, handler } of handlers) process.off(signal, handler);
   }

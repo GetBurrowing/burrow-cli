@@ -435,8 +435,14 @@ export interface StatusAgentRow {
   runtime_id: string | null;
   suite_url: string | null;
   state: InventoryRow["state"];
-  /** `unknown`: the channel state-file read belongs to 01a0d6b9. */
-  channel: "unknown";
+  /**
+   * 0.26.0: `connected` (the channel joined), `connecting`, `not_connected`,
+   * `refused` (Burrow refused the token) or `unknown` (no channel file, its
+   * process gone, the session not live, or a kind that does not record it).
+   */
+  channel: InventoryRow["channel"];
+  /** 0.26.0: when the channel entered that state (ISO time), or null with `unknown`. */
+  channel_since: string | null;
   /** The last stamp verdict for stamped kinds, else null. */
   verdict: string | null;
   /** Whether the folder has a saved per-folder connection. */
@@ -496,6 +502,7 @@ export const AGENT_FIELDS = [
   "suite_url",
   "state",
   "channel",
+  "channel_since",
   "verdict",
   "recorded",
   "wiring",
@@ -541,6 +548,7 @@ export async function statusDocument(input: StatusJsonInput): Promise<StatusDocu
       suite_url: r.suite_url,
       state: r.state,
       channel: r.channel,
+      channel_since: r.channel_since,
       verdict: r.verdict,
       recorded: r.recorded,
       wiring: r.wiring,

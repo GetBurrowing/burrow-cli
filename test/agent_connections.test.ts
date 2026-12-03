@@ -137,8 +137,9 @@ function seedLegacy(bx: Box, agent: Agent): void {
 function channelEntry(bx: Box, agent: Agent): unknown {
   return {
     type: "stdio",
-    command: "bun",
-    args: [resolve(defaultCheckout(bx.fx.env), "src", "index.ts")],
+    // 0.26.0: the channel runs through `burrow channel-run` (init.ts channelCommand).
+    command: resolve(bx.fx.home, ".local", "bin", "burrow"),
+    args: ["channel-run", "--", "bun", resolve(defaultCheckout(bx.fx.env), "src", "index.ts")],
     env: {
       SUITE_URL: channelWsUrl(agent.url),
       SUITE_RUNTIME_ID: agent.runtime,

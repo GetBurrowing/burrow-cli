@@ -313,6 +313,7 @@ describe("doctor: the agents check", () => {
       suite_url: null,
       state: "none" as const,
       channel: "unknown" as const,
+      channel_since: null,
       verdict: null,
       recorded: true,
       wiring,

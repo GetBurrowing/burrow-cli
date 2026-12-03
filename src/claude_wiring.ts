@@ -50,6 +50,7 @@ import {
   PLUGIN_DIRNAME,
   TOOLS_SERVER,
   channelAddArgs,
+  channelCommand,
   channelWsUrl,
   claudeJsonPath,
   stdioAddArgs,
@@ -73,6 +74,7 @@ import {
   type Runner,
 } from "./commands/init.ts";
 import { CLI_NAME } from "./version.ts";
+import { resolveSelfBinary } from "./supervisor.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -88,6 +90,8 @@ export interface WiringDeps {
   probe?: LiveProbe;
   /** The commit the plugin checkout is held at. Defaults to {@link CLAUDE_CODE_CHANNEL_REF}. */
   pin?: string;
+  /** The burrow executable the channel entry runs `channel-run` through. Defaults to supervisor.ts resolveSelfBinary. */
+  selfBinary?: string;
 }
 
 export interface WiringOptions {
@@ -141,6 +145,8 @@ export interface DesiredEntries {
   suiteUrl: string;
   runtimeId: string;
   indexPath: string;
+  /** The burrow executable the entry runs the channel through (`<it> channel-run -- bun <index>`). */
+  selfBinary: string;
   /** The token as it should appear in the entry, or null when not known here. */
   tokenLiteral: string | null;
   headers: Array<{ name: string; value: string | undefined }>;
@@ -164,8 +170,22 @@ export function channelState(entry: McpEntry | undefined, want: DesiredEntries):
   if (!entryAgrees(env, "URL", channelWsUrl(want.suiteUrl))) return "stale";
   if (!entryAgrees(env, "RUNTIME_ID", want.runtimeId)) return "stale";
   if (args[args.length - 1] !== want.indexPath) return "stale";
+  // 0.26.0: the channel runs through `burrow channel-run`. An entry of the
+  // older shape (`bun <index>`) is stale, so it is rewritten at the agent's
+  // next start (this check runs only on a start) and never under a live one.
+  // The SHAPE is compared, not the executable's path: a folder started once
+  // from a source checkout and once from the installed CLI must not be
+  // rewritten back and forth.
+  if (!channelRunShape(entry.command, args, want.indexPath)) return "stale";
   if (want.tokenLiteral !== null && !entryAgrees(env, "TOKEN", want.tokenLiteral)) return "stale";
   return "current";
+}
+
+/** Whether an entry runs `<abs burrow> channel-run -- bun <index>`. Pure. */
+export function channelRunShape(command: string | undefined, args: string[], indexPath: string): boolean {
+  if (command === undefined || !command.startsWith("/")) return false;
+  const want = channelCommand(command, indexPath).slice(1);
+  return args.length === want.length && want.every((a, i) => args[i] === a);
 }
 
 /** Does the tools entry match the saved connection? Same rules as the channel. */
@@ -218,11 +238,12 @@ export function legacyAliases(env: Env, cwd: string): string[] {
   return found;
 }
 
-export function planMcp(deps: Pick<WiringDeps, "env" | "cwd" | "store">, config: SuiteConfig, checkout: string): McpPlan {
+export function planMcp(deps: Pick<WiringDeps, "env" | "cwd" | "store" | "selfBinary">, config: SuiteConfig, checkout: string): McpPlan {
   const want: DesiredEntries = {
     suiteUrl: config.suiteUrl,
     runtimeId: config.runtimeId,
     indexPath: resolve(checkout, "src", "index.ts"),
+    selfBinary: deps.selfBinary ?? resolveSelfBinary(deps.env, process.argv),
     tokenLiteral: tokenLiteralFor(config, deps.store),
     headers: config.headerNames.map((name) => ({ name, value: deps.store.get(name) })),
   };
@@ -724,7 +745,13 @@ export async function ensureClaudeWiring(
     const invocations: string[][] = [];
     if (plan.channel !== "current" && tokenLiteral !== null) {
       invocations.push(
-        channelAddArgs({ suiteUrl: config.suiteUrl, runtimeId: config.runtimeId, tokenLiteral, indexPath: plan.want.indexPath }),
+        channelAddArgs({
+          suiteUrl: config.suiteUrl,
+          runtimeId: config.runtimeId,
+          tokenLiteral,
+          indexPath: plan.want.indexPath,
+          selfBinary: plan.want.selfBinary,
+        }),
       );
       registered.push(CHANNEL_SERVER);
     }

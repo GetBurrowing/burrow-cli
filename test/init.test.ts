@@ -1003,12 +1003,14 @@ describe("mcp add argv", () => {
     runtimeId: RUNTIME_ID,
     tokenLiteral: TOKEN,
     indexPath: "/abs/claude-code-suite-channel/src/index.ts",
+    selfBinary: "/abs/bin/burrow",
   };
 
   test("the channel entry carries -s local and terminates its flags with --", () => {
     const argv = channelAddArgs(entry);
     expect(argv.slice(0, 6)).toEqual(["claude", "mcp", "add", CHANNEL_SERVER, "-s", "local"]);
-    expect(argv.slice(-3)).toEqual(["--", "bun", entry.indexPath]);
+    // 0.26.0: through `burrow channel-run`, so the CLI sees the channel's stderr.
+    expect(argv.slice(-6)).toEqual(["--", "/abs/bin/burrow", "channel-run", "--", "bun", entry.indexPath]);
   });
 
   test("the channel entry carries exactly 4 env names, all BURROW_*: no SUITE_* copy (0.11.0)", () => {
@@ -1111,6 +1113,7 @@ describe("${ENV_VAR} interpolation, settled empirically", () => {
       runtimeId: RUNTIME_ID,
       tokenLiteral: envReference("SUITE_TOKEN"),
       indexPath: "/abs/src/index.ts",
+      selfBinary: "/abs/bin/burrow",
     });
     expect(argv).toContain("BURROW_TOKEN=${SUITE_TOKEN}");
     expect(argv.join(" ")).not.toContain(TOKEN);
@@ -1155,7 +1158,7 @@ describe("MCP entries are per agent directory", () => {
   }
 
   const invocations = () => [
-    channelAddArgs({ suiteUrl: SUITE_URL, runtimeId: RUNTIME_ID, tokenLiteral: TOKEN, indexPath: "/x/src/index.ts" }),
+    channelAddArgs({ suiteUrl: SUITE_URL, runtimeId: RUNTIME_ID, tokenLiteral: TOKEN, indexPath: "/x/src/index.ts", selfBinary: "/x/bin/burrow" }),
     toolsAddArgs(SUITE_URL, TOKEN, []),
   ];
 

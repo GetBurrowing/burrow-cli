@@ -145,8 +145,9 @@ function writeClaudeJson(fx: CleanEnv, servers: Record<string, unknown>): void {
 function currentChannel(fx: CleanEnv): unknown {
   return {
     type: "stdio",
-    command: "bun",
-    args: [resolve(defaultCheckout(fx.env), "src", "index.ts")],
+    // 0.26.0: the channel runs through `burrow channel-run` (init.ts channelCommand).
+    command: resolve(fx.home, ".local", "bin", "burrow"),
+    args: ["channel-run", "--", "bun", resolve(defaultCheckout(fx.env), "src", "index.ts")],
     env: {
       SUITE_URL: channelWsUrl(SUITE_URL),
       SUITE_RUNTIME_ID: RUNTIME_ID,
@@ -357,10 +358,16 @@ describe("channel staleness reads both generations (01a14b9f stage 3)", () => {
     suiteUrl: SUITE_URL,
     runtimeId: RUNTIME_ID,
     indexPath: "/x/src/index.ts",
+    selfBinary: "/x/bin/burrow",
     tokenLiteral: TOKEN,
     headers: [],
   };
-  const entry = (env: Record<string, string>) => ({ type: "stdio", command: "bun", args: ["/x/src/index.ts"], env });
+  const entry = (env: Record<string, string>) => ({
+    type: "stdio",
+    command: "/x/bin/burrow",
+    args: ["channel-run", "--", "bun", "/x/src/index.ts"],
+    env,
+  });
   const suiteOnly = { SUITE_URL: channelWsUrl(SUITE_URL), SUITE_RUNTIME_ID: RUNTIME_ID, SUITE_TOKEN: TOKEN };
   const burrowOnly = { BURROW_URL: channelWsUrl(SUITE_URL), BURROW_RUNTIME_ID: RUNTIME_ID, BURROW_TOKEN: TOKEN };
 

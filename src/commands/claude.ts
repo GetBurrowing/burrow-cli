@@ -23,6 +23,8 @@
  *     tmux is warned about by stage 4, and the `dangerously` flag is announced
  *     once per machine — see {@link NOTICE_BODY}.
  */
+import { SESSION_ENV, channelKey, channelRecordPath, channelStatus, pidAlive, readChannelRecord, type ChannelStatus } from "../channel_state.ts";
+import { fingerprintKey, fingerprintKeyPath, tokenFingerprint, tokenRestartDecision } from "../token_fingerprint.ts";
 import { launchRemoteTerminal } from "../terminal/host.ts";
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -51,7 +53,7 @@ import { CHANNEL_SERVER, TOOLS_SERVER, confirm, defaultCheckout, type InstallPla
 import { CLAUDE_CODE_URL } from "./doctor.ts";
 import { colorEnabled } from "../ui.ts";
 import { answerLaunchDialogs, liveDialogIo, sessionLogPath, type AnswerResult, type DialogIo } from "../claude_dialogs.ts";
-import { launchRecordPath, writeLaunchRecord, type LaunchRecord } from "../claude_launch.ts";
+import { launchRecordPath, readLaunchRecord, writeLaunchRecord, type LaunchRecord } from "../claude_launch.ts";
 import { classifyPane, dialogCaptureArgv, exactTarget } from "../claude_dialogs.ts";
 import { consentPath, launchConsentRecord, writeConsent as writeConsentFile, type ConsentRecord } from "../launch_consent.ts";
 import { paneStatus, type PaneStatus } from "../claude_login.ts";
@@ -581,7 +583,15 @@ export function decide(input: DecideInput, deps: TmuxDeps): ClaudePlan {
 
   const warnings: string[] = [];
   const launch = planLaunch(
-    { session: input.session, command, cwd: input.cwd, warn: (line) => warnings.push(line), store: input.store },
+    {
+      session: input.session,
+      command,
+      cwd: input.cwd,
+      // The channel (channel_run.ts) keys its state file by this name.
+      env: { [SESSION_ENV]: input.session },
+      warn: (line) => warnings.push(line),
+      store: input.store,
+    },
     deps,
   );
 
@@ -676,6 +686,12 @@ export interface ClaudeDeps {
   /** `--detach --json`: the ONE document on stdout. Absent: `out`. */
   emitJson?(text: string): void;
   /**
+   * What a detached start needs to restart a live session on a changed token
+   * (token_fingerprint.ts). Optional: a caller that supplies nothing gets
+   * today's reuse, and no fingerprint is recorded.
+   */
+  tokenCheck?: TokenCheckIo;
+  /**
    * Records the person's consent to the launch warnings for this session
    * (launch_consent.ts), which every answerer reads. Optional, like
    * `writeLaunch`: a caller that supplies nothing records nothing.
@@ -691,9 +707,48 @@ export interface ClaudeDeps {
   /**
    * Run a child with the PARENT'S stdio — the attach and the direct exec both
    * need the real TTY, or Claude renders into a pipe and reads no keys. Returns
-   * the child's exit code, which is the wrapper's exit code.
+   * the child's exit code, which is the wrapper's exit code. `env`, when
+   * given, replaces the environment the child gets.
    */
-  exec(argv: string[]): Promise<number>;
+  exec(argv: string[], options?: { env?: Record<string, string | undefined> }): Promise<number>;
+}
+
+/** Fingerprints, the recorded one and the channel, for {@link tokenRestartDecision}. */
+export interface TokenCheckIo {
+  /** The token's fingerprint, or null when no key can be had. Never the value. */
+  fingerprint(token: string): string | null;
+  /** The fingerprint in the session's launch record, or undefined when it has none. */
+  recorded(session: string): string | undefined;
+  /** The session's channel, as status --json reports it for a live session. */
+  channel(session: string): ChannelStatus;
+}
+
+/** The live {@link TokenCheckIo}, over the files under `env`'s state dir. */
+export function liveTokenCheck(env: Record<string, string | undefined>): TokenCheckIo {
+  return {
+    fingerprint: (token) => {
+      const key = fingerprintKey(fingerprintKeyPath(env));
+      return key === null ? null : tokenFingerprint(key, token);
+    },
+    recorded: (session) => readLaunchRecord(launchRecordPath(env.HOME ?? "", session, env))?.token_fp,
+    channel: (session) => {
+      const key = channelKey(session, undefined);
+      const record = key === null || (env.HOME ?? "") === "" ? null : readChannelRecord(channelRecordPath(env, key));
+      return channelStatus(record, "live", pidAlive).channel;
+    },
+  };
+}
+
+/**
+ * The environment for a child that is NOT a `burrow claude` session (a `-p`
+ * call, or a direct launch with no tmux): without BURROW_SESSION. Run from
+ * inside an agent's pane, it would otherwise inherit that agent's name, and
+ * its own short-lived channel would overwrite the agent's channel file.
+ */
+export function withoutSessionName(env: Record<string, string | undefined>): Record<string, string | undefined> {
+  const out = { ...env };
+  delete out[SESSION_ENV];
+  return out;
 }
 
 /** Session names currently on the tmux server. Empty when tmux is absent. */
@@ -753,6 +808,11 @@ export interface DetachDocument {
   waiting_on: string | null;
   human_steps: HumanStep[];
   error: { code: string; message: string } | null;
+  /**
+   * 0.26.0, additive: present only when a live session was restarted because
+   * the token it started with is not the token saved now.
+   */
+  restarted?: "token_changed";
 }
 
 /** Claude Code's own sign-in command. A person runs it; burrow never handles the credential. */
@@ -856,7 +916,7 @@ async function runClaudeInner(
   // Probing a server it will never use is latency a scripted caller pays for
   // nothing, and on a box without tmux it would be a spawn that cannot succeed.
   if (isNonInteractive(options.userArgs)) {
-    return deps.exec(agentArgv(options.userArgs));
+    return deps.exec(agentArgv(options.userArgs), { env: withoutSessionName(deps.env) });
   }
 
   // Not forced: the burrow name, or a live 0.8 `suite-` twin of it, which is
@@ -886,6 +946,26 @@ async function runClaudeInner(
     if (sessionState !== "live") sessionState = await reconcileExisting(deps, session, sessionState);
   }
 
+  // A CHANGED TOKEN RESTARTS a live session on a detached start: reusing it
+  // would keep the token it started with. Fingerprints only, never the value.
+  const currentFp = currentTokenFp(deps, config);
+  let restartKill: string[] | undefined;
+  if (deps.tokenCheck !== undefined && sessionState === "live") {
+    const decision = tokenRestartDecision({
+      live: true,
+      detach,
+      recordedFp: deps.tokenCheck.recorded(session),
+      currentFp,
+      channel: deps.tokenCheck.channel(session),
+    });
+    if (decision === "restart") {
+      deps.err(`${CLI_NAME}: restarting ${session}: the token it started with is not the token saved now`);
+      restartKill = killSessionArgv(session);
+      sessionState = "none";
+      report({ restarted: "token_changed" });
+    }
+  }
+
   const plan = decide(
     {
       session,
@@ -905,7 +985,7 @@ async function runClaudeInner(
   if (plan.direct !== undefined) {
     // No tmux: there is no session to leave behind, so a detached start is impossible.
     if (detach) return fail(1, "tmux_missing", "--detach needs tmux, which is not on PATH");
-    return deps.exec(plan.direct);
+    return deps.exec(plan.direct, { env: withoutSessionName(deps.env) });
   }
   report({ session });
 
@@ -922,6 +1002,9 @@ async function runClaudeInner(
       deps.err(`${CLI_NAME}: could not record consent for ${session}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
+  // The restart's kill, after its consent is recorded and right before the
+  // create below: the same kill + create a stale session's recycle runs.
+  if (restartKill !== undefined) await deps.tmux.run(restartKill);
   // A detached start is unattended by definition: nobody will see the first-run screens.
   if (plan.create !== undefined && (detach || isUnattended(deps.env)) && deps.seedOnboarding !== undefined) {
     // Nobody will see Claude's first-run screens, so mark them done first.
@@ -1082,7 +1165,11 @@ async function runClaudeInner(
     const home = deps.env.HOME ?? "";
     const recordPath = launchRecordPath(home, session);
     const startedAt = new Date().toISOString();
+    // The token this session started with, as a fingerprint: the one resolved
+    // now for a session this call created, else the one it was recorded with.
+    const fp = plan.create !== undefined ? currentFp : (deps.tokenCheck?.recorded(session) ?? null);
     const record = (r: LaunchRecord): void => {
+      if (fp !== null) r = { ...r, token_fp: fp };
       try {
         deps.writeLaunch?.(recordPath, r);
       } catch (error) {
@@ -1136,6 +1223,13 @@ async function runClaudeInner(
     return finish(NESTED_REFUSAL_EXIT);
   }
   return finish(await deps.exec(enter.argv));
+}
+
+/** The fingerprint of the token this start would launch with, or null. Never the value. */
+function currentTokenFp(deps: ClaudeDeps, config: SuiteConfig): string | null {
+  if (deps.tokenCheck === undefined) return null;
+  const token = deps.store.get(TOKEN_KEY) || (config.tokenEnv !== undefined ? deps.env[config.tokenEnv] : undefined) || "";
+  return token === "" ? null : deps.tokenCheck.fingerprint(token);
 }
 
 /** After a detached start's launch dialogs: one read of the pane, as pane-status would read it. */
@@ -1477,6 +1571,7 @@ export async function liveClaudeDeps(
     seedOnboarding: (claudeJson) => seedOnboarding(claudeJson),
     writeLaunch: writeLaunchRecord,
     writeConsent: writeConsentFile,
+    tokenCheck: liveTokenCheck(env),
     tmux: liveTmuxDeps(env),
     platform: process.platform,
     prompter,
@@ -1490,9 +1585,9 @@ export async function liveClaudeDeps(
     out: mode.json === true ? (line) => console.error(line) : (line) => console.log(line),
     err: (line) => console.error(line),
     emitJson: (text) => void process.stdout.write(text),
-    async exec(argv) {
+    async exec(argv, options) {
       const proc = Bun.spawn(argv, {
-        env: env as Record<string, string>,
+        env: (options?.env ?? env) as Record<string, string>,
         stdin: "inherit",
         stdout: "inherit",
         stderr: "inherit",
