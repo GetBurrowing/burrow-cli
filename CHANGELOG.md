@@ -10,6 +10,21 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.27.1
+
+**A Codex agent now sees the attachments on a message.** A patch release: a fix,
+no changed default.
+
+- **The Codex bridge passes attachment metadata into the turn**, for the current
+  message and for each line of recent history. Before, only the text body was
+  rendered, so a photo-only message reached the agent with nothing to act on and
+  no way to fetch the image.
+- **A message with attachments and no text is now actionable.** It was dropped as
+  empty before.
+- The agent is told to fetch an image with `attachment_get_inline`, using the
+  attachment id from its URL. Retrieval stays on that authorized call; the bridge
+  downloads nothing itself.
+
 ## 0.27.0
 
 **The remote terminal follows a machine default, and `burrow doctor` says,
