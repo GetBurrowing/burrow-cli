@@ -146,8 +146,17 @@ export function attentionBody(payload: Payload): string {
  */
 export function isActionable(payload: Payload): boolean {
   const sig = (payload.signal ?? {}) as Signal;
-  if (attentionBody(payload) !== "") return true;
+  if (attentionBody(payload) !== "" || attachmentManifest((payload.message ?? {}) as Record<string, unknown>) !== "") return true;
   return field(sig, "task_id") !== undefined || field(sig, "message_id") !== undefined || field(sig, "responsibility_key") !== undefined;
+}
+
+function attachmentManifest(message: Record<string, unknown>): string {
+  if (!Array.isArray(message.attachments) || message.attachments.length === 0) return "";
+  return [
+    "Burrow attachments (metadata):",
+    JSON.stringify(message.attachments),
+    "To inspect an image, call attachment_get_inline with the attachment UUID from its URL.",
+  ].join("\n");
 }
 
 const META_KEYS = [
@@ -179,7 +188,7 @@ export function renderAttention(payload: Payload, withHistory: boolean): string 
     const v = key === "author" || key === "author_id" ? str(msg[key]) : field(sig, key);
     if (v !== undefined) meta.push([key, v]);
   }
-  let body = attentionBody(payload);
+  let body = [attentionBody(payload), attachmentManifest(msg)].filter(Boolean).join("\n\n");
   if (body === "") {
     const what = field(sig, "responsibility_key") ?? field(sig, "reason") ?? "dispatch";
     const trigger = field(sig, "trigger_kind");
@@ -189,7 +198,7 @@ export function renderAttention(payload: Payload, withHistory: boolean): string 
   if (withHistory && history.length > 0) {
     const lines = history
       .slice(-HISTORY_TURNS)
-      .map((h) => `${str(h.author) ?? "unknown"}: ${str(h.content) ?? ""}`);
+      .map((h) => [`${str(h.author) ?? "unknown"}: ${str(h.content) ?? ""}`, attachmentManifest(h)].filter(Boolean).join("\n"));
     body = [`Recent context (last ${lines.length} turns in this space):`, ...lines, "", "---", "", "Current message:", body].join("\n");
   }
   const attrs = meta.map(([k, v]) => ` ${k}="${attr(v)}"`).join("");

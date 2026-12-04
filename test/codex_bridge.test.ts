@@ -657,3 +657,19 @@ describe("the prompt envelope", () => {
     expect(text.match(/<\/channel>/g)?.length).toBe(1);
   });
 });
+
+test("a photo-only dispatch exposes its attachment for the authorized RPC", () => {
+  const attachment = {
+    url: "/chat/attachments/00000000-0000-4000-8000-000000000001",
+    filename: "photo.jpg",
+    content_type: "image/jpeg",
+  };
+  const text = renderAttention({
+    signal: { space_id: SPACE_A },
+    message: { content: "", attachments: [attachment] },
+  }, false);
+  expect(text).toContain(attachment.url);
+  expect(text).toContain("photo.jpg");
+  expect(text).toContain("attachment_get_inline");
+  expect(text).not.toContain("no rendered prompt");
+});
