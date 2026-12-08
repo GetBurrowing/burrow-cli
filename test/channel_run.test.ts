@@ -30,7 +30,7 @@ const P = "[suite-client 2026-12-02T20:00:00.000Z] ";
 const RUNTIME = "rt-chan-0001";
 const SESSION = "burrow-chan-agent";
 
-/** Lines copied from burrow-channel-claude-code src/suite-client.ts (blob b926917e at the pinned ref). */
+/** Lines copied from burrow-channel-claude-code src/suite-client.ts (blob 151ed695 at the pinned ref). */
 const L = {
   connecting: (n: number) => `${P}connecting to ws://127.0.0.1/runtime/ws (attempt ${n})`,
   open: `${P}socket open`,

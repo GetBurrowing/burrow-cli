@@ -20,32 +20,32 @@ import {
 /**
  * The channel server's own log lines, from burrow-channel-claude-code
  * src/suite-client.ts at the ref the CLI pins (init.ts CLAUDE_CODE_CHANNEL_REF
- * f55cfb6a6a5b0409776fe1887f4c1d4cf4928175; the file's blob sha there is
- * b926917e8778eb7032265a14ba99da9d248a7ee6). Each is the `log()` template with
+ * 6ea49cdaa8d62d2ef9fec768fb362233f180c1c4; the file's blob sha there is
+ * 151ed6950d79cdf39dcbd8a3b0735858a0c09c71). Each is the `log()` template with
  * example values, behind the `[suite-client <iso>] ` prefix `log()` adds.
  * A change to that wording must show up HERE, as a failing row.
  */
 const P = "[suite-client 2026-12-02T20:00:00.000Z] ";
 const SUITE_CLIENT_LINES: Array<[string, ChannelEvent | null]> = [
-  // :342 connect()
+  // :341 connect()
   [`${P}connecting to wss://burrow.example.invalid/runtime/ws (attempt 1)`, "connecting"],
   [`${P}connecting to wss://burrow.example.invalid/runtime/ws (attempt 12)`, "connecting"],
-  // :345 onOpen
+  // :344 onOpen
   [`${P}socket open`, "open"],
-  // :357 onClose
+  // :368 onClose
   [`${P}socket closed (code=1006 reason=n/a)`, "closed"],
   [`${P}socket closed (code=? reason=n/a)`, "closed"],
-  // :366 onError
+  // :380 onError
   [`${P}socket error: [object Event]`, "closed"],
   [`${P}socket error: Expected 101 status code`, "closed"],
-  // :393 / :859
+  // :407 / :890
   [`${P}connect failed synchronously: bad url`, "closed"],
   [`${P}connect threw: boom — rescheduling`, "closed"],
-  // :798 join ok
+  // :827 join ok
   [`${P}joined runtime:rt-example-0001`, "joined"],
-  // :811 join error
+  // :841 join error
   [`${P}failed to join runtime:rt-example-0001: {"reason":"unauthorized"} — scheduling reconnect`, "join_failed"],
-  // :817 join timeout
+  // :848 join timeout
   [`${P}join runtime:rt-example-0001 timed out — scheduling reconnect`, "join_failed"],
   // Lines that say nothing about the connection.
   [`${P}reconnect scheduled in 2000ms (attempt 2)`, null],
