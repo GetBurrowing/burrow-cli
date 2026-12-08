@@ -10,6 +10,20 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.27.2
+
+**The Claude Code plugin pin moves to burrow-channel-claude-code 0.5.1.**
+`CLAUDE_CODE_CHANNEL_REF` is `6ea49cdaa8d62d2ef9fec768fb362233f180c1c4` (was
+`f55cfb6a6a5b0409776fe1887f4c1d4cf4928175`, 0.5.0), the 0.5.1 commit on main
+(PR #33). 0.5.1 stops a reconnect loop: the client now ignores close and error
+events from a socket it has already replaced, and join replies for a channel it
+has already left, and it clears its socket before disconnecting it. Before, the
+old socket's close re-armed a reconnect that tore down the healthy session, so
+a join timeout with the socket still open rejoined 29 times in 60 s; it now
+joins once. The channel server's log wording is unchanged, so the channel-state
+classifier needs no change. An agent picks it up on its next `burrow claude`
+start; a running agent keeps its old plugin process until it is restarted.
+
 ## 0.27.1
 
 **A Codex agent now sees the attachments on a message.** A patch release: a fix,
