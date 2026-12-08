@@ -10,6 +10,21 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.27.3
+
+**The OpenClaw channel pin moves to burrow-channel-openclaw 0.9.1.**
+`OPENCLAW_CHANNEL_REF` is `930c1e0ef21a62c5662e24d63084974a182b40c9` (was
+`20c0e844ec447ec56da65dd5785bed7b6c1e558f`, v0.9.0), the 0.9.1 commit on main
+(PR #35). 0.9.1 hardens the client's reconnect: a close or error from a socket
+it has already replaced, and a join reply for a channel it has already left, no
+longer re-arm a reconnect, and the backoff now resets on join `ok` instead of
+socket open, so a socket that opens but is refused keeps backing off. On Node
+this is hardening, not a fix for a loop seen in the field. A known heartbeat
+timeout that leaves the channel silent is not fixed here and is tracked
+separately. The plugin's dependencies are unchanged. An agent picks it up on
+its next `burrow openclaw` start, which moves the checkout to the new pin; a
+running gateway keeps the old plugin until it is restarted.
+
 ## 0.27.2
 
 **The Claude Code plugin pin moves to burrow-channel-claude-code 0.5.1.**
