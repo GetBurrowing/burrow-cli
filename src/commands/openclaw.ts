@@ -118,17 +118,19 @@ type Env = Record<string, string | undefined>;
 /**
  * DEPLOYER: BUMP THIS BEFORE burrow-cli MERGES.
  *
- * This is the 0.9.1 commit on burrow-channel-openclaw main (PR #35: socket
- * close/error and join replies from a replaced socket or channel are ignored,
- * and the reconnect backoff resets on join ok instead of socket open). It
- * replaced 20c0e844 (v0.9.0, PR #34, which renamed the plugin id to
- * burrow-channel-plugin and the channel id to burrow). OpenClaw loads it from
+ * This is the 0.9.2 commit on burrow-channel-openclaw main (PR #36: a
+ * liveness watchdog reconnects after a phoenix heartbeat timeout or a silent
+ * link). It also carries 0.9.1 (PR #35: socket close/error and join replies
+ * from a replaced socket or channel are ignored, and the reconnect backoff
+ * resets on join ok instead of socket open). It replaced 20c0e844 (v0.9.0,
+ * PR #34, which renamed the plugin id to burrow-channel-plugin and the
+ * channel id to burrow). OpenClaw loads it from
  * this CLI's own checkout through `plugins.load.paths`, so the extension
  * directory OpenClaw derives from the id is never involved here.
  * Pin a commit on main, never a branch tip: a squash merge deletes the branch
  * and the tip would dangle.
  */
-export const OPENCLAW_CHANNEL_REF = "930c1e0ef21a62c5662e24d63084974a182b40c9";
+export const OPENCLAW_CHANNEL_REF = "7588d11a55b4e191d17b35482eb7957d664d7606";
 /** The channel repo's name. Its owner comes from repo_source.ts (SUITE_GITHUB_OWNER). */
 // The repo's own name since Burrow rename C. Its old name, openclaw-suite-channel, redirects; nothing relies on that.
 export const OPENCLAW_CHANNEL_REPO_NAME = "burrow-channel-openclaw";

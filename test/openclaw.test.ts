@@ -1168,8 +1168,8 @@ describe("--stamp-only as a subprocess: the machine contract", () => {
 });
 
 describe("pins", () => {
-  test("the channel is pinned to the 0.9.1 commit on burrow-channel-openclaw main (PR #35)", () => {
-    expect(OPENCLAW_CHANNEL_REF).toBe("930c1e0ef21a62c5662e24d63084974a182b40c9");
+  test("the channel is pinned to the 0.9.2 commit on burrow-channel-openclaw main (PR #36)", () => {
+    expect(OPENCLAW_CHANNEL_REF).toBe("7588d11a55b4e191d17b35482eb7957d664d7606");
     expect(readFileSync(resolve(import.meta.dir, "..", "src", "commands", "openclaw.ts"), "utf8")).toContain("DEPLOYER: BUMP THIS BEFORE burrow-cli MERGES");
   });
   test("the OpenClaw pin", () => {
