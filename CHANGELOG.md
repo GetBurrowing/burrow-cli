@@ -10,6 +10,30 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.27.3
+
+**The OpenClaw channel pin moves to burrow-channel-openclaw 0.9.2.**
+`OPENCLAW_CHANNEL_REF` is `7588d11a55b4e191d17b35482eb7957d664d7606` (was
+`20c0e844ec447ec56da65dd5785bed7b6c1e558f`, v0.9.0), the 0.9.2 commit on main
+(PR #36). It carries two client fixes:
+
+- **0.9.2 (PR #36): reconnect after a heartbeat timeout.** Phoenix tears the
+  socket down on a heartbeat timeout without running the client's close or
+  error callbacks, so nothing scheduled a reconnect and the runtime went
+  silent until it was restarted. A liveness watchdog now checks every 30 s and
+  reconnects when the socket is disconnected or has carried no traffic for
+  more than 120 s.
+- **0.9.1 (PR #35): reconnect hardening.** A close or error from a socket the
+  client has already replaced, and a join reply for a channel it has already
+  left, no longer re-arm a reconnect, and the backoff now resets on join `ok`
+  instead of socket open, so a socket that opens but is refused keeps backing
+  off. On Node this is hardening, not a fix for a loop seen in the field.
+
+The plugin's dependencies are unchanged. An agent picks this up on its next
+`burrow openclaw` start, which moves the checkout to the new pin; a running
+gateway keeps the old plugin until it is restarted. No npm publish is
+involved: the plugin is loaded from this CLI's git checkout.
+
 ## 0.27.2
 
 **The Claude Code plugin pin moves to burrow-channel-claude-code 0.5.1.**
