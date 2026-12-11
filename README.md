@@ -852,13 +852,13 @@ Each `agents` row:
 | `runtime_id` | string or null | The folder's record, else its own local Claude entry, else its own `burrow.json`. Never the legacy or machine connection |
 | `suite_url` | string or null | The install URL, from the same sources in the same order |
 | `state` | string | `live`, `stale` or `none`. A roster agent with no session is `stale`, never `none`; a folder with no roster entry is `none` unless a session by its name exists |
-| `channel` | string | 0.26.0. The Claude channel's state, from the file `burrow channel-run` keeps for the session (`<state>/burrow/sessions/<session>.channel.json`): `connected` (the channel joined Burrow), `connecting`, `not_connected` (its socket closed or its join failed; it keeps retrying), `refused` (Burrow refused the token: two failed connects and a credential probe answered `rejected`) or `unknown` (no file, the channel's process is gone, the session is not live, or a kind that does not record it: Hermes, OpenClaw, Codex, DeepSeek). Before 0.26.0 always `unknown`. A reader must treat any other value as `unknown` |
+| `channel` | string | 0.26.0. The Claude channel's state, from the file `burrow channel-run` keeps for the session (`<state>/burrow/sessions/<session>.channel.json`): `connected` (the channel joined Burrow), `connecting`, `not_connected` (its socket closed or its join failed; it keeps retrying), `refused` (Burrow refused the token: two failed connects and a credential probe answered `rejected`) or `unknown` (no file, the channel's process is gone, the session is not live, or a kind that does not record it: OpenClaw, Codex, DeepSeek). **Hermes (0.28.0):** read from the gateway's own log, `$HERMES_HOME/logs/gateway.log` (where the plugin's `Burrow: joined runtime:` line lands, measured), folded from the gateway's last start (`gateway-starts.log`) into the same record shape and mapped the same way; the gateway's pid (Hermes's `gateway_state.json`) stands in for the channel's, and `refused` is the plugin's own `HTTP 401`/`403` or join refusal. Nothing is written for it. Before 0.26.0 always `unknown`. A reader must treat any other value as `unknown` |
 | `channel_since` | string or null | 0.26.0. When the channel entered that state (ISO 8601), or null when `channel` is `unknown` |
 | `verdict` | string or null | The last stamp verdict for `hermes` and `openclaw`; null for other kinds |
 | `recorded` | boolean | Whether the folder has a saved per-folder connection |
 | `wiring` | string | `match`: the record, the local Claude entry and `.mcp.json` agree. `cross_wired`: two of them name different runtimes or hosts. `unrecorded`: no record and nothing disagrees. `unknown`: nothing to compare, or `~/.claude.json` unreadable |
-| `token_at_rest` | string | 0.24.0. Where this agent's token sits, with the values `connection.token_at_rest` uses. Claude (and a folder never launched): the shape of its channel entry's token, else its record. Hermes: `file` (the channel's 0600 token file). OpenClaw: its `burrow.json` ref. Codex and DeepSeek: the folder's record |
-| `token_in_child_env` | boolean | 0.24.0. Whether the running agent holds the token VALUE in a child process's environment: Claude when its channel entry carries the token (`inline` or `env`), and always for Codex (the bridge's `CODEX_SUITE_MCP_BEARER`) and DeepSeek (`BURROW_RUNTIME_TOKEN`) |
+| `token_at_rest` | string | 0.24.0. Where this agent's token sits, with the values `connection.token_at_rest` uses. Claude (and a folder never launched): the shape of its channel entry's token, else its record. Hermes: `file` (the channel's 0600 token file, also when the agent was stamped with a `keychain:` ref, which the stamp materialises into that file). OpenClaw: its `burrow.json` ref. Codex and DeepSeek: the folder's record |
+| `token_in_child_env` | boolean | 0.24.0. Whether the running agent holds the token VALUE in a child process's environment: Claude when its channel entry carries the token (`inline` or `env`), and always for Codex (the bridge's `CODEX_SUITE_MCP_BEARER`) and DeepSeek (`BURROW_RUNTIME_TOKEN`). Never for Hermes: its gateway runs with the allowlist plus `HERMES_HOME`, and the plugin reads the token from its file |
 
 There is no token value anywhere in the document. The token fields are
 metadata: a ref names a place, `token_at_rest` is decided from the shape of a
@@ -984,7 +984,12 @@ in it is replaced once, on purpose.
 
 Stamp the root, then start (or keep) its `burrow-<name>` session and return
 without attaching, even from a terminal.
-`{contract_version, session, outcome, stamp: {verdict, changed}, warnings: [{code, message}], error, human_steps}`,
+`{contract_version, session, state, created, outcome, stamp: {verdict, changed}, warnings: [{code, message}], error, human_steps}`,
+where `session`, `state`, `created`, `human_steps` and `error` are the
+fields every `--detach --json` document shares (`src/detach_document.ts`
+`DetachBase`, which the claude and codex documents extend too). `state` is
+the session's state once the gateway appeared (polled for up to 10 s; not
+settling is reported, not failed),
 plus `restarted: "token_changed"` when a live session was restarted because
 the stamp rewrote its 0600 token file. `outcome` is `created`, `attached` or
 `restarted` (null when the run stopped first). `error.code` is the stamp's

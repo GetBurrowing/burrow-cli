@@ -107,7 +107,7 @@ import {
   type StdinState,
   type TokenRef,
 } from "../token_ref.ts";
-import { derivedCandidates, liveTmuxDeps, resolveLaunchSession, sessionLiveness, type TmuxDeps } from "../tmux.ts";
+import { derivedCandidates, detectState, liveTmuxDeps, resolveLaunchSession, sessionLiveness, type SessionState, type TmuxDeps } from "../tmux.ts";
 import { httpsCloneUrl } from "../repo_source.ts";
 import { classifyPullFailure, noGitPrompt, pullRemedyLines } from "./init.ts";
 import { loadRoster, recordLaunch, recordLaunchTerminal, liveRestoreDeps, type RestoreDeps } from "./restore.ts";
@@ -136,6 +136,7 @@ import {
 } from "../legacy_names.ts";
 import { snapshotHermesHome, type HermesHomeSnapshot } from "../hermes_home_snapshot.ts";
 import { RENAME_REFUSED_EXIT } from "./claude.ts";
+import type { DetachBase } from "../detach_document.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -851,6 +852,8 @@ export interface HermesDeps {
   self?: string[];
   /** `--detach --json`: where the ONE document goes. Absent: process.stdout. */
   stdout?(text: string): void;
+  /** Injected so a detached start's settle wait is instant in tests. Absent: real time. */
+  sleep?(ms: number): Promise<void>;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1787,7 +1790,7 @@ async function attachWithoutStamp(
       report({ error: { code: "session_stopped", message: `${session} stopped while it was being reused; start it again` } });
       return EXIT_REFUSED;
     },
-    onAttached: (name) => report({ session: name, outcome: "attached" }),
+    onAttached: (name) => report({ session: name, outcome: "attached", state: "live", created: false }),
   });
 }
 
@@ -1858,7 +1861,10 @@ export interface DetachWarning {
 
 /**
  * The `burrow hermes --detach --json` document. Additive-only, like every
- * machine contract here; `contract_version` is 1.
+ * machine contract here; `contract_version` is 1. It extends
+ * {@link DetachBase} (`session`, `state`, `created`, `human_steps`, `error`,
+ * with claude's and codex's meanings); `outcome`, `stamp`, `warnings` and
+ * `restarted` are Hermes's additive extras.
  *
  * - `outcome`: `created` (no live session, one was started), `attached` (a
  *   live session was left running), `restarted` (a live session was killed
@@ -1877,9 +1883,13 @@ export interface DetachWarning {
  *   each error code, so a step here carries `kind` and `text` (and `url` when
  *   there is one) and NEVER `command`; a successful start carries none.
  */
-export interface HermesDetachDocument {
+export interface HermesDetachDocument extends DetachBase {
   contract_version: 1;
   session: string | null;
+  /** The session's three-way state once the launch settled (as claude and codex); `none` when no session was reached. */
+  state: SessionState;
+  /** Whether THIS run created the session: true for `created` and `restarted`. */
+  created: boolean;
   outcome: DetachOutcome | null;
   stamp: { verdict: Verdict; changed: boolean } | null;
   warnings: DetachWarning[];
@@ -1896,7 +1906,7 @@ export const DETACH_ERROR_CODES: Readonly<Record<string, string>> = { harness_ab
 export const DETACH_NO_TMUX_EXIT = 1;
 
 export function emptyDetachDocument(): HermesDetachDocument {
-  return { contract_version: 1, session: null, outcome: null, stamp: null, warnings: [], error: null, human_steps: [] };
+  return { contract_version: 1, session: null, state: "none", created: false, outcome: null, stamp: null, warnings: [], error: null, human_steps: [] };
 }
 
 /** Human steps for the app: the same steps, with no command a person would type in a terminal. */
@@ -2031,6 +2041,7 @@ async function runHermesInner(args: string[], deps: HermesDeps, report: (d: Part
   }
 
   let reached = false;
+  let attachedTo: string | null = null;
   const code = await runInSession(session, relaunch, opts.root, sessionEnv, createStore(), deps.session, {
     agentName: HERMES_AGENT_COMM,
     tmux: deps.tmux,
@@ -2050,12 +2061,35 @@ async function runHermesInner(args: string[], deps: HermesDeps, report: (d: Part
     },
     onAttached: (name) => {
       reached = true;
+      attachedTo = name;
       report({ session: name, outcome: "attached" });
     },
     wasRecorded: () => deps.restore !== undefined && loadRoster(deps.restore, home).some((e) => e.session === session),
   });
   if (!reached && code !== 0) report({ session, error: { code: "session_create_failed", message: `tmux could not create ${session}` } });
+  if (opts.detach && reached) report({ state: await settledState(attachedTo ?? session, tmux, deps.sleep), created: attachedTo === null });
   return code;
+}
+
+/** How long a detached start waits for the gateway to appear in its new session. */
+export const DETACH_SETTLE_MS = 10_000;
+const SETTLE_STEP_MS = 250;
+
+/**
+ * The session's three-way state once the launch settled, as claude and codex
+ * report it: polled until the `hermes` process is in the pane or
+ * {@link DETACH_SETTLE_MS} passes (the relaunch execs it a moment after the
+ * session exists). Not settling is reported, not failed: the app reads the
+ * channel from `status --json` next.
+ */
+async function settledState(session: string, tmux: TmuxDeps, sleep: ((ms: number) => Promise<void>) | undefined): Promise<SessionState> {
+  const wait = sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  let state = await detectState(session, tmux, HERMES_AGENT_COMM);
+  for (let waited = 0; state !== "live" && waited < DETACH_SETTLE_MS; waited += SETTLE_STEP_MS) {
+    await wait(SETTLE_STEP_MS);
+    state = await detectState(session, tmux, HERMES_AGENT_COMM);
+  }
+  return state;
 }
 
 export function liveHermesDeps(): HermesDeps {

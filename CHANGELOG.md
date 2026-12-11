@@ -37,6 +37,22 @@ with no terminal.** A new capability, so a minor bump.
   `CUSTOM_MODEL_API_KEY` into `$HERMES_HOME/.env` (the upstream defect is
   unchanged); its warning now carries this stable code so the app can disclose
   it. The other stamp warnings carry codes too.
+- **One shared shape.** Every `--detach --json` document (claude, codex,
+  hermes) extends `DetachBase` (`src/detach_document.ts`): `contract_version,
+  session, state, created, human_steps, error`. The hermes document carries
+  `state` and `created` with claude's and codex's meanings; `outcome`,
+  `stamp`, `warnings` and `restarted` are its additive extras.
+- **`status --json` reports a Hermes agent's channel.** Read from the
+  gateway's own `$HERMES_HOME/logs/gateway.log`, which is where the plugin's
+  `Burrow: joined runtime:` line lands (measured on a live gateway running
+  burrow-channel-hermes 71a14f11: 17 lines there, 0 in every other log), and
+  folded from the gateway's last start into the same record shape Claude's
+  channel uses: `connected`, `connecting`, `not_connected`, `refused` (the
+  plugin's HTTP 401/403 or join refusal) or `unknown` (no running gateway).
+  The client's own `joined <topic>` counts too, since a reconnect logs only
+  that. No wrapper process, and nothing is written: `status` stays read-only.
+  Hermes rows keep `token_at_rest: file` (a keychain ref is materialised into
+  the 0600 token file) and `token_in_child_env: false`.
 - **`burrow harness --json --for-app`** reports the hermes row's install as
   `mode: "app"` and drops its "set up from Terminal" note; OpenClaw and
   DeepSeek are unchanged, as is every row without the flag. The hermes row

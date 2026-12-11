@@ -8,8 +8,10 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { readHermesChannelRecord, type ChannelRecord } from "../src/channel_state.ts";
 import {
   canonicalDir,
   legacyConnection,
@@ -20,6 +22,7 @@ import {
 import {
   ROOT_CONFIG_FILE,
   folderWiring,
+  hermesHomeOf,
   inventoryRows,
   parseClaudeJson,
   parseMcpJson,
@@ -561,5 +564,90 @@ describe("inventory primitives", () => {
     record(bx, bx.b, B);
     const rows = await inventoryRows(liveInventorySource(bx.fx.env), async () => "none");
     expect(rows.filter((r) => r.recorded).map((r) => r.root)).toEqual(listAgentConnections(bx.fx.env).map((c) => c.record.dir));
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* 0.28.0: a Hermes row's channel, from its gateway's log                     */
+/* ------------------------------------------------------------------------- */
+
+describe("0.28.0: Hermes rows report the channel", () => {
+  const HC = "hermes_plugins.burrow_platform.hermes_burrow_channel.adapter.client";
+  const hermesEntry = (cwd: string, command: string[] = ["tmux", "new-session", "-d", "-s", "burrow-h1"]): RosterEntry => ({
+    session: "burrow-h1",
+    command,
+    cwd,
+    kind: "hermes",
+    recordedAt: "",
+  });
+  const joined: ChannelRecord = { version: 1, state: "joined", since: "2026-12-11T16:00:03.000Z", attempts_since_join: 0, channel_pid: 4242, updated_at: "2026-12-11T18:00:00.000Z" };
+
+  test("a hermes row reports connected from its record, with token_at_rest file and no token in a child env", async () => {
+    const asked: string[] = [];
+    const src: InventorySource = {
+      records: [],
+      roster: [hermesEntry("/w/h1")],
+      claudeJson: { projects: {}, userScope: [] },
+      sessionNaming: "cwd",
+      readFile: () => null,
+      hermesChannelRecord: (home) => {
+        asked.push(home);
+        return joined;
+      },
+      pidAlive: (pid) => pid === 4242,
+    };
+    const [row] = await inventoryRows(src, async () => "live");
+    expect(row).toMatchObject({ kind: "hermes", state: "live", channel: "connected", channel_since: joined.since, token_at_rest: "file", token_in_child_env: false });
+    expect(asked).toEqual(["/w/h1/.hermes"]);
+    // Positive control: the same row with the gateway pid gone is unknown.
+    const [gone] = await inventoryRows({ ...src, pidAlive: () => false }, async () => "live");
+    expect(gone?.channel).toBe("unknown");
+  });
+
+  test("the record is read from the relaunch's --hermes-home when the agent was started with one", () => {
+    expect(hermesHomeOf(hermesEntry("/w/h1", ["tmux", "new-session", "--", "bun", "cli.ts", "hermes", "--root", "/w/h1", "--hermes-home", "/elsewhere/hh", "--"]))).toBe("/elsewhere/hh");
+    expect(hermesHomeOf(hermesEntry("/w/h1"))).toBe("/w/h1/.hermes");
+  });
+
+  test("the live reader folds a real HERMES_HOME's files, from the last start, and a planted token is in no row", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "inv-hermes-01a2667b-"));
+    try {
+      const home = join(dir, ".hermes");
+      mkdirSync(join(home, "logs"), { recursive: true });
+      const planted = "tok-planted-01a2667b-inv-77c1";
+      const start = new Date(2026, 11, 11, 10, 0, 0);
+      writeFileSync(join(home, "gateway_state.json"), JSON.stringify({ pid: process.pid, kind: "hermes-gateway", gateway_state: "running" }));
+      writeFileSync(join(home, "gateway-starts.log"), `1700000000.5\n${start.getTime() / 1000}\n`);
+      writeFileSync(
+        join(home, "logs", "gateway.log"),
+        [
+          `2026-12-11 09:00:00,000 INFO ${HC}: joined runtime:rt-old`,
+          `2026-12-11 10:00:01,000 INFO ${HC}: connecting to wss://x.example.invalid/runtime/ws/websocket?token=${planted} (attempt 1)`,
+          `2026-12-11 10:00:02,000 INFO ${HC}: socket open`,
+          `2026-12-11 10:00:03,000 INFO ${HC}: joined runtime:rt-1`,
+          "",
+        ].join("\n"),
+      );
+      const record = readHermesChannelRecord(home, new Date(2026, 11, 11, 12, 0, 0));
+      expect(record).toMatchObject({ state: "joined", channel_pid: process.pid, since: new Date(2026, 11, 11, 10, 0, 3).toISOString() });
+      expect(JSON.stringify(record)).not.toContain(planted);
+      const src: InventorySource = {
+        records: [],
+        roster: [hermesEntry(dir)],
+        claudeJson: { projects: {}, userScope: [] },
+        sessionNaming: "cwd",
+        readFile: () => null,
+        hermesChannelRecord: (h) => readHermesChannelRecord(h),
+        pidAlive: () => true,
+      };
+      const rows = await inventoryRows(src, async () => "live");
+      expect(rows[0]?.channel).toBe("connected");
+      expect(JSON.stringify(rows)).not.toContain(planted);
+      // No gateway_state.json pid: nothing to vouch for.
+      rmSync(join(home, "gateway_state.json"));
+      expect(readHermesChannelRecord(home)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

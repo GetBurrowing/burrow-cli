@@ -57,6 +57,7 @@ import {
   type HermesDetachDocument,
 } from "../src/commands/hermes.ts";
 import { renderStampResult, type StampResult } from "../src/stamp_result.ts";
+import { DETACH_BASE_FIELDS, isDetachBase } from "../src/detach_document.ts";
 import { classify, parseProcesses, type TmuxDeps } from "../src/tmux.ts";
 import { liveRestoreDeps, runRestore, type RestoreDeps } from "../src/commands/restore.ts";
 import { parseRoster } from "../src/roster.ts";
@@ -2137,7 +2138,7 @@ describe("0.28.0: `burrow hermes --detach --json`", () => {
   /** makeDeps, with stdout captured and a TTY when asked (the attach a detached start must never make). */
   function detachDeps(overrides: Partial<HermesDeps> = {}, opts: { tty?: boolean; env?: Record<string, string> } = {}) {
     const out: string[] = [];
-    const deps = makeDeps({ stdout: (t) => void out.push(t), ...overrides }, opts.env ?? baseEnv());
+    const deps = makeDeps({ stdout: (t) => void out.push(t), sleep: async () => {}, ...overrides }, opts.env ?? baseEnv());
     const execs = deps.execs;
     deps.session = {
       ...deps.session,
@@ -2154,10 +2155,10 @@ describe("0.28.0: `burrow hermes --detach --json`", () => {
     return { deps, out, doc };
   }
 
-  /** A tmux whose session is live until it is killed. */
-  function liveUntilKilled(session: string) {
+  /** A tmux whose session is live until it is killed, and live again once created. */
+  function liveUntilKilled(session: string, initiallyAlive = true) {
     const ran: string[][] = [];
-    let alive = true;
+    let alive = initiallyAlive;
     const deps: TmuxDeps = {
       env: {},
       which: () => "/usr/bin/tmux",
@@ -2213,14 +2214,16 @@ describe("0.28.0: `burrow hermes --detach --json`", () => {
 
   test("the success document: exactly one JSON document, every field, no human step", async () => {
     makeManagedPython();
-    const { deps, out, doc } = detachDeps({ tmux: fakeTmux().deps });
+    const { deps, out, doc } = detachDeps({ tmux: liveUntilKilled(sessionName(), false).deps });
     expect(await runHermes(stampArgs(["--detach", "--json"]), deps)).toBe(0);
     expect(out[0]?.endsWith("}\n")).toBe(true);
     const d = doc();
-    expect(Object.keys(d).sort()).toEqual(["contract_version", "error", "human_steps", "outcome", "session", "stamp", "warnings"]);
+    expect(Object.keys(d).sort()).toEqual(["contract_version", "created", "error", "human_steps", "outcome", "session", "stamp", "state", "warnings"]);
     expect(d).toEqual({
       contract_version: 1,
       session: sessionName(),
+      state: "live",
+      created: true,
       outcome: "created",
       stamp: { verdict: "pass", changed: true },
       warnings: [],
@@ -2230,7 +2233,7 @@ describe("0.28.0: `burrow hermes --detach --json`", () => {
     // A re-run with the same inputs changes nothing and reuses the session.
     const again = detachDeps({ tmux: fakeTmux(`${sessionName()}\t100\tbash\n`, livePs).deps });
     expect(await runHermes(stampArgs(["--detach", "--json"]), again.deps)).toBe(0);
-    expect(again.doc()).toMatchObject({ outcome: "attached", stamp: { verdict: "pass", changed: false } });
+    expect(again.doc()).toMatchObject({ outcome: "attached", state: "live", created: false, stamp: { verdict: "pass", changed: false } });
   });
 
   test("--detach without --json prints nothing on stdout", async () => {
@@ -2265,7 +2268,7 @@ describe("0.28.0: `burrow hermes --detach --json`", () => {
     expect(kill).toBeGreaterThanOrEqual(0);
     expect(create).toBeGreaterThan(kill);
     expect(deps.execs).toEqual([]);
-    expect(doc()).toMatchObject({ outcome: "restarted", restarted: "token_changed", session: sessionName(), error: null });
+    expect(doc()).toMatchObject({ outcome: "restarted", restarted: "token_changed", session: sessionName(), state: "live", created: true, error: null });
   });
 
   test("an UNCHANGED token never restarts a live session", async () => {
@@ -2308,6 +2311,8 @@ describe("0.28.0: `burrow hermes --detach --json`", () => {
     const d = JSON.parse(out[0] ?? "") as HermesDetachDocument;
     expect(d.error?.code).toBe(code);
     expect(d.outcome).toBeNull();
+    expect(d).toMatchObject({ state: "none", created: false });
+    expect(isDetachBase(d)).toBe(true);
     for (const s of d.human_steps) expect("command" in s).toBe(false);
     expect(deps.execs).toEqual([]);
     if (tmux !== undefined) expect(tmux.ran.filter((a) => a[1] === "new-session")).toEqual([]);
@@ -2414,6 +2419,27 @@ describe("0.28.0: `burrow hermes --detach --json`", () => {
     expect(d.error).not.toBeNull();
     expect(d.human_steps.length).toBeGreaterThan(0);
     for (const s of d.human_steps) expect("command" in s).toBe(false);
+  });
+
+  test("DETACH BASE: a Hermes document carries every DetachBase field claude and codex carry (a Hermes doc without `state` fails here)", async () => {
+    makeManagedPython();
+    const { deps, doc } = detachDeps({ tmux: liveUntilKilled(sessionName(), false).deps });
+    expect(await runHermes(stampArgs(["--detach", "--json"]), deps)).toBe(0);
+    const d = doc();
+    for (const f of DETACH_BASE_FIELDS) expect(Object.keys(d)).toContain(f);
+    expect(isDetachBase(d)).toBe(true);
+    // The same check refuses a document missing `state` or `created`.
+    const { state: _s, ...noState } = d;
+    expect(isDetachBase(noState)).toBe(false);
+    const { created: _c, ...noCreated } = d;
+    expect(isDetachBase(noCreated)).toBe(false);
+  });
+
+  test("a session that never shows the gateway settles as not live and is reported so, not failed", async () => {
+    makeManagedPython();
+    const { deps, doc } = detachDeps({ tmux: fakeTmux().deps });
+    expect(await runHermes(stampArgs(["--detach", "--json"]), deps)).toBe(0);
+    expect(doc()).toMatchObject({ outcome: "created", created: true, state: "none", error: null });
   });
 
   test("appHumanSteps drops a command and keeps the rest", () => {
