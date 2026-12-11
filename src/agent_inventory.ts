@@ -325,6 +325,14 @@ export interface InventoryRow {
    * the plugin reads the token from its file.
    */
   token_in_child_env: boolean;
+  /**
+   * 0.28.0: where the token this agent STARTS FROM is sourced: the class of
+   * the ref it was stamped or recorded with. Equal to `token_at_rest` for
+   * every kind but Hermes, whose `token_at_rest` is `file` (the 0600 copy
+   * the plugin reads) while its source is the `keychain:` ref the app saved.
+   * A caller asking "is this agent's token in the keychain?" reads this.
+   */
+  token_source: TokenAtRest;
   /** Not emitted in the contract: what doctor names when it reports cross-wiring. */
   claims: WiringClaim[];
 }
@@ -376,25 +384,33 @@ export function tokenFields(
   tokenSaved: boolean,
   entry: EntryIdentity | null | undefined,
   own: { tokenRef: string | null } | null,
-): { token_at_rest: TokenAtRest; token_in_child_env: boolean } {
+): { token_at_rest: TokenAtRest; token_in_child_env: boolean; token_source: TokenAtRest } {
   switch (kind) {
-    case "hermes":
-      // The Hermes channel reads the sanctioned 0600 token file the stamp materialises.
-      return { token_at_rest: "file", token_in_child_env: false };
-    case "openclaw":
-      return { token_at_rest: atRestOf(own?.tokenRef), token_in_child_env: false };
+    case "hermes": {
+      // The Hermes channel reads the sanctioned 0600 token file the stamp
+      // materialises (at rest: file). The token is SOURCED from the ref the
+      // stamp recorded in the root's burrow.json, else the folder record's.
+      const own_ = atRestOf(own?.tokenRef);
+      return { token_at_rest: "file", token_in_child_env: false, token_source: own_ !== "none" ? own_ : recordAtRest(record, tokenSaved) };
+    }
+    case "openclaw": {
+      const t = atRestOf(own?.tokenRef);
+      return { token_at_rest: t, token_in_child_env: false, token_source: t };
+    }
     case "codex":
     case "deepseek": {
       const fromRecord = recordAtRest(record, tokenSaved);
-      return { token_at_rest: fromRecord === "none" && own !== null ? atRestOf(own.tokenRef) : fromRecord, token_in_child_env: true };
+      const t = fromRecord === "none" && own !== null ? atRestOf(own.tokenRef) : fromRecord;
+      return { token_at_rest: t, token_in_child_env: true, token_source: t };
     }
     default: {
       // Claude, or a folder never launched: its channel entry is what runs.
       if (entry !== null && entry !== undefined && entry.tokenAtRest !== undefined) {
         const t = entry.tokenAtRest;
-        return { token_at_rest: t, token_in_child_env: t === "inline" || t === "env" };
+        return { token_at_rest: t, token_in_child_env: t === "inline" || t === "env", token_source: t };
       }
-      return { token_at_rest: recordAtRest(record, tokenSaved), token_in_child_env: false };
+      const t = recordAtRest(record, tokenSaved);
+      return { token_at_rest: t, token_in_child_env: false, token_source: t };
     }
   }
 }

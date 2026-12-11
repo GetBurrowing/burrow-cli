@@ -322,6 +322,7 @@ describe("doctor: the agents check", () => {
       wiring,
       token_at_rest: "none" as const,
       token_in_child_env: false,
+      token_source: "none" as const,
       claims: [],
     });
     expect(agentsVerdict([row("match")], [], false).status).toBe("pass");
@@ -454,7 +455,7 @@ describe("status --json", () => {
     expect(Object.keys((parsed.agents as Record<string, unknown>[])[0] ?? {})).toEqual([...AGENT_FIELDS]);
     // 0.24.0 added the desktop contract's token METADATA, never a value field.
     const tokenNamed = [...STATUS_FIELDS, ...AGENT_FIELDS].filter((k) => /token/.test(k));
-    expect(tokenNamed).toEqual(["token_at_rest", "token_in_child_env"]);
+    expect(tokenNamed).toEqual(["token_at_rest", "token_in_child_env", "token_source"]);
     expect(scanTexts({ status: text }, agents().A.token)).toEqual([]);
   });
 });

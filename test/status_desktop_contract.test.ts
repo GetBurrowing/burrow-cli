@@ -33,7 +33,8 @@ describe("the status contract carries the desktop fields", () => {
   test("STATUS CONTRACT: field lists, in order, with the four 0.24.0 additions", () => {
     expect([...STATUS_FIELDS]).toEqual(["contract_version", "suite_version", "connection", "legacy_connection", "watchdog", "agents"]);
     expect([...CONNECTION_FIELDS]).toEqual(["dir", "suite_url", "runtime_id", "token_ref", "token_at_rest"]);
-    expect(AGENT_FIELDS.slice(-2)).toEqual(["token_at_rest", "token_in_child_env"]);
+    // 0.24.0's two, then 0.28.0's token_source, appended (additive).
+    expect(AGENT_FIELDS.slice(-3)).toEqual(["token_at_rest", "token_in_child_env", "token_source"]);
   });
 
   test("STATUS CONTRACT: a rendered document carries every new field, typed", async () => {
@@ -101,20 +102,31 @@ describe("token_at_rest and token_in_child_env, by kind", () => {
     const bareEntry = { runtimeId: "rt", channelUrl: null, toolsUrl: null };
     const ref = rec({ tokenRef: "keychain:RUNTIME_TOKEN.rt", keychainService: "s" });
     // Claude: its channel entry decides; the value in the entry's env reaches the channel child.
-    expect(tokenFields("claude", ref, false, literalEntry, null)).toEqual({ token_at_rest: "inline", token_in_child_env: true });
-    expect(tokenFields("claude", ref, false, envEntry, null)).toEqual({ token_at_rest: "env", token_in_child_env: true });
-    expect(tokenFields("claude", ref, false, bareEntry, null)).toEqual({ token_at_rest: "keychain", token_in_child_env: false });
-    expect(tokenFields(null, ref, false, undefined, null)).toEqual({ token_at_rest: "keychain", token_in_child_env: false });
+    expect(tokenFields("claude", ref, false, literalEntry, null)).toEqual({ token_at_rest: "inline", token_in_child_env: true, token_source: "inline" });
+    expect(tokenFields("claude", ref, false, envEntry, null)).toEqual({ token_at_rest: "env", token_in_child_env: true, token_source: "env" });
+    expect(tokenFields("claude", ref, false, bareEntry, null)).toEqual({ token_at_rest: "keychain", token_in_child_env: false, token_source: "keychain" });
+    expect(tokenFields(null, ref, false, undefined, null)).toEqual({ token_at_rest: "keychain", token_in_child_env: false, token_source: "keychain" });
     // A token saved beside the record wins over its ref, as it does at lookup.
-    expect(tokenFields(null, ref, true, undefined, null)).toEqual({ token_at_rest: "inline", token_in_child_env: false });
+    expect(tokenFields(null, ref, true, undefined, null)).toEqual({ token_at_rest: "inline", token_in_child_env: false, token_source: "inline" });
     expect(tokenFields(null, rec({ tokenEnv: "TOK" }), false, undefined, null).token_at_rest).toBe("env");
     expect(tokenFields(null, null, false, undefined, null).token_at_rest).toBe("none");
     // Codex and DeepSeek always hand the value to a child's env.
-    expect(tokenFields("codex", rec(), true, undefined, null)).toEqual({ token_at_rest: "inline", token_in_child_env: true });
-    expect(tokenFields("deepseek", null, false, undefined, { tokenRef: "file:/t" })).toEqual({ token_at_rest: "file", token_in_child_env: true });
+    expect(tokenFields("codex", rec(), true, undefined, null)).toEqual({ token_at_rest: "inline", token_in_child_env: true, token_source: "inline" });
+    expect(tokenFields("deepseek", null, false, undefined, { tokenRef: "file:/t" })).toEqual({ token_at_rest: "file", token_in_child_env: true, token_source: "file" });
     // Stamped kinds.
-    expect(tokenFields("hermes", null, false, undefined, { tokenRef: "keychain:x" })).toEqual({ token_at_rest: "file", token_in_child_env: false });
-    expect(tokenFields("openclaw", null, false, undefined, { tokenRef: "keychain:x" })).toEqual({ token_at_rest: "keychain", token_in_child_env: false });
+    // Hermes (0.28.0): at rest a FILE (the 0600 copy the plugin reads), SOURCED from the keychain ref it was stamped with.
+    expect(tokenFields("hermes", null, false, undefined, { tokenRef: "keychain:x" })).toEqual({ token_at_rest: "file", token_in_child_env: false, token_source: "keychain" });
+    expect(tokenFields("openclaw", null, false, undefined, { tokenRef: "keychain:x" })).toEqual({ token_at_rest: "keychain", token_in_child_env: false, token_source: "keychain" });
+  });
+
+  test("HERMES TOKEN SOURCE: a keychain-stamped Hermes agent reads token_source keychain while token_at_rest stays file", () => {
+    const ref = rec({ tokenRef: "keychain:RUNTIME_TOKEN.rt", keychainService: "s" });
+    // The root's burrow.json ref first; the folder record's when the root names none.
+    expect(tokenFields("hermes", null, false, undefined, { tokenRef: "keychain:RUNTIME_TOKEN.rt" }).token_source).toBe("keychain");
+    expect(tokenFields("hermes", ref, false, undefined, null)).toEqual({ token_at_rest: "file", token_in_child_env: false, token_source: "keychain" });
+    expect(tokenFields("hermes", ref, false, undefined, { tokenRef: null }).token_source).toBe("keychain");
+    expect(tokenFields("hermes", null, false, undefined, { tokenRef: "file:/t" }).token_source).toBe("file");
+    expect(tokenFields("hermes", null, false, undefined, null).token_source).toBe("none");
   });
 
   test("parseClaudeJson keeps the entry token's SHAPE and never its value", () => {

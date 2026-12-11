@@ -53,6 +53,12 @@ with no terminal.** A new capability, so a minor bump.
   that. No wrapper process, and nothing is written: `status` stays read-only.
   Hermes rows keep `token_at_rest: file` (a keychain ref is materialised into
   the 0600 token file) and `token_in_child_env: false`.
+- **`token_source` on every `status --json` agent row** (additive): where
+  the token the agent starts from is sourced, with `token_at_rest`'s values.
+  It equals `token_at_rest` for every kind but Hermes, whose copy at rest is
+  the 0600 `file` the plugin reads while its source is the `keychain:` ref the
+  app saved. The desktop app reads it to recognise its own Hermes agent after
+  a relaunch instead of asking for the token again.
 - **`burrow harness --json --for-app`** reports the hermes row's install as
   `mode: "app"` and drops its "set up from Terminal" note; OpenClaw and
   DeepSeek are unchanged, as is every row without the flag. The hermes row
