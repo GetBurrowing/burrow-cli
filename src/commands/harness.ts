@@ -2,7 +2,7 @@
  * `burrow harness` — which agent harnesses this machine has, whether each is
  * logged in, and how to install one. A machine verb: the Mac app reads it.
  *
- *   burrow harness --json [--root DIR]
+ *   burrow harness --json [--root DIR] [--for-app]
  *   burrow harness install claude --yes [--json]
  *   burrow harness install codex|openclaw|hermes|deepseek [--json]   (human step)
  *
@@ -43,7 +43,12 @@ export const HARNESS_CONTRACT_VERSION = 1 as const;
 export const HARNESS_KINDS = ["claude", "codex", "openclaw", "hermes", "deepseek"] as const;
 export type HarnessKind = (typeof HARNESS_KINDS)[number];
 
-export type InstallMode = "auto" | "command" | "link";
+/**
+ * `app` (0.28.0, only under `--for-app`): the desktop app sets this harness
+ * up itself, through a machine verb (`burrow hermes --detach --json`), so no
+ * person types a command. `command` is then unchanged and informational.
+ */
+export type InstallMode = "auto" | "command" | "link" | "app";
 
 export interface InstallInfo {
   mode: InstallMode;
@@ -70,7 +75,20 @@ export interface HarnessRow {
   suite_ready: boolean;
   install: InstallInfo;
   notes: string[];
+  /**
+   * 0.28.0, additive, hermes row only: whether `burrow hermes
+   * --install-hermes` can install Hermes on this machine. The upstream
+   * installer (pinned at HERMES_AGENT_REF) stops unless `git` and `curl` are
+   * on PATH, and runs under `bash`; it fetches uv and Python itself. Read on
+   * the caller's PATH, like `found`.
+   */
+  hermes_installable?: boolean;
+  /** 0.28.0, additive, hermes row only: the prerequisites missing from that PATH, by name (empty when installable). */
+  hermes_missing_prerequisites?: string[];
 }
+
+/** What the pinned upstream Hermes installer needs on PATH (it checks git and curl; it is a bash script). */
+export const HERMES_INSTALL_PREREQUISITES = ["bash", "git", "curl"] as const;
 
 export interface HarnessDocument {
   contract_version: typeof HARNESS_CONTRACT_VERSION;
@@ -149,7 +167,7 @@ export function offPathCandidates(kind: HarnessKind, home: string): string[] {
  * OpenClaw, Hermes and DeepSeek are installed BY their `burrow` verb, which
  * pins and isolates them per agent root — that verb is the command.
  */
-export function installInfo(kind: HarnessKind, platform: string): InstallInfo {
+export function installInfo(kind: HarnessKind, platform: string, forApp = false): InstallInfo {
   switch (kind) {
     case "claude": {
       const plan = claudeInstallPlan({ platform });
@@ -162,7 +180,8 @@ export function installInfo(kind: HarnessKind, platform: string): InstallInfo {
     case "openclaw":
       return { mode: "command", command: `${CLI_NAME} openclaw --root DIR`, url: "https://www.npmjs.com/package/openclaw" };
     case "hermes":
-      return { mode: "command", command: `${CLI_NAME} hermes --root DIR`, url: "https://github.com/NousResearch/hermes-agent" };
+      // --for-app: the app drives `burrow hermes --detach --json` itself.
+      return { mode: forApp ? "app" : "command", command: `${CLI_NAME} hermes --root DIR`, url: "https://github.com/NousResearch/hermes-agent" };
     case "deepseek":
       return { mode: "command", command: `${CLI_NAME} deepseek`, url: "https://www.npmjs.com/package/@deepseek-ai/dsh" };
   }
@@ -201,12 +220,14 @@ export function parseHarnessArgs(args: string[]): {
   root?: string;
   install?: string;
   yes: boolean;
+  forApp: boolean;
   error?: string;
 } {
-  const out: { json: boolean; root?: string; install?: string; yes: boolean; error?: string } = { json: false, yes: false };
+  const out: { json: boolean; root?: string; install?: string; yes: boolean; forApp: boolean; error?: string } = { json: false, yes: false, forApp: false };
   for (let i = 0; i < args.length; i++) {
     const a = args[i] as string;
     if (a === "--json") out.json = true;
+    else if (a === "--for-app") out.forApp = true;
     else if (a === "--yes" || a === "-y") out.yes = true;
     else if (a === "--root") {
       const v = args[++i];
@@ -222,10 +243,10 @@ export function parseHarnessArgs(args: string[]): {
 }
 
 /** One row. Probes run with the allowlisted env (no Burrow credential). */
-export async function harnessRow(deps: HarnessDeps, kind: HarnessKind, root: string): Promise<HarnessRow> {
+export async function harnessRow(deps: HarnessDeps, kind: HarnessKind, root: string, forApp = false): Promise<HarnessRow> {
   const home = deps.env.HOME ?? "";
   const bin = BINARY[kind];
-  const install = installInfo(kind, deps.platform);
+  const install = installInfo(kind, deps.platform, forApp);
   const notes: string[] = [];
   let path = whichOn(bin, deps.env.PATH, deps.isExecutable);
   const found = path !== null;
@@ -269,10 +290,12 @@ export async function harnessRow(deps: HarnessDeps, kind: HarnessKind, root: str
       }
     }
   }
-  if (kind === "openclaw" || kind === "hermes" || kind === "deepseek") {
+  // A harness the app sets up itself (install.mode "app") gets no Terminal note.
+  if ((kind === "openclaw" || kind === "hermes" || kind === "deepseek") && install.mode !== "app") {
     notes.push(`set up from Terminal with \`${install.command}\``);
   }
   const needsLogin = kind === "claude" || kind === "codex";
+  const missing = kind === "hermes" ? HERMES_INSTALL_PREREQUISITES.filter((t) => whichOn(t, deps.env.PATH, deps.isExecutable) === null) : [];
   return {
     kind,
     found,
@@ -284,12 +307,13 @@ export async function harnessRow(deps: HarnessDeps, kind: HarnessKind, root: str
     suite_ready: found && (!needsLogin || loggedIn === true),
     install,
     notes,
+    ...(kind === "hermes" ? { hermes_installable: missing.length === 0, hermes_missing_prerequisites: missing } : {}),
   };
 }
 
-export async function harnessDocument(deps: HarnessDeps, root: string): Promise<HarnessDocument> {
+export async function harnessDocument(deps: HarnessDeps, root: string, forApp = false): Promise<HarnessDocument> {
   const harnesses: HarnessRow[] = [];
-  for (const kind of HARNESS_KINDS) harnesses.push(await harnessRow(deps, kind, root));
+  for (const kind of HARNESS_KINDS) harnesses.push(await harnessRow(deps, kind, root, forApp));
   return { contract_version: HARNESS_CONTRACT_VERSION, harnesses };
 }
 
@@ -382,7 +406,7 @@ export async function runHarness(args: string[], deps: HarnessDeps): Promise<num
     }
     return code;
   }
-  const doc = await harnessDocument(deps, root);
+  const doc = await harnessDocument(deps, root, opts.forApp);
   if (opts.json) {
     deps.stdout(`${JSON.stringify(doc, null, 2)}\n`);
     return 0;

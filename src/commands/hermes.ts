@@ -97,6 +97,7 @@ import {
   type StampIO,
   type ValidationCheck,
   type ValidationVerdict,
+  type Verdict,
 } from "../stamp_result.ts";
 import {
   parseTokenRef,
@@ -106,7 +107,7 @@ import {
   type StdinState,
   type TokenRef,
 } from "../token_ref.ts";
-import { derivedCandidates, liveTmuxDeps, sessionLiveness, type TmuxDeps } from "../tmux.ts";
+import { derivedCandidates, liveTmuxDeps, resolveLaunchSession, sessionLiveness, type TmuxDeps } from "../tmux.ts";
 import { httpsCloneUrl } from "../repo_source.ts";
 import { classifyPullFailure, noGitPrompt, pullRemedyLines } from "./init.ts";
 import { loadRoster, recordLaunch, recordLaunchTerminal, liveRestoreDeps, type RestoreDeps } from "./restore.ts";
@@ -213,6 +214,12 @@ export const HERMES_AGENT_COMM = "hermes";
 
 /** The .env variable the optional model key is stored under, named by `model.key_env`. */
 export const MODEL_KEY_ENV = "CUSTOM_MODEL_API_KEY";
+/**
+ * The detach document's warning code for a model key written to
+ * `$HERMES_HOME/.env`, where Hermes's children can read it (an upstream
+ * defect). Stable: the desktop app discloses it by this code.
+ */
+export const MODEL_KEY_IN_ENV_WARNING = "model_key_in_env";
 
 /**
  * The gateway platform key burrow-channel-hermes registers (`PLATFORM_NAME`,
@@ -320,6 +327,15 @@ export interface HermesOptions {
    * flag reaches the gateway.
    */
   remoteTerminal?: boolean;
+  /**
+   * `--detach` (0.28.0): stamp, then ensure the `burrow-<name>` session and
+   * exit WITHOUT attaching, even from a terminal. For a caller with no
+   * terminal (the desktop app). Refused with `--no-session`,
+   * `--gateway-only` and `--stamp-only`.
+   */
+  detach: boolean;
+  /** `--detach --json` (0.28.0): ONE {@link HermesDetachDocument} on stdout. Refused without `--detach`. */
+  json: boolean;
   /** Everything after `--`, handed to `hermes gateway run`. */
   rest: string[];
   /** Our own arguments as given, minus `--stamp-only`: the session command. */
@@ -344,8 +360,13 @@ const VALUE_FLAGS: Record<string, keyof HermesOptions> = {
   "--hermes-home": "hermesHome",
 };
 
-const BOOL_FLAGS: Record<string, "installHermes" | "fullToolset" | "stampOnly" | "noSession" | "gatewayOnly" | "remoteTerminal" | "noRemoteTerminal"> = {
+const BOOL_FLAGS: Record<
+  string,
+  "installHermes" | "fullToolset" | "stampOnly" | "noSession" | "gatewayOnly" | "remoteTerminal" | "noRemoteTerminal" | "detach" | "json"
+> = {
   "--install-hermes": "installHermes",
+  "--detach": "detach",
+  "--json": "json",
   "--remote-terminal": "remoteTerminal",
   "--no-remote-terminal": "noRemoteTerminal",
   "--full-toolset": "fullToolset",
@@ -354,13 +375,31 @@ const BOOL_FLAGS: Record<string, "installHermes" | "fullToolset" | "stampOnly" |
   "--gateway-only": "gatewayOnly",
 };
 
-/** True when `--stamp-only` appears before any `--`. Decided before parsing, so a refusal still emits JSON. */
-export function wantsStampOnly(args: string[]): boolean {
+/** True when `flag` appears before any `--`. */
+function hasFlag(args: string[], flag: string): boolean {
   for (const a of args) {
     if (a === "--") return false;
-    if (a === "--stamp-only") return true;
+    if (a === flag) return true;
   }
   return false;
+}
+
+/** True when `--stamp-only` appears before any `--`. Decided before parsing, so a refusal still emits JSON. */
+export function wantsStampOnly(args: string[]): boolean {
+  return hasFlag(args, "--stamp-only");
+}
+
+/**
+ * True when `--detach` appears before any `--` (and `--stamp-only` does not).
+ * Decided before parsing, so a refused flag still yields the detach document.
+ */
+export function wantsDetach(args: string[]): boolean {
+  return !wantsStampOnly(args) && hasFlag(args, "--detach");
+}
+
+/** `--detach --json`: the caller reads ONE document on stdout. Decided before parsing, like {@link wantsDetach}. */
+export function wantsDetachJson(args: string[]): boolean {
+  return wantsDetach(args) && hasFlag(args, "--json");
 }
 
 /**
@@ -371,7 +410,17 @@ export function wantsStampOnly(args: string[]): boolean {
 export function parseHermesOptions(args: string[], cwd: string = process.cwd()): HermesOptions {
   const { tokenRef, keychainService, rest } = takeTokenRefFlags(args);
   const raw: Record<string, string> = {};
-  const bools = { installHermes: false, fullToolset: false, stampOnly: false, noSession: false, gatewayOnly: false, remoteTerminal: false, noRemoteTerminal: false };
+  const bools = {
+    installHermes: false,
+    fullToolset: false,
+    stampOnly: false,
+    noSession: false,
+    gatewayOnly: false,
+    remoteTerminal: false,
+    noRemoteTerminal: false,
+    detach: false,
+    json: false,
+  };
   let gatewayArgs: string[] = [];
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i] ?? "";
@@ -403,6 +452,11 @@ export function parseHermesOptions(args: string[], cwd: string = process.cwd()):
   if (bools.remoteTerminal && bools.noRemoteTerminal) {
     throw refused("flag_conflict", "--remote-terminal and --no-remote-terminal cannot be used together");
   }
+  if (bools.json && !bools.detach) throw refused("flag_conflict", "--json needs --detach (--stamp-only prints its own document)");
+  if (bools.detach) {
+    const clash = bools.noSession ? "--no-session" : bools.gatewayOnly ? "--gateway-only" : bools.stampOnly ? "--stamp-only" : null;
+    if (clash !== null) throw refused("flag_conflict", `--detach starts a persistent session; it cannot be combined with ${clash}`);
+  }
   const { remoteTerminal: terminalOn, noRemoteTerminal: terminalOff, ...flags } = bools;
   const remoteTerminal = terminalOn ? true : terminalOff ? false : undefined;
   const rootArg = raw["--root"];
@@ -422,7 +476,8 @@ export function parseHermesOptions(args: string[], cwd: string = process.cwd()):
       sessionArgs.push(...args.slice(i));
       break;
     }
-    if (args[i] !== "--stamp-only") sessionArgs.push(args[i] ?? "");
+    // The session command a person re-runs: never the machine-only flags.
+    if (args[i] !== "--stamp-only" && args[i] !== "--detach" && args[i] !== "--json") sessionArgs.push(args[i] ?? "");
   }
 
   return {
@@ -794,6 +849,8 @@ export interface HermesDeps {
   restore?: RestoreDeps;
   /** How to invoke this CLI again. */
   self?: string[];
+  /** `--detach --json`: where the ONE document goes. Absent: process.stdout. */
+  stdout?(text: string): void;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -818,6 +875,8 @@ interface WriterState {
   renames: HermesRename[];
   renameActions: StampAction[];
   warnings: string[];
+  /** Each warning's stable code, by its message: the detach document reports `{code, message}`. */
+  warningCodes: Map<string, string>;
   secrets: string[];
 }
 
@@ -955,7 +1014,13 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     renames: [],
     renameActions: [],
     warnings: [],
+    warningCodes: new Map(),
     secrets: [],
+  };
+  /** One warning, with the stable code the detach document carries for it. */
+  const warn = (code: string, message: string): void => {
+    state.warnings.push(message);
+    state.warningCodes.set(message, code);
   };
   const opts = (): HermesOptions => {
     if (ctx.opts === null) throw new Error("hermes writer used before its options were parsed");
@@ -1006,7 +1071,7 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
       throw fail("hermes_install_failed", `the upstream Hermes installer exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`);
     }
     state.installedNow = true;
-    state.warnings.push(`the upstream Hermes installer wrote outside HERMES_HOME: ${OUTSIDE_HOME_WRITES}`);
+    warn("installer_wrote_outside_home", `the upstream Hermes installer wrote outside HERMES_HOME: ${OUTSIDE_HOME_WRITES}`);
   }
 
   async function gitHead(): Promise<string | null> {
@@ -1309,7 +1374,8 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
       const toolsets = lookupKey(config, movingToolsets !== undefined ? movingToolsets.oldName : TOOLSET_KEY);
       actions.push(planned("config_set", TOOLSET_KEY, toolsetOutcome(toolsets, o.fullToolset, absent)));
       if (isOperatorToolset(toolsets)) {
-        state.warnings.push(
+        warn(
+          "operator_value_kept",
           `${TOOLSET_KEY} holds an operator-set value; left unchanged (the stamp's own default is ${JSON.stringify(HEADLESS_TOOLSET)}, and it never overwrites another value)`,
         );
       }
@@ -1319,7 +1385,7 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
         const unset = current === undefined || current === null;
         actions.push(planned("config_set", key, unset ? absent : "unchanged"));
         if (!unset && !sameConfigValue(current, value)) {
-          state.warnings.push(key + " holds an operator-set value; left unchanged (the unattended default is " + value + ")");
+          warn("operator_value_kept", key + " holds an operator-set value; left unchanged (the unattended default is " + value + ")");
         }
       }
 
@@ -1507,7 +1573,8 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
         `the Hermes channel plugin reads it from that file and has no keychain resolver yet\n`,
     );
     if (inputs.tokenRef.kind === "keychain") {
-      state.warnings.push(
+      warn(
+        "token_materialised_to_file",
         `keychain ref ${inputs.tokenRef.raw} was materialised into ${tokenPath} (0600): burrow-channel-hermes has no keychain resolver (follow-up)`,
       );
     }
@@ -1569,7 +1636,8 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
         renameSync(tmp, envPath);
         envKey.applied = true;
       }
-      state.warnings.push(
+      warn(
+        MODEL_KEY_IN_ENV_WARNING,
         `the model API key is stored in ${join(home, ".env")} as ${MODEL_KEY_ENV}; Hermes copies .env into os.environ ` +
           `every turn and children it spawns without a scrub inherit it (upstream defect)`,
       );
@@ -1683,7 +1751,12 @@ export function oldNamesIn(opts: Pick<HermesOptions, "root" | "hermesHome">): st
  * cannot be determined (tmux not on PATH, or a probe that failed): see
  * tmux.ts sessionLiveness.
  */
-async function attachWithoutStamp(opts: HermesOptions, deps: HermesDeps, names: string[]): Promise<number | null> {
+async function attachWithoutStamp(
+  opts: HermesOptions,
+  deps: HermesDeps,
+  names: string[],
+  report: (d: Partial<HermesDetachDocument>) => void = () => {},
+): Promise<number | null> {
   const session = sessionNameForAgent(agentNameForRoot(opts.root));
   const sessionEnv = harnessChildEnv(deps.env, { HERMES_HOME: opts.hermesHome, TMUX: deps.env.TMUX });
   // UNKNOWN IS LIVE (0.12.2). With tmux off PATH, or a probe that failed,
@@ -1696,6 +1769,7 @@ async function attachWithoutStamp(opts: HermesOptions, deps: HermesDeps, names: 
         `cannot be told here: ${live.reason}. Refusing to rename them under an agent that may be running; nothing was written and nothing was started.\n` +
         `${CLI_NAME}: if the agent is stopped, start it in this terminal with --no-session (which renames them), or make tmux reachable and run this again.\n`,
     );
+    report({ error: { code: "rename_refused", message: `whether ${session} is running cannot be told here (${live.reason}); nothing was renamed or started` } });
     return RENAME_REFUSED_EXIT;
   }
   if (live.state !== "live") return null;
@@ -1710,8 +1784,10 @@ async function attachWithoutStamp(opts: HermesOptions, deps: HermesDeps, names: 
     // the stamp this run skipped, so stop rather than start unstamped.
     beforeCreate: () => {
       deps.stderr(`${CLI_NAME}: ${session} stopped while attaching; run this again to stamp and start it\n`);
+      report({ error: { code: "session_stopped", message: `${session} stopped while it was being reused; start it again` } });
       return EXIT_REFUSED;
     },
+    onAttached: (name) => report({ session: name, outcome: "attached" }),
   });
 }
 
@@ -1767,23 +1843,138 @@ export async function stampHermes(args: string[], deps: HermesDeps, io: StampIO)
   return { ...out, writer };
 }
 
+/* ------------------------------------------------------------------------- */
+/* --detach --json: the desktop app's contract (0.28.0)                       */
+/* ------------------------------------------------------------------------- */
+
+/** What a detached start did with the `burrow-<name>` session. */
+export type DetachOutcome = "created" | "attached" | "restarted";
+
+/** One stamp warning, with a stable code the app can key its copy on. */
+export interface DetachWarning {
+  code: string;
+  message: string;
+}
+
+/**
+ * The `burrow hermes --detach --json` document. Additive-only, like every
+ * machine contract here; `contract_version` is 1.
+ *
+ * - `outcome`: `created` (no live session, one was started), `attached` (a
+ *   live session was left running), `restarted` (a live session was killed
+ *   and started again because the runtime token it read changed; `restarted`
+ *   then says why). Null when the run stopped before the session step.
+ * - `stamp`: the stamp's validation verdict and whether it changed the disk.
+ *   Null when the stamp never ran (a refused flag, no tmux, or a reuse of a
+ *   live session whose root still holds earlier names).
+ * - `warnings`: each `{code, message}`; `model_key_in_env` is the one the app
+ *   must disclose. Unknown codes are to be shown by message.
+ * - `error`: every stamp refusal and failure code, as `--stamp-only` reports
+ *   it, except `harness_absent`, which is `hermes_not_found` here (the code a
+ *   bad `--hermes` already used). Plus `tmux_missing`, `rename_refused`,
+ *   `session_stopped` and `session_create_failed`.
+ * - `human_steps`: never a terminal command. The app shows its own remedy for
+ *   each error code, so a step here carries `kind` and `text` (and `url` when
+ *   there is one) and NEVER `command`; a successful start carries none.
+ */
+export interface HermesDetachDocument {
+  contract_version: 1;
+  session: string | null;
+  outcome: DetachOutcome | null;
+  stamp: { verdict: Verdict; changed: boolean } | null;
+  warnings: DetachWarning[];
+  error: { code: string; message: string } | null;
+  human_steps: HumanStep[];
+  /** Present only when a live session was restarted, and why. */
+  restarted?: "token_changed";
+}
+
+/** Error codes the detach document renames from the stamp's, and to what. */
+export const DETACH_ERROR_CODES: Readonly<Record<string, string>> = { harness_absent: "hermes_not_found" };
+
+/** `--detach` with no tmux: there is no session to leave behind (claude.ts's code). */
+export const DETACH_NO_TMUX_EXIT = 1;
+
+export function emptyDetachDocument(): HermesDetachDocument {
+  return { contract_version: 1, session: null, outcome: null, stamp: null, warnings: [], error: null, human_steps: [] };
+}
+
+/** Human steps for the app: the same steps, with no command a person would type in a terminal. */
+export function appHumanSteps(steps: readonly HumanStep[]): HumanStep[] {
+  return steps.map(({ command: _command, ...rest }) => rest);
+}
+
+/** The stable code of one stamp warning. */
+export function warningCode(message: string, codes: ReadonlyMap<string, string>): string {
+  const known = codes.get(message);
+  if (known !== undefined) return known;
+  if (message.startsWith("config shape unverified")) return "harness_version_unverified";
+  return "warning";
+}
+
+/**
+ * Whether this stamp rewrote the sanctioned token file: MEASURED by the
+ * fingerprint of the file before and after the installer (channelFingerprints),
+ * never by reading the token. A live gateway read the old token at start, so a
+ * detached start then restarts it.
+ */
+export function tokenFileChanged(state: Pick<WriterState, "channelActions">): boolean {
+  const a = state.channelActions.get("sanctioned_token_file");
+  return a !== undefined && a.applied && a.outcome !== "unchanged";
+}
+
 export async function runHermes(args: string[], deps: HermesDeps): Promise<number> {
   if (wantsStampOnly(args)) {
     const { writer, build, stampDeps } = stampParts(args, deps);
     return await stampCommand(writer, build, stampDeps);
   }
+  if (!wantsDetach(args)) return await runHermesInner(args, deps, () => {});
 
+  let doc = emptyDetachDocument();
+  // DETACHED MEANS NEVER ATTACH. With a TTY, runInSession would exec `tmux
+  // attach` after creating the session; told there is no terminal, it
+  // creates (or finds) the session and returns. Overridden here, once, for
+  // every path below, so no branch can fall through to an attach.
+  const detached: HermesDeps = { ...deps, session: { ...deps.session, isTTY: () => false } };
+  const code = await runHermesInner(args, detached, (d) => {
+    doc = { ...doc, ...d };
+  });
+  if (doc.error !== null) doc = { ...doc, error: { ...doc.error, code: DETACH_ERROR_CODES[doc.error.code] ?? doc.error.code } };
+  doc = { ...doc, human_steps: appHumanSteps(doc.human_steps) };
+  if (wantsDetachJson(args)) {
+    const text = `${JSON.stringify(doc, null, 2)}\n`;
+    if (deps.stdout !== undefined) deps.stdout(text);
+    else process.stdout.write(text);
+  }
+  return code;
+}
+
+async function runHermesInner(args: string[], deps: HermesDeps, report: (d: Partial<HermesDetachDocument>) => void): Promise<number> {
   let opts: HermesOptions;
   try {
     opts = parseHermesOptions(args);
   } catch (e) {
     if (e instanceof StampFailure) {
       deps.stderr(`${CLI_NAME}: ${e.message}\n`);
+      report({ error: { code: e.code, message: e.message }, human_steps: e.humanSteps });
       return e.exitCode;
     }
     throw e;
   }
   if (opts.gatewayOnly) return await runGateway(opts, deps);
+
+  const session = sessionNameForAgent(agentNameForRoot(opts.root));
+  // TMUX is not on the child allowlist, but the nesting decision reads it:
+  // without it a run from inside tmux would nest an attach instead of switching.
+  const sessionEnv = harnessChildEnv(deps.env, { HERMES_HOME: opts.hermesHome, TMUX: deps.env.TMUX });
+  // Detached with no tmux, runInSession would run the gateway in the
+  // foreground: refuse before anything is written instead.
+  if (opts.detach && (deps.tmux ?? liveTmuxDeps(sessionEnv)).which("tmux") === null) {
+    const message = "--detach needs tmux, which is not on PATH";
+    deps.stderr(`${CLI_NAME} hermes: ${message}\n`);
+    report({ error: { code: "tmux_missing", message } });
+    return DETACH_NO_TMUX_EXIT;
+  }
 
   // NEVER RENAME UNDER A RUNNING AGENT (0.10.3, 0.12.0). The stamp below
   // renames a pre-0.10.2 root's `suite` files and a pre-0.12.0 home's Hermes
@@ -1793,12 +1984,17 @@ export async function runHermes(args: string[], deps: HermesDeps): Promise<numbe
   if (!opts.noSession) {
     const names = oldNamesIn(opts);
     if (names.length > 0) {
-      const attach = await attachWithoutStamp(opts, deps, names);
+      const attach = await attachWithoutStamp(opts, deps, names, report);
       if (attach !== null) return attach;
     }
   }
 
   const { exitCode, writer, result } = await stampHermes(args, deps, { stdout: () => {}, stderr: deps.stderr });
+  report({
+    stamp: { verdict: result.validation.verdict, changed: result.changed },
+    warnings: result.warnings.map((message) => ({ code: warningCode(message, writer.state.warningCodes), message })),
+    ...(result.error === null ? {} : { error: result.error, human_steps: result.human_steps }),
+  });
   // A name beside its new one is the rename refusal every adapter shares (claude.ts); --stamp-only keeps the contract's 2.
   if (result.error?.code === LEGACY_CONFLICT_CODE) return RENAME_REFUSED_EXIT;
   if (exitCode !== 0) return exitCode;
@@ -1811,20 +2007,36 @@ export async function runHermes(args: string[], deps: HermesDeps): Promise<numbe
     return await deps.session.exec(argv, { cwd: opts.root, env: gatewayEnv(deps, opts) });
   }
 
-  const session = sessionNameForAgent(agentNameForRoot(opts.root));
   const relaunch = relaunchArgv(deps.self ?? selfArgv(deps.env as NodeJS.ProcessEnv), opts, bin);
   const home = deps.env.HOME ?? "";
   recordHostFolder(opts, deps, session);
   // A launch that attaches to the running session records nothing new, but the
   // roster entry must still say what this launch asked for (restore and watch read it).
   if (deps.restore) recordLaunchTerminal(deps.restore, home, session, opts.remoteTerminal);
-  // TMUX is not on the child allowlist, but the nesting decision reads it:
-  // without it a run from inside tmux would nest an attach instead of switching.
-  const sessionEnv = harnessChildEnv(deps.env, { HERMES_HOME: opts.hermesHome, TMUX: deps.env.TMUX });
-  return await runInSession(session, relaunch, opts.root, sessionEnv, createStore(), deps.session, {
+  const tmux = deps.tmux ?? liveTmuxDeps(sessionEnv);
+
+  // A CHANGED TOKEN RESTARTS a live session on a detached start (as claude's
+  // `restarted: token_changed`): the gateway read the token file once, at
+  // start, so reusing it would keep the old token. Measured from the file's
+  // fingerprint, never its value.
+  let restarting = false;
+  if (opts.detach && tokenFileChanged(writer.state)) {
+    const found = await resolveLaunchSession(derivedCandidates(session), tmux, HERMES_AGENT_COMM);
+    if (found.state === "live") {
+      deps.stderr(`${CLI_NAME}: restarting ${found.session}: the runtime token it started with is not the token saved now\n`);
+      await tmux.run(["tmux", "kill-session", "-t", found.session]);
+      restarting = true;
+      report({ restarted: "token_changed" });
+    }
+  }
+
+  let reached = false;
+  const code = await runInSession(session, relaunch, opts.root, sessionEnv, createStore(), deps.session, {
     agentName: HERMES_AGENT_COMM,
     tmux: deps.tmux,
     onCreated: (createArgv) => {
+      reached = true;
+      report({ session, outcome: restarting ? "restarted" : "created" });
       if (deps.restore) {
         recordLaunch(deps.restore, home, {
           session,
@@ -1836,8 +2048,14 @@ export async function runHermes(args: string[], deps: HermesDeps): Promise<numbe
         });
       }
     },
+    onAttached: (name) => {
+      reached = true;
+      report({ session: name, outcome: "attached" });
+    },
     wasRecorded: () => deps.restore !== undefined && loadRoster(deps.restore, home).some((e) => e.session === session),
   });
+  if (!reached && code !== 0) report({ session, error: { code: "session_create_failed", message: `tmux could not create ${session}` } });
+  return code;
 }
 
 export function liveHermesDeps(): HermesDeps {

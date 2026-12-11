@@ -51,7 +51,10 @@ import {
   runHermes,
   stampHermes,
   tokenFilePath,
+  appHumanSteps,
+  MODEL_KEY_IN_ENV_WARNING,
   type HermesDeps,
+  type HermesDetachDocument,
 } from "../src/commands/hermes.ts";
 import { renderStampResult, type StampResult } from "../src/stamp_result.ts";
 import { classify, parseProcesses, type TmuxDeps } from "../src/tmux.ts";
@@ -2120,5 +2123,300 @@ describe("--remote-terminal: the owner can open burrow-<name> from the web", () 
     expect(await runHermes(stampArgs(), makeDeps({ tmux: t2.deps, restore: rosterDeps(written, t2.deps) }, env))).toBe(0);
     expect(entry()?.remoteTerminal).toBeUndefined();
     expect(entry()?.command).not.toContain("--remote-terminal");
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* 0.28.0: --detach --json, the desktop app's contract                        */
+/* ------------------------------------------------------------------------- */
+
+describe("0.28.0: `burrow hermes --detach --json`", () => {
+  const sessionName = (): string => `burrow-${agentNameForRoot(root)}`;
+  const livePs = "  100     1 bash    bash\n  102   100 hermes  /v/bin/python /v/bin/hermes gateway run\n";
+
+  /** makeDeps, with stdout captured and a TTY when asked (the attach a detached start must never make). */
+  function detachDeps(overrides: Partial<HermesDeps> = {}, opts: { tty?: boolean; env?: Record<string, string> } = {}) {
+    const out: string[] = [];
+    const deps = makeDeps({ stdout: (t) => void out.push(t), ...overrides }, opts.env ?? baseEnv());
+    const execs = deps.execs;
+    deps.session = {
+      ...deps.session,
+      isTTY: () => opts.tty === true,
+      exec: async (argv, o) => {
+        execs.push({ argv, env: o.env });
+        return 0;
+      },
+    };
+    const doc = (): HermesDetachDocument => {
+      expect(out).toHaveLength(1);
+      return JSON.parse(out[0] ?? "") as HermesDetachDocument;
+    };
+    return { deps, out, doc };
+  }
+
+  /** A tmux whose session is live until it is killed. */
+  function liveUntilKilled(session: string) {
+    const ran: string[][] = [];
+    let alive = true;
+    const deps: TmuxDeps = {
+      env: {},
+      which: () => "/usr/bin/tmux",
+      run: async (argv) => {
+        ran.push(argv);
+        if (argv[1] === "kill-session" && argv[3] === session) alive = false;
+        if (argv[1] === "new-session") alive = true;
+        if (argv[1] === "list-panes") {
+          return alive
+            ? { exitCode: 0, stdout: `${session}\t100\tbash\n`, stderr: "" }
+            : { exitCode: 1, stdout: "", stderr: "error connecting to /tmp/tmux-1000/default (No such file or directory)\n" };
+        }
+        if (argv[0] === "ps") return { exitCode: 0, stdout: alive ? livePs : "", stderr: "" };
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    };
+    return { deps, ran };
+  }
+
+  const attachLike = (argv: string[]): boolean => argv.includes("attach-session") || argv.includes("attach") || argv.includes("switch-client");
+
+  test("DETACH NEVER ATTACHES: with a TTY, a fresh start creates the session and execs nothing (falling through to attach fails here)", async () => {
+    makeManagedPython();
+    const tmux = fakeTmux();
+    const { deps, doc } = detachDeps({ tmux: tmux.deps }, { tty: true });
+    expect(await runHermes(stampArgs(["--detach", "--json"]), deps)).toBe(0);
+    expect(deps.execs).toEqual([]);
+    expect(tmux.ran.filter((a) => a[1] === "new-session")).toHaveLength(1);
+    expect(tmux.ran.some(attachLike)).toBe(false);
+    expect(doc()).toMatchObject({ outcome: "created", session: sessionName() });
+  });
+
+  test("DETACH NEVER ATTACHES: with a TTY, a live session is left running and nothing is exec'd", async () => {
+    makeManagedPython();
+    expect((await stamp()).exitCode).toBe(0);
+    const tmux = fakeTmux(`${sessionName()}\t100\tbash\n`, livePs);
+    const { deps, doc } = detachDeps({ tmux: tmux.deps }, { tty: true });
+    expect(await runHermes(stampArgs(["--detach", "--json"]), deps)).toBe(0);
+    expect(deps.execs).toEqual([]);
+    expect(tmux.ran.filter((a) => a[1] === "new-session" || a[1] === "kill-session")).toEqual([]);
+    expect(doc()).toMatchObject({ outcome: "attached", session: sessionName(), error: null });
+    expect("restarted" in doc()).toBe(false);
+  });
+
+  test("the control: WITHOUT --detach, the same TTY start does exec the attach", async () => {
+    makeManagedPython();
+    const tmux = fakeTmux();
+    const { deps, out } = detachDeps({ tmux: tmux.deps }, { tty: true });
+    expect(await runHermes(stampArgs(), deps)).toBe(0);
+    expect(deps.execs.map((e) => e.argv).some(attachLike)).toBe(true);
+    expect(out).toEqual([]);
+  });
+
+  test("the success document: exactly one JSON document, every field, no human step", async () => {
+    makeManagedPython();
+    const { deps, out, doc } = detachDeps({ tmux: fakeTmux().deps });
+    expect(await runHermes(stampArgs(["--detach", "--json"]), deps)).toBe(0);
+    expect(out[0]?.endsWith("}\n")).toBe(true);
+    const d = doc();
+    expect(Object.keys(d).sort()).toEqual(["contract_version", "error", "human_steps", "outcome", "session", "stamp", "warnings"]);
+    expect(d).toEqual({
+      contract_version: 1,
+      session: sessionName(),
+      outcome: "created",
+      stamp: { verdict: "pass", changed: true },
+      warnings: [],
+      error: null,
+      human_steps: [],
+    });
+    // A re-run with the same inputs changes nothing and reuses the session.
+    const again = detachDeps({ tmux: fakeTmux(`${sessionName()}\t100\tbash\n`, livePs).deps });
+    expect(await runHermes(stampArgs(["--detach", "--json"]), again.deps)).toBe(0);
+    expect(again.doc()).toMatchObject({ outcome: "attached", stamp: { verdict: "pass", changed: false } });
+  });
+
+  test("--detach without --json prints nothing on stdout", async () => {
+    makeManagedPython();
+    const { deps, out } = detachDeps({ tmux: fakeTmux().deps });
+    expect(await runHermes(stampArgs(["--detach"]), deps)).toBe(0);
+    expect(out).toEqual([]);
+  });
+
+  test("the model key is disclosed by the stable warning code model_key_in_env", async () => {
+    makeManagedPython();
+    const keyPath = join(dir, "model.key");
+    writeFileSync(keyPath, canary("modelkey"));
+    chmodSync(keyPath, 0o600);
+    const { deps, doc } = detachDeps({ tmux: fakeTmux().deps });
+    expect(await runHermes(stampArgs(["--model-api-key-ref", `file:${keyPath}`, "--detach", "--json"]), deps)).toBe(0);
+    const w = doc().warnings.find((x) => x.code === MODEL_KEY_IN_ENV_WARNING);
+    expect(MODEL_KEY_IN_ENV_WARNING).toBe("model_key_in_env");
+    expect(w?.message).toContain(MODEL_KEY_ENV);
+    expect(doc().warnings.filter((x) => x.code === "warning")).toEqual([]);
+  });
+
+  test("A CHANGED TOKEN RESTARTS a live session: kill, create, outcome restarted, restarted token_changed", async () => {
+    makeManagedPython();
+    expect(await runHermes(stampArgs(["--detach", "--json"]), detachDeps({ tmux: fakeTmux().deps }).deps)).toBe(0);
+    writeFileSync(tokenPath, canary("tok2"));
+    const tmux = liveUntilKilled(sessionName());
+    const { deps, doc } = detachDeps({ tmux: tmux.deps }, { tty: true });
+    expect(await runHermes(stampArgs(["--detach", "--json"]), deps)).toBe(0);
+    const kill = tmux.ran.findIndex((a) => a[1] === "kill-session" && a[3] === sessionName());
+    const create = tmux.ran.findIndex((a) => a[1] === "new-session");
+    expect(kill).toBeGreaterThanOrEqual(0);
+    expect(create).toBeGreaterThan(kill);
+    expect(deps.execs).toEqual([]);
+    expect(doc()).toMatchObject({ outcome: "restarted", restarted: "token_changed", session: sessionName(), error: null });
+  });
+
+  test("an UNCHANGED token never restarts a live session", async () => {
+    makeManagedPython();
+    expect(await runHermes(stampArgs(["--detach", "--json"]), detachDeps({ tmux: fakeTmux().deps }).deps)).toBe(0);
+    const tmux = liveUntilKilled(sessionName());
+    const { deps, doc } = detachDeps({ tmux: tmux.deps });
+    expect(await runHermes(stampArgs(["--detach", "--json"]), deps)).toBe(0);
+    expect(tmux.ran.filter((a) => a[1] === "kill-session" || a[1] === "new-session")).toEqual([]);
+    expect(doc().outcome).toBe("attached");
+    expect("restarted" in doc()).toBe(false);
+  });
+
+  test("NO TOKEN IN THE GATEWAY ENV OR THE INSTALLER ARGV: a planted token value is absent from both", async () => {
+    makeManagedPython();
+    // Planted in the parent env under every name a token travels by, too.
+    const env = baseEnv({ BURROW_RUNTIME_TOKEN: token, SUITE_RUNTIME_TOKEN: token, BURROW_TOKEN: token });
+    const tmux = fakeTmux();
+    const { deps } = detachDeps({ tmux: tmux.deps }, { env });
+    expect(await runHermes(stampArgs(["--detach", "--json"]), deps)).toBe(0);
+    const calls = installerCalls();
+    expect(calls.length).toBeGreaterThan(0);
+    for (const c of calls) expect(scanText("installer argv", c.argv.join("\0"), token)).toEqual([]);
+    const create = tmux.ran.find((a) => a[1] === "new-session") ?? [];
+    expect(scanText("session argv", create.join("\0"), token)).toEqual([]);
+    // The gateway, as the session's relaunch runs it.
+    const at = create.indexOf("hermes");
+    const gw = detachDeps({ tmux: fakeTmux().deps }, { env });
+    expect(await runHermes(create.slice(at + 1), gw.deps)).toBe(0);
+    const gateway = gw.deps.execs.find((e) => e.argv.includes("gateway"));
+    expect(gateway?.argv.slice(-2)).toEqual(["gateway", "run"]);
+    expect(scanEnv("gateway env", gateway?.env ?? {}, token)).toEqual([]);
+    expect(scanText("gateway argv", (gateway?.argv ?? []).join("\0"), token)).toEqual([]);
+  });
+
+  /** Each mapped error: its code, its exit, no session, and no terminal command in any human step. */
+  async function expectDetachError(args: string[], code: string, exit: number, deps: HermesDeps & { execs: unknown[] }, out: string[], tmux?: FakeTmux) {
+    expect(await runHermes(args, deps)).toBe(exit);
+    expect(out).toHaveLength(1);
+    const d = JSON.parse(out[0] ?? "") as HermesDetachDocument;
+    expect(d.error?.code).toBe(code);
+    expect(d.outcome).toBeNull();
+    for (const s of d.human_steps) expect("command" in s).toBe(false);
+    expect(deps.execs).toEqual([]);
+    if (tmux !== undefined) expect(tmux.ran.filter((a) => a[1] === "new-session")).toEqual([]);
+    return d;
+  }
+
+  const withoutHermes = (args: string[]): string[] => args.filter((a, i, all) => a !== "--hermes" && all[i - 1] !== "--hermes");
+  const noHermesEnv = (): Record<string, string> => baseEnv({ PATH: `${bin}:${BUN_DIR}:/usr/bin:/bin` });
+
+  test("error hermes_not_found: no hermes and no --install-hermes (the stamp's harness_absent)", async () => {
+    const tmux = fakeTmux();
+    const { deps, out } = detachDeps({ tmux: tmux.deps }, { env: noHermesEnv() });
+    await expectDetachError(withoutHermes(stampArgs(["--detach", "--json"])), "hermes_not_found", 2, deps, out, tmux);
+  });
+
+  test("error hermes_not_found: a --hermes that is not executable", async () => {
+    const { deps, out } = detachDeps();
+    const args = stampArgs(["--detach", "--json"]).map((a) => (a === STUB_HERMES ? join(dir, "no-such-hermes") : a));
+    await expectDetachError(args, "hermes_not_found", 2, deps, out);
+  });
+
+  test("error model_base_url_required and model_required", async () => {
+    for (const [flag, code] of [
+      ["--model-base-url", "model_base_url_required"],
+      ["--model", "model_required"],
+    ] as const) {
+      const { deps, out } = detachDeps();
+      const args = stampArgs(["--detach", "--json"]).filter((a, i, all) => a !== flag && all[i - 1] !== flag);
+      await expectDetachError(args, code, 2, deps, out);
+    }
+  });
+
+  test("error hermes_install_failed: the upstream installer exits non-zero", async () => {
+    const failing = join(dir, "failing-install.sh");
+    writeFileSync(failing, "#!/usr/bin/env bash\necho 'curl: (6) could not resolve host' >&2\nexit 6\n");
+    chmodSync(failing, 0o755);
+    const tmux = fakeTmux();
+    const { deps, out } = detachDeps({ tmux: tmux.deps, hermesInstaller: failing }, { env: noHermesEnv() });
+    await expectDetachError(withoutHermes(stampArgs(["--install-hermes", "--detach", "--json"])), "hermes_install_failed", 1, deps, out, tmux);
+  });
+
+  test("error channel_install_failed: the channel installer fails", async () => {
+    makeManagedPython();
+    writeFileSync(join(home, "installer-knob"), "fail-early\n");
+    const tmux = fakeTmux();
+    const { deps, out } = detachDeps({ tmux: tmux.deps });
+    await expectDetachError(stampArgs(["--detach", "--json"]), "channel_install_failed", 1, deps, out, tmux);
+  });
+
+  test("error plugin_clone_failed and plugin_fetch_failed: the plugin pin cannot be had", async () => {
+    makeManagedPython();
+    const tmux = fakeTmux();
+    const clone = detachDeps({ tmux: tmux.deps, channelRepo: join(dir, "no-such-repo") });
+    await expectDetachError(stampArgs(["--detach", "--json"]), "plugin_clone_failed", 1, clone.deps, clone.out, tmux);
+
+    // A checkout whose origin is gone, asked for a ref it does not have.
+    const gone = join(dir, "gone-repo");
+    cpSync(channelRepo, gone, { recursive: true });
+    expect(await runHermes(stampArgs(["--detach"]), detachDeps({ tmux: fakeTmux().deps, channelRepo: gone }).deps)).toBe(0);
+    rmSync(gone, { recursive: true, force: true });
+    const fetch = detachDeps({ tmux: tmux.deps, channelRepo: gone, channelRef: "0".repeat(40) });
+    await expectDetachError(stampArgs(["--detach", "--json"]), "plugin_fetch_failed", 1, fetch.deps, fetch.out, tmux);
+  });
+
+  test("error legacy_name_conflict: exit 7, as the rename refusal every adapter shares", async () => {
+    makeManagedPython();
+    expect((await stamp()).exitCode).toBe(0);
+    copyFileSync(tokenFilePath(hermesHome), join(hermesHome, "mcp-tokens", "startup-suite-platform.runtime-token"));
+    const tmux = fakeTmux();
+    const { deps, out } = detachDeps({ tmux: tmux.deps });
+    await expectDetachError(stampArgs(["--detach", "--json"]), LEGACY_CONFLICT_CODE, 7, deps, out, tmux);
+  });
+
+  test("error tmux_missing: nothing is stamped and the gateway is never run in the foreground", async () => {
+    makeManagedPython();
+    const noTmux: TmuxDeps = { env: {}, which: () => null, run: async () => ({ exitCode: 127, stdout: "", stderr: "" }) };
+    const { deps, out } = detachDeps({ tmux: noTmux });
+    const d = await expectDetachError(stampArgs(["--detach", "--json"]), "tmux_missing", 1, deps, out);
+    expect(d.stamp).toBeNull();
+    expect(existsSync(join(root, ".burrow-stamp.json"))).toBe(false);
+    expect(installerCalls()).toEqual([]);
+    expect(stubCalls()).toEqual([]);
+  });
+
+  test("error flag_conflict: --detach with --no-session, --json without --detach", async () => {
+    const a = detachDeps();
+    await expectDetachError(stampArgs(["--detach", "--json", "--no-session"]), "flag_conflict", 2, a.deps, a.out);
+    const b = detachDeps();
+    expect(await runHermes(stampArgs(["--json"]), b.deps)).toBe(2);
+    expect(b.out).toEqual([]);
+  });
+
+  test("a blocked keychain's human step reaches the app with no command in it", async () => {
+    const security = join(bin, "security");
+    writeFileSync(security, "#!/usr/bin/env bash\necho 'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.' >&2\nexit 44\n");
+    chmodSync(security, 0o755);
+    makeManagedPython();
+    const args = stampArgs(["--detach", "--json"]);
+    args.splice(args.indexOf("--token-ref"), 2, "--token-ref", "keychain:RUNTIME_TOKEN.hermes", "--keychain-service", "suite-test");
+    const { deps, out } = detachDeps({ resolve: { platform: "darwin", securityBin: security } });
+    const code = await runHermes(args, deps);
+    expect(code).toBe(3);
+    const d = JSON.parse(out[0] ?? "") as HermesDetachDocument;
+    expect(d.error).not.toBeNull();
+    expect(d.human_steps.length).toBeGreaterThan(0);
+    for (const s of d.human_steps) expect("command" in s).toBe(false);
+  });
+
+  test("appHumanSteps drops a command and keeps the rest", () => {
+    expect(appHumanSteps([{ kind: "k", text: "t", command: "burrow secret put", url: "https://x.example" }])).toEqual([{ kind: "k", text: "t", url: "https://x.example" }]);
   });
 });

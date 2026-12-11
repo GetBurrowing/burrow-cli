@@ -928,6 +928,12 @@ Codex's login is checked in `<root>/.codex`. `install claude --yes` runs Claude
 Code's official installer; every other kind exits 3 with an `install_harness`
 step. No package manager is run.
 
+`--for-app` (0.28.0) reports the hermes row's `install.mode` as `app` (the
+desktop app sets Hermes up through `burrow hermes --detach --json`) and drops
+its "set up from Terminal" note; other rows are unchanged. The hermes row also
+carries `hermes_installable` and `hermes_missing_prerequisites`: whether
+`bash`, `git` and `curl`, which the pinned upstream installer needs, are on PATH.
+
 ### `burrow login claude|codex [--root DIR] --json --no-browser`
 
 Runs the harness's own sign-in and prints NDJSON events: `open_url`,
@@ -973,6 +979,20 @@ record, so a withheld session is never answered behind the person's back.
 it. A start is idempotent: a live or parked session for the folder is reused
 (its screens answered or reported), and a same-name session with no Claude Code
 in it is replaced once, on purpose.
+
+### `burrow hermes --root DIR --detach [--json]` (0.28.0)
+
+Stamp the root, then start (or keep) its `burrow-<name>` session and return
+without attaching, even from a terminal.
+`{contract_version, session, outcome, stamp: {verdict, changed}, warnings: [{code, message}], error, human_steps}`,
+plus `restarted: "token_changed"` when a live session was restarted because
+the stamp rewrote its 0600 token file. `outcome` is `created`, `attached` or
+`restarted` (null when the run stopped first). `error.code` is the stamp's
+code (`harness_absent` reads `hermes_not_found`), or `tmux_missing`,
+`rename_refused`, `session_stopped`, `session_create_failed`; exit codes are
+the stamp contract's, with 7 for `legacy_name_conflict`. `human_steps` never
+carries a `command`. The warning `model_key_in_env` means the model key sits
+in `$HERMES_HOME/.env`, readable by Hermes's children.
 
 **`status --json` before bun.** With bun absent, `status --json` answers with
 the status shape (`connection: null`, `agents: []`) plus `error: bun_missing`

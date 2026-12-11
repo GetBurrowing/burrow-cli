@@ -72,7 +72,7 @@ import { liveCodexDeps, runCodex } from "./commands/codex.ts";
 import { livePiDeps, runPi } from "./commands/pi.ts";
 import { ttyPrompter } from "./secrets.ts";
 import { liveMigrateDeps, migrateLegacyState, type MigrateDeps } from "./migrate.ts";
-import { wantsStampOnly as hermesStampOnly } from "./commands/hermes.ts";
+import { wantsDetachJson as hermesDetachJson, wantsStampOnly as hermesStampOnly } from "./commands/hermes.ts";
 import { wantsStampOnly as openclawStampOnly } from "./commands/openclaw.ts";
 import { livePaneStatusDeps, runPaneStatus } from "./commands/pane_status.ts";
 import { liveChannelRunDeps, runChannelRun } from "./channel_run.ts";
@@ -252,7 +252,7 @@ export function usage(): string {
     row("", "--accept-launch-warnings: with --detach, answer Claude Code's bypass and dev-channels screens (the person agreed)"),
     row("claude new", "force a new session"),
     row("deepseek", "run a DeepSeek Harness agent federated into Burrow"),
-    row("hermes", "stamp a Hermes agent root and run its gateway (--stamp-only: JSON contract)"),
+    row("hermes", "stamp a Hermes agent root and run its gateway (--stamp-only, --detach --json: JSON contracts)"),
     row("", "--remote-terminal / --no-remote-terminal: as for claude, for the burrow-<name> session (kept across restarts and restore)"),
     row("openclaw", "stamp an OpenClaw agent root and run its gateway (--stamp-only: JSON contract)"),
     row("codex", "run a Codex agent through codex app-server, federated into Burrow, in a persistent session"),
@@ -270,7 +270,7 @@ export function usage(): string {
     row("restore", "bring recorded agents back up (--adopt, --dry-run, --forget NAME)"),
     row("update", `install the latest ${CLI_NAME} CLI`),
     row("secret", "put|delete --keychain-service S --item NAME: write a keychain item (the value on stdin only)"),
-    row("harness", "which harnesses are installed and logged in (--json [--root DIR]); install claude --yes"),
+    row("harness", "which harnesses are installed and logged in (--json [--root DIR] [--for-app]); install claude --yes"),
     row("login", "run claude's or codex's OWN sign-in (claude|codex [--root DIR] --json --no-browser): NDJSON events"),
     row("channel-run", "-- COMMAND...: run the Claude channel server and record its connection state (written by init)"),
     row("consent", "show or record consent to Claude Code's launch warnings ([--root DIR] [--grant|--withhold] [--json])"),
@@ -369,6 +369,8 @@ export async function run(
   if (verb === "hermes") {
     // Ours up to `--`; everything after it reaches `hermes gateway run`.
     const { args } = parse(argv);
+    // `--detach --json`: ONE document on stdout, whatever a writer prints.
+    if (hermesDetachJson(args)) return divertStdout(async (io) => runHermes(args, { ...liveHermesDeps(), stdout: io.stdout }));
     return runHermes(args, liveHermesDeps());
   }
   if (verb === "openclaw") {
