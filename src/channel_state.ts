@@ -18,8 +18,8 @@
  * The file sits beside the session's launch and consent records:
  * `<state>/burrow/sessions/<session>.channel.json`, 0600, written atomically.
  */
-import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { chmodSync, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { stateEntry } from "./paths.ts";
 import type { SessionState } from "./tmux.ts";
 
@@ -293,4 +293,163 @@ export function channelStatus(
     default:
       return { channel: "unknown", channel_since: null };
   }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Hermes (0.28.0): the channel's state, from the gateway's own log           */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * WHERE THE HERMES CHANNEL SAYS IT JOINED. MEASURED on rock, 2026-12-11, on a
+ * live Hermes home (fdec926e) running burrow-channel-hermes at
+ * 71a14f1120166ac00895d122b0bef7a1e56ce665 under `hermes gateway run`: the
+ * plugin's `Burrow: joined runtime:<id>` line appeared 17 times in
+ * `$HERMES_HOME/logs/gateway.log` and 0 times in every other file under
+ * `logs/`. Hermes imports the plugin as `hermes_plugins.<slug>`, and
+ * hermes_logging.py routes the `hermes_plugins` prefix into gateway.log at
+ * INFO; stderr gets log records only with `-v`. So `status` reads the tail of
+ * that file when asked: no wrapper process, nothing between Hermes and its
+ * terminal.
+ *
+ * Only lines from the plugin's own two loggers count (the adapter, and its
+ * `.client`), so text another logger writes can never move the state.
+ */
+export const HERMES_GATEWAY_LOG = "logs/gateway.log";
+/** One epoch-seconds line per gateway start (Hermes gateway/status.py). Lines before the last start belong to an earlier gateway. */
+export const HERMES_GATEWAY_STARTS = "gateway-starts.log";
+/** Hermes's runtime status file; its top-level `pid` is the running gateway's. */
+export const HERMES_GATEWAY_STATE = "gateway_state.json";
+/** How much of gateway.log's tail is read (it rotates at 5 MiB). */
+export const HERMES_LOG_TAIL_BYTES = 256 * 1024;
+
+/** `2026-11-28 14:17:09,428 INFO <logger>: <message>`: Hermes's file log format. Local time. */
+const HERMES_LINE = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}),(\d{3}) [A-Z]+ (\S+): (.*)$/;
+/** The plugin's loggers: `hermes_plugins.<slug>.hermes_burrow_channel.adapter[.client]`. */
+const HERMES_PLUGIN_LOGGER = /^hermes_plugins\.[A-Za-z0-9_]+\.hermes_burrow_channel\.adapter(\.client)?$/;
+
+/** One Hermes line's event. `refused`: Burrow turned the token or the join down. */
+export type HermesChannelEvent = ChannelEvent | "refused";
+
+/**
+ * One gateway.log line → its time and the event it reports, or null. Pure.
+ * Matched on the plugin's own wording at 71a14f11 (burrow_client.py and
+ * adapter.py; the fixtures in test/channel_state.test.ts quote them):
+ *
+ *   connecting to <url> (attempt N)        connecting
+ *   socket open                            open
+ *   joined <topic>                         joined  (the client, on EVERY join, reconnects included)
+ *   Burrow: joined runtime:<id>            joined  (the adapter, on the first join only)
+ *   session ended: InvalidStatus: ... HTTP 401|403   refused (the socket's token was turned down)
+ *   failed to join <topic>: <reply>        refused (the join was turned down)
+ *   session ended: <anything else>         closed
+ *   join <topic> timed out ...             join_failed
+ *   ...; not reconnecting                  closed
+ */
+export function classifyHermesLine(line: string): { at: Date; event: HermesChannelEvent } | null {
+  const m = HERMES_LINE.exec(line.replace(/\r?\n$/, ""));
+  if (m === null) return null;
+  const logger = m[8] as string;
+  if (!HERMES_PLUGIN_LOGGER.test(logger)) return null;
+  const n = (i: number): number => Number.parseInt(m[i] as string, 10);
+  const at = new Date(n(1), n(2) - 1, n(3), n(4), n(5), n(6), n(7));
+  const msg = m[9] as string;
+  const client = logger.endsWith(".client");
+  let event: HermesChannelEvent | null = null;
+  if (client) {
+    if (/^connecting to \S+ \(attempt \d+\)$/.test(msg)) event = "connecting";
+    else if (msg === "socket open") event = "open";
+    else if (/^joined \S+$/.test(msg)) event = "joined";
+    else if (/^session ended: InvalidStatus: .*\bHTTP 40[13]\b/.test(msg)) event = "refused";
+    else if (/^failed to join \S+: /.test(msg)) event = "refused";
+    else if (/^session ended: /.test(msg)) event = "closed";
+    else if (/^join \S+ timed out/.test(msg)) event = "join_failed";
+    else if (/; not reconnecting$/.test(msg)) event = "closed";
+  } else if (/^Burrow: joined runtime:\S+$/.test(msg)) {
+    event = "joined";
+  }
+  return event === null ? null : { at, event };
+}
+
+/** Fold one Hermes event. `refused` is sticky until a socket opens or a join succeeds, as with Claude. */
+export function foldHermesEvent(t: ChannelTracker, ev: HermesChannelEvent, at: Date): ChannelTracker {
+  if (ev !== "refused") return foldChannelEvent(t, ev, at);
+  return { ...t, attemptSettled: true, record: withState(t, "refused", at) };
+}
+
+/**
+ * The record for a Hermes gateway: the tail of gateway.log folded from the
+ * gateway's last start. Pure. Null when there is no running gateway pid to
+ * vouch for. The record holds the word, times and the gateway's pid; no line
+ * of the log is ever kept.
+ */
+export function foldHermesLog(text: string, opts: { pid: number | null; startedAt: Date | null; now: Date }): ChannelRecord | null {
+  if (opts.pid === null || !Number.isInteger(opts.pid) || opts.pid <= 0) return null;
+  let t: ChannelTracker | null = opts.startedAt === null ? null : newTracker(opts.pid, opts.startedAt);
+  for (const line of text.split("\n")) {
+    const c = classifyHermesLine(line);
+    if (c === null) continue;
+    if (opts.startedAt !== null && c.at.getTime() < opts.startedAt.getTime()) continue;
+    if (t === null) t = newTracker(opts.pid, c.at);
+    t = foldHermesEvent(t, c.event, c.at);
+  }
+  if (t === null) return null;
+  return { ...t.record, updated_at: opts.now.toISOString() };
+}
+
+/** The gateway pid in Hermes's gateway_state.json text, or null. */
+export function hermesGatewayPid(text: string | null): number | null {
+  if (text === null) return null;
+  try {
+    const d = JSON.parse(text) as { pid?: unknown } | null;
+    const pid = d !== null && typeof d === "object" ? d.pid : undefined;
+    return typeof pid === "number" && Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The last start in gateway-starts.log text (epoch seconds per line), or null. */
+export function hermesLastStart(text: string | null): Date | null {
+  if (text === null) return null;
+  const last = text
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l !== "")
+    .pop();
+  if (last === undefined || !/^\d+(\.\d+)?$/.test(last)) return null;
+  return new Date(Math.floor(Number.parseFloat(last) * 1000));
+}
+
+/** The last `max` bytes of a file, cut at the first whole line, or null. */
+export function readTail(path: string, max: number = HERMES_LOG_TAIL_BYTES): string | null {
+  let fd: number | null = null;
+  try {
+    if (!lstatSync(path).isFile()) return null;
+    fd = openSync(path, "r");
+    const size = fstatSync(fd).size;
+    const start = Math.max(0, size - max);
+    const buf = Buffer.alloc(size - start);
+    readSync(fd, buf, 0, buf.length, start);
+    const text = buf.toString("utf8");
+    return start === 0 ? text : text.slice(text.indexOf("\n") + 1);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) closeSync(fd);
+  }
+}
+
+/** The live Hermes record for `hermesHome`: reads three files Hermes writes, writes nothing. */
+export function readHermesChannelRecord(hermesHome: string, now: Date = new Date()): ChannelRecord | null {
+  const read = (p: string): string | null => {
+    try {
+      return readFileSync(p, "utf8");
+    } catch {
+      return null;
+    }
+  };
+  const pid = hermesGatewayPid(read(join(hermesHome, HERMES_GATEWAY_STATE)));
+  if (pid === null) return null;
+  const text = readTail(join(hermesHome, HERMES_GATEWAY_LOG)) ?? "";
+  return foldHermesLog(text, { pid, startedAt: hermesLastStart(read(join(hermesHome, HERMES_GATEWAY_STARTS))), now });
 }

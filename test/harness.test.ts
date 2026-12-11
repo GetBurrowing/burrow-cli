@@ -134,8 +134,9 @@ describe("burrow harness --json", () => {
     expect(pathLine("/a/b/claude")).toBe('export PATH="/a/b:$PATH"');
     expect(parseVersion("codex-cli 0.157.0\n")).toBe("0.157.0");
     expect(parseVersion("")).toBeNull();
-    expect(parseHarnessArgs(["install", "claude", "--yes", "--json"])).toEqual({ json: true, install: "claude", yes: true });
-    expect(parseHarnessArgs(["--json", "--root", "/r"])).toEqual({ json: true, root: "/r", yes: false });
+    expect(parseHarnessArgs(["install", "claude", "--yes", "--json"])).toEqual({ json: true, install: "claude", yes: true, forApp: false });
+    expect(parseHarnessArgs(["--json", "--root", "/r"])).toEqual({ json: true, root: "/r", yes: false, forApp: false });
+    expect(parseHarnessArgs(["--json", "--for-app"])).toEqual({ json: true, yes: false, forApp: true });
     expect(parseHarnessArgs(["--bogus"]).error).toContain("unknown option");
   });
 
@@ -144,6 +145,49 @@ describe("burrow harness --json", () => {
     expect(await runHarness(["--json"], t.d)).toBe(0);
     expect(t.out.length).toBe(1);
     expect(JSON.parse(t.out[0]!).harnesses.length).toBe(5);
+  });
+});
+
+describe("burrow harness --json --for-app (0.28.0): Hermes is set up by the app", () => {
+  const tools = ["/usr/bin/bash", "/usr/bin/git", "/usr/bin/curl"];
+
+  test("the hermes row's install is mode app with no Terminal note; openclaw and deepseek are untouched", async () => {
+    const t = deps({ exe: ["/usr/bin/hermes", ...tools] });
+    const doc = await harnessDocument(t.d, `${HOME}/agent`, true);
+    const h = doc.harnesses.find((r) => r.kind === "hermes")!;
+    expect(h.install).toEqual({ mode: "app", command: "burrow hermes --root DIR", url: "https://github.com/NousResearch/hermes-agent" });
+    expect(h.notes.some((n) => /Terminal/.test(n))).toBe(false);
+    for (const kind of ["openclaw", "deepseek"]) {
+      const r = doc.harnesses.find((x) => x.kind === kind)!;
+      expect(r.install.mode).toBe("command");
+      expect(r.notes.some((n) => /set up from Terminal/.test(n))).toBe(true);
+    }
+  });
+
+  test("without --for-app the hermes row is unchanged: mode command and the Terminal note", async () => {
+    const t = deps({ exe: ["/usr/bin/hermes", ...tools] });
+    const h = (await harnessDocument(t.d, `${HOME}/agent`)).harnesses.find((r) => r.kind === "hermes")!;
+    expect(h.install.mode).toBe("command");
+    expect(h.notes).toContain("set up from Terminal with `burrow hermes --root DIR`");
+  });
+
+  test("hermes_installable is true with bash, git and curl on PATH, and names what is missing otherwise", async () => {
+    const ok = (await harnessDocument(deps({ exe: tools }).d, `${HOME}/agent`, true)).harnesses.find((r) => r.kind === "hermes")!;
+    expect(ok).toMatchObject({ found: false, hermes_installable: true, hermes_missing_prerequisites: [] });
+    const noGit = (await harnessDocument(deps({ exe: ["/usr/bin/bash", "/usr/bin/curl"] }).d, `${HOME}/agent`, true)).harnesses.find((r) => r.kind === "hermes")!;
+    expect(noGit).toMatchObject({ hermes_installable: false, hermes_missing_prerequisites: ["git"] });
+    // Only the hermes row carries the field.
+    const doc = await harnessDocument(deps({ exe: tools }).d, `${HOME}/agent`, true);
+    for (const r of doc.harnesses) if (r.kind !== "hermes") expect("hermes_installable" in r).toBe(false);
+  });
+
+  test("runHarness --json --for-app prints one document with the app mode", async () => {
+    const t = deps({ exe: tools });
+    expect(await runHarness(["--json", "--for-app"], t.d)).toBe(0);
+    expect(t.out.length).toBe(1);
+    const h = JSON.parse(t.out[0]!).harnesses.find((r: { kind: string }) => r.kind === "hermes");
+    expect(h.install.mode).toBe("app");
+    expect(h.hermes_installable).toBe(true);
   });
 });
 

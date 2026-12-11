@@ -39,7 +39,7 @@
  * `suite init --repair` was never shipped: rule (b) says a `→` must be
  * runnable, and `suite claude` is now the non-interactive repair it wanted.)
  */
-import { channelRecordPath, pidAlive, readChannelRecord } from "../channel_state.ts";
+import { channelRecordPath, pidAlive, readChannelRecord, readHermesChannelRecord } from "../channel_state.ts";
 import { legacyLeftovers, type Leftover } from "../migrate.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
@@ -1048,6 +1048,8 @@ export function liveInventorySource(env: Record<string, string | undefined>): In
     // A yes/no only: the value is compared with "" here and dropped.
     tokenSaved: (dir) => (readAgentSecrets(env, dir)?.token ?? "") !== "",
     channelRecord: (key) => (home === "" ? null : readChannelRecord(channelRecordPath(env, key))),
+    // Reads Hermes's own gateway log; writes nothing (doctor and status are read-only).
+    hermesChannelRecord: (hermesHome) => readHermesChannelRecord(hermesHome),
     pidAlive,
   };
 }

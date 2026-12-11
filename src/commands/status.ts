@@ -452,6 +452,8 @@ export interface StatusAgentRow {
   token_at_rest: TokenAtRest;
   /** Whether the running agent holds the token value in a child process's environment. */
   token_in_child_env: boolean;
+  /** 0.28.0: where the token the agent starts from is sourced (see InventoryRow.token_source). Never the value. */
+  token_source: TokenAtRest;
 }
 
 /** The watchdog (`burrow watch`) as the service manager has it. */
@@ -508,6 +510,7 @@ export const AGENT_FIELDS = [
   "wiring",
   "token_at_rest",
   "token_in_child_env",
+  "token_source",
 ] as const satisfies readonly (keyof StatusAgentRow)[];
 
 export interface StatusJsonInput {
@@ -554,6 +557,7 @@ export async function statusDocument(input: StatusJsonInput): Promise<StatusDocu
       wiring: r.wiring,
       token_at_rest: r.token_at_rest,
       token_in_child_env: r.token_in_child_env,
+      token_source: r.token_source,
     })),
   };
 }

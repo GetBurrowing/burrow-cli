@@ -43,6 +43,7 @@ import { harnessChildEnv } from "../harness_env.ts";
 import { detectState, liveTmuxDeps, nameDigest, type SessionState, type TmuxDeps } from "../tmux.ts";
 import { parseTokenRef, resolveTokenRef, type TokenRef } from "../token_ref.ts";
 import type { HumanStep } from "../stamp_result.ts";
+import type { DetachBase } from "../detach_document.ts";
 import { liveSecurityExec } from "./secret.ts";
 import { channelWsUrl, toolsHttpUrl } from "./init.ts";
 import { agentNameFromRuntimeId, liveDeepseekDeps, loadCredentials, runInSession, selfArgv, sessionNameForAgent, type DeepseekDeps } from "./deepseek.ts";
@@ -100,7 +101,7 @@ export interface CodexOptions {
 }
 
 /** The `burrow codex --detach --json` document: the shape of `burrow claude --detach --json`. */
-export interface CodexDetachDocument {
+export interface CodexDetachDocument extends DetachBase {
   contract_version: 1;
   session: string | null;
   state: SessionState;

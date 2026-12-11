@@ -13,6 +13,11 @@ import {
   parseChannelRecord,
   refusedByVerdict,
   wantsProbe,
+  classifyHermesLine,
+  foldHermesLog,
+  hermesGatewayPid,
+  hermesLastStart,
+  type HermesChannelEvent,
   type ChannelEvent,
   type ChannelRecord,
 } from "../src/channel_state.ts";
@@ -188,5 +193,161 @@ describe("channelStatus", () => {
     expect(channelStatus(rec("joined"), "live", dead)).toEqual({ channel: "unknown", channel_since: null });
     expect(channelStatus(rec("joined"), "stale", alive)).toEqual({ channel: "unknown", channel_since: null });
     expect(channelStatus(rec("joined"), "none", alive)).toEqual({ channel: "unknown", channel_since: null });
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* 0.28.0: Hermes, from the gateway's own log                                 */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * burrow-channel-hermes at 71a14f1120166ac00895d122b0bef7a1e56ce665 (the
+ * HERMES_CHANNEL_REF this CLI pins): burrow_client.py (blob
+ * 55f58df026035f71eb8e2c22226a9941d7c17aac) and adapter.py (blob
+ * 7e158de1ecef866159e7f64081f53e74c146e580). Each line is the plugin's log
+ * template with example values, in Hermes's file-log format
+ * (`<date> <time>,<ms> <LEVEL> <logger>: <message>`) under the logger name
+ * MEASURED in a live gateway.log on rock (Hermes imports the plugin as
+ * `hermes_plugins.burrow_platform`). `InvalidStatus` is websockets' own
+ * `server rejected WebSocket connection: HTTP <code>`.
+ */
+const HA = "hermes_plugins.burrow_platform.hermes_burrow_channel.adapter";
+const HC = `${HA}.client`;
+const hat = (s: string): string => `2026-12-11 10:00:${s},000`;
+const HERMES_LINES: Array<[string, HermesChannelEvent | null]> = [
+  // burrow_client.py:313
+  [`${hat("01")} INFO ${HC}: connecting to wss://burrow.example.invalid/runtime/ws/websocket?[redacted] (attempt 1)`, "connecting"],
+  // :319
+  [`${hat("02")} INFO ${HC}: socket open`, "open"],
+  // :411, on EVERY join (reconnects included)
+  [`${hat("03")} INFO ${HC}: joined runtime:rt-hermes-1`, "joined"],
+  // adapter.py:346, on the first join only
+  [`${hat("03")} INFO ${HA}: Burrow: joined runtime:rt-hermes-1`, "joined"],
+  // :297, measured exception classes
+  [`${hat("04")} WARNING ${HC}: session ended: ConnectionClosedError: no close frame received or sent`, "closed"],
+  [`${hat("04")} WARNING ${HC}: session ended: InvalidStatus: server rejected WebSocket connection: HTTP 502`, "closed"],
+  [`${hat("04")} WARNING ${HC}: session ended: TimeoutError: timed out during opening handshake`, "closed"],
+  [`${hat("04")} WARNING ${HC}: session ended: _SessionEnded: socket closed (code=1000 reason=n/a)`, "closed"],
+  // a token Burrow turned down at the socket
+  [`${hat("05")} WARNING ${HC}: session ended: InvalidStatus: server rejected WebSocket connection: HTTP 403`, "refused"],
+  [`${hat("05")} WARNING ${HC}: session ended: InvalidStatus: server rejected WebSocket connection: HTTP 401`, "refused"],
+  // :403, the join turned down
+  [`${hat("05")} WARNING ${HC}: failed to join runtime:rt-hermes-1: {"reason": "unauthorized"}, scheduling reconnect`, "refused"],
+  // :398
+  [`${hat("06")} WARNING ${HC}: join runtime:rt-hermes-1 timed out, scheduling reconnect`, "join_failed"],
+  // :291
+  [`${hat("06")} ERROR ${HC}: invalid Burrow URL; not reconnecting`, "closed"],
+  // Lines that are not events.
+  [`${hat("07")} INFO ${HC}: reconnect scheduled in 833ms (attempt 2)`, null],
+  [`${hat("07")} WARNING ${HC}: heartbeat not acknowledged, forcing reconnect`, null],
+  [`${hat("07")} WARNING ${HC}: typing to space 01a1-x: no ack after 5000ms`, null],
+  // The wording, from ANOTHER logger, moves nothing.
+  [`${hat("08")} INFO gateway.run: Burrow: joined runtime:rt-hermes-1`, null],
+  [`${hat("08")} INFO hermes_plugins.other.thing: joined runtime:rt-hermes-1`, null],
+  [`joined runtime:rt-hermes-1`, null],
+];
+
+describe("classifyHermesLine: the plugin's wording at 71a14f11", () => {
+  for (const [line, want] of HERMES_LINES) {
+    test(`${want ?? "null"}: ${line.slice(24, 110)}`, () => {
+      expect(classifyHermesLine(line)?.event ?? null).toBe(want);
+    });
+  }
+
+  test("the line's own time is read as local time", () => {
+    expect(classifyHermesLine(`2026-12-11 10:00:03,250 INFO ${HC}: socket open`)?.at.getTime()).toBe(new Date(2026, 11, 11, 10, 0, 3, 250).getTime());
+  });
+});
+
+describe("foldHermesLog: the gateway's channel, from its last start", () => {
+  const now = new Date(2026, 11, 11, 12, 0, 0);
+  const start = new Date(2026, 11, 11, 10, 0, 0);
+  const log = (...lines: string[]): string => `${lines.join("\n")}\n`;
+
+  test("connecting -> connected -> not_connected, in channelStatus's words", () => {
+    const steps: Array<[string[], string]> = [
+      [[`${hat("01")} INFO ${HC}: connecting to wss://x.example.invalid/runtime/ws/websocket?[redacted] (attempt 1)`], "connecting"],
+      [[`${hat("02")} INFO ${HC}: socket open`], "connecting"],
+      [[`${hat("03")} INFO ${HC}: joined runtime:rt-1`, `${hat("03")} INFO ${HA}: Burrow: joined runtime:rt-1`], "connected"],
+      [[`${hat("09")} WARNING ${HC}: session ended: ConnectionClosedError: no close frame received or sent`], "not_connected"],
+    ];
+    const acc: string[] = [];
+    for (const [lines, want] of steps) {
+      acc.push(...lines);
+      const record = foldHermesLog(log(...acc), { pid: 4242, startedAt: start, now });
+      expect(channelStatus(record, "live", () => true).channel).toBe(want as ReturnType<typeof channelStatus>["channel"]);
+    }
+  });
+
+  test("RECONNECTED: a rejoin logs only the client's `joined` (no adapter line) and reads connected", () => {
+    // Measured: 115 client joins against 9 adapter lines in one live gateway.log.
+    // Classifying only the adapter's `Burrow: joined runtime:` line fails here.
+    const record = foldHermesLog(
+      log(
+        `${hat("01")} INFO ${HC}: connecting to wss://x.example.invalid/runtime/ws/websocket?[redacted] (attempt 1)`,
+        `${hat("02")} INFO ${HC}: socket open`,
+        `${hat("03")} INFO ${HC}: joined runtime:rt-1`,
+        `${hat("03")} INFO ${HA}: Burrow: joined runtime:rt-1`,
+        `${hat("20")} WARNING ${HC}: session ended: TimeoutError: timed out during opening handshake`,
+        `${hat("21")} INFO ${HC}: reconnect scheduled in 833ms (attempt 2)`,
+        `${hat("22")} INFO ${HC}: connecting to wss://x.example.invalid/runtime/ws/websocket?[redacted] (attempt 2)`,
+        `${hat("23")} INFO ${HC}: socket open`,
+        `${hat("24")} INFO ${HC}: joined runtime:rt-1`,
+      ),
+      { pid: 4242, startedAt: start, now },
+    );
+    expect(channelStatus(record, "live", () => true)).toEqual({ channel: "connected", channel_since: new Date(2026, 11, 11, 10, 0, 24).toISOString() });
+  });
+
+  test("a refused token reads refused, and stays refused across retries until a socket opens", () => {
+    const refusedLines = [
+      `${hat("01")} INFO ${HC}: connecting to wss://x.example.invalid/runtime/ws/websocket?[redacted] (attempt 1)`,
+      `${hat("02")} WARNING ${HC}: session ended: InvalidStatus: server rejected WebSocket connection: HTTP 403`,
+      `${hat("03")} INFO ${HC}: connecting to wss://x.example.invalid/runtime/ws/websocket?[redacted] (attempt 2)`,
+    ];
+    expect(channelStatus(foldHermesLog(log(...refusedLines), { pid: 1, startedAt: start, now }), "live", () => true).channel).toBe("refused");
+    const back = [...refusedLines, `${hat("04")} INFO ${HC}: socket open`, `${hat("05")} INFO ${HC}: joined runtime:rt-1`];
+    expect(channelStatus(foldHermesLog(log(...back), { pid: 1, startedAt: start, now }), "live", () => true).channel).toBe("connected");
+  });
+
+  test("lines from before the gateway's last start are an earlier gateway's, and are ignored", () => {
+    const earlier = `2026-12-11 09:59:59,000 INFO ${HC}: joined runtime:rt-1`;
+    const record = foldHermesLog(log(earlier), { pid: 1, startedAt: start, now });
+    expect(record?.state).toBe("connecting");
+    expect(record?.since).toBe(start.toISOString());
+  });
+
+  test("no gateway pid: nothing to vouch for, so no record and `unknown`", () => {
+    expect(foldHermesLog(log(`${hat("03")} INFO ${HC}: joined runtime:rt-1`), { pid: null, startedAt: start, now })).toBeNull();
+    expect(channelStatus(null, "live", () => true).channel).toBe("unknown");
+  });
+
+  test("a dead gateway pid or a session that is not live reads unknown", () => {
+    const record = foldHermesLog(log(`${hat("03")} INFO ${HC}: joined runtime:rt-1`), { pid: 7, startedAt: start, now });
+    expect(channelStatus(record, "live", () => false).channel).toBe("unknown");
+    expect(channelStatus(record, "stale", () => true).channel).toBe("unknown");
+  });
+
+  test("A PLANTED TOKEN never appears in the record: it holds a word, times, a count and the pid", () => {
+    const planted = "tok-planted-01a2667b-4f1e9c";
+    const record = foldHermesLog(
+      log(
+        `${hat("01")} INFO ${HC}: connecting to wss://x.example.invalid/runtime/ws/websocket?token=${planted} (attempt 1)`,
+        `${hat("02")} WARNING ${HC}: failed to join runtime:rt-1: {"reason": "${planted}"}, scheduling reconnect`,
+        `${hat("03")} WARNING ${HC}: session ended: InvalidStatus: ${planted} HTTP 403`,
+      ),
+      { pid: 99, startedAt: start, now },
+    );
+    expect(record).not.toBeNull();
+    expect(JSON.stringify(record)).not.toContain(planted);
+    expect(Object.keys(record ?? {}).sort()).toEqual(["attempts_since_join", "channel_pid", "since", "state", "updated_at", "version"]);
+  });
+
+  test("helpers: the gateway pid and the last start, from Hermes's own files", () => {
+    expect(hermesGatewayPid('{"pid": 51576, "kind": "hermes-gateway"}')).toBe(51576);
+    expect(hermesGatewayPid('{"kind": "hermes-gateway"}')).toBeNull();
+    expect(hermesGatewayPid("not json")).toBeNull();
+    expect(hermesLastStart("1795865200.33222\n1795896986.029318\n")?.getTime()).toBe(1795896986029);
+    expect(hermesLastStart("")).toBeNull();
   });
 });

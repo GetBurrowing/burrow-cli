@@ -10,6 +10,62 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.28.0
+
+**`burrow hermes --detach --json`: the desktop app can start a Hermes agent
+with no terminal.** A new capability, so a minor bump.
+
+- **`--detach`** stamps the root, then ensures the `burrow-<name>` session and
+  exits WITHOUT attaching, even from a terminal. It is refused with
+  `--no-session`, `--gateway-only` and `--stamp-only`, and with no tmux it
+  exits 1 (`tmux_missing`) before writing anything, never running the gateway
+  in the foreground. `--json` (only with `--detach`) prints ONE document on
+  stdout: `{contract_version, session, outcome, stamp: {verdict, changed},
+  warnings: [{code, message}], error, human_steps}`, plus
+  `restarted: "token_changed"` when it applies. `outcome` is `created`,
+  `attached` or `restarted`.
+- **Error codes** are the stamp's own (`hermes_not_found`,
+  `model_base_url_required`, `model_required`, `hermes_install_failed`,
+  `plugin_clone_failed`, `plugin_fetch_failed`, `channel_install_failed`,
+  `legacy_name_conflict`, ...), except that the stamp's `harness_absent` reads
+  `hermes_not_found` here. `human_steps` never carries a `command`: the app
+  shows its own remedy.
+- **A changed token restarts a live session.** When the stamp rewrote the
+  0600 runtime-token file (measured by its fingerprint, never its value), a
+  live session is killed and started again, as `burrow claude --detach` does.
+- **`model_key_in_env`.** `--model-api-key-ref` still writes
+  `CUSTOM_MODEL_API_KEY` into `$HERMES_HOME/.env` (the upstream defect is
+  unchanged); its warning now carries this stable code so the app can disclose
+  it. The other stamp warnings carry codes too.
+- **One shared shape.** Every `--detach --json` document (claude, codex,
+  hermes) extends `DetachBase` (`src/detach_document.ts`): `contract_version,
+  session, state, created, human_steps, error`. The hermes document carries
+  `state` and `created` with claude's and codex's meanings; `outcome`,
+  `stamp`, `warnings` and `restarted` are its additive extras.
+- **`status --json` reports a Hermes agent's channel.** Read from the
+  gateway's own `$HERMES_HOME/logs/gateway.log`, which is where the plugin's
+  `Burrow: joined runtime:` line lands (measured on a live gateway running
+  burrow-channel-hermes 71a14f11: 17 lines there, 0 in every other log), and
+  folded from the gateway's last start into the same record shape Claude's
+  channel uses: `connected`, `connecting`, `not_connected`, `refused` (the
+  plugin's HTTP 401/403 or join refusal) or `unknown` (no running gateway).
+  The client's own `joined <topic>` counts too, since a reconnect logs only
+  that. No wrapper process, and nothing is written: `status` stays read-only.
+  Hermes rows keep `token_at_rest: file` (a keychain ref is materialised into
+  the 0600 token file) and `token_in_child_env: false`.
+- **`token_source` on every `status --json` agent row** (additive): where
+  the token the agent starts from is sourced, with `token_at_rest`'s values.
+  It equals `token_at_rest` for every kind but Hermes, whose copy at rest is
+  the 0600 `file` the plugin reads while its source is the `keychain:` ref the
+  app saved. The desktop app reads it to recognise its own Hermes agent after
+  a relaunch instead of asking for the token again.
+- **`burrow harness --json --for-app`** reports the hermes row's install as
+  `mode: "app"` and drops its "set up from Terminal" note; OpenClaw and
+  DeepSeek are unchanged, as is every row without the flag. The hermes row
+  also carries `hermes_installable` and `hermes_missing_prerequisites`
+  (additive; always present on that row): the pinned upstream installer needs
+  `bash`, `git` and `curl` on PATH and fetches uv and Python itself.
+
 ## 0.27.3
 
 **The OpenClaw channel pin moves to burrow-channel-openclaw 0.9.2.**

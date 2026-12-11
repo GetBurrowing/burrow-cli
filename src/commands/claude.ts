@@ -58,6 +58,7 @@ import { classifyPane, dialogCaptureArgv, exactTarget } from "../claude_dialogs.
 import { consentPath, launchConsentRecord, writeConsent as writeConsentFile, type ConsentRecord } from "../launch_consent.ts";
 import { paneStatus, type PaneStatus } from "../claude_login.ts";
 import type { HumanStep } from "../stamp_result.ts";
+import type { DetachBase } from "../detach_document.ts";
 import { parseTokenRef, resolveTokenRef, type TokenRef } from "../token_ref.ts";
 import { TOKEN_KEY } from "../secrets.ts";
 import { liveSecurityExec } from "./secret.ts";
@@ -794,7 +795,7 @@ export interface ClaudeOptions {
 }
 
 /** The `burrow claude --detach --json` document. Additive-only, like every machine contract here. */
-export interface DetachDocument {
+export interface DetachDocument extends DetachBase {
   contract_version: 1;
   session: string | null;
   /** The session's three-way state once the launch settled. */

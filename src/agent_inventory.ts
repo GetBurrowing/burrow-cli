@@ -278,6 +278,12 @@ export interface InventorySource {
    * name, or `runtime-<id>`), or null. Default: none, so every row is `unknown`.
    */
   channelRecord?(key: string): ChannelRecord | null;
+  /**
+   * 0.28.0: a Hermes agent's channel record, folded from its HERMES_HOME's
+   * gateway log (channel_state.ts readHermesChannelRecord), or null. Read on
+   * demand; nothing is written. Default: none, so Hermes rows are `unknown`.
+   */
+  hermesChannelRecord?(hermesHome: string): ChannelRecord | null;
   /** Whether a pid is running. Default: no. */
   pidAlive?(pid: number): boolean;
 }
@@ -291,8 +297,10 @@ export interface InventoryRow {
   state: SessionState;
   /**
    * Claude rows: from the session's channel file (channel_state.ts
-   * channelStatus). Every other kind, and anything this machine cannot vouch
-   * for: `unknown`.
+   * channelStatus). Hermes rows (0.28.0): from the gateway's own log, folded
+   * into the same record shape and mapped the same way (the gateway's pid
+   * stands in for the channel's). Every other kind, and anything this
+   * machine cannot vouch for: `unknown`.
    */
   channel: ChannelStatus;
   /** When the channel entered that state, or null with `unknown`. */
@@ -300,15 +308,31 @@ export interface InventoryRow {
   verdict: string | null;
   recorded: boolean;
   wiring: Wiring;
-  /** Where this agent's credential sits at rest. A class, never the value. */
+  /**
+   * Where this agent's credential sits at rest. A class, never the value.
+   * Hermes rows are always `file`: whatever ref the agent was stamped with
+   * (a `keychain:` ref included), the stamp materialises the token into the
+   * one sanctioned 0600 file under `$HERMES_HOME/mcp-tokens`, which is what
+   * the channel plugin reads (it has no keychain resolver).
+   */
   token_at_rest: TokenAtRest;
   /**
    * Whether the running agent's process tree holds the token VALUE in a
    * child's environment: the Claude channel when its entry carries the token
    * (literal or env reference), the Codex bridge (CODEX_SUITE_MCP_BEARER) and
-   * DeepSeek's dsh (BURROW_RUNTIME_TOKEN). Surfaced, not hidden.
+   * DeepSeek's dsh (BURROW_RUNTIME_TOKEN). Surfaced, not hidden. Hermes:
+   * false; the gateway's environment is the allowlist plus HERMES_HOME, and
+   * the plugin reads the token from its file.
    */
   token_in_child_env: boolean;
+  /**
+   * 0.28.0: where the token this agent STARTS FROM is sourced: the class of
+   * the ref it was stamped or recorded with. Equal to `token_at_rest` for
+   * every kind but Hermes, whose `token_at_rest` is `file` (the 0600 copy
+   * the plugin reads) while its source is the `keychain:` ref the app saved.
+   * A caller asking "is this agent's token in the keychain?" reads this.
+   */
+  token_source: TokenAtRest;
   /** Not emitted in the contract: what doctor names when it reports cross-wiring. */
   claims: WiringClaim[];
 }
@@ -360,34 +384,50 @@ export function tokenFields(
   tokenSaved: boolean,
   entry: EntryIdentity | null | undefined,
   own: { tokenRef: string | null } | null,
-): { token_at_rest: TokenAtRest; token_in_child_env: boolean } {
+): { token_at_rest: TokenAtRest; token_in_child_env: boolean; token_source: TokenAtRest } {
   switch (kind) {
-    case "hermes":
-      // The Hermes channel reads the sanctioned 0600 token file the stamp materialises.
-      return { token_at_rest: "file", token_in_child_env: false };
-    case "openclaw":
-      return { token_at_rest: atRestOf(own?.tokenRef), token_in_child_env: false };
+    case "hermes": {
+      // The Hermes channel reads the sanctioned 0600 token file the stamp
+      // materialises (at rest: file). The token is SOURCED from the ref the
+      // stamp recorded in the root's burrow.json, else the folder record's.
+      const own_ = atRestOf(own?.tokenRef);
+      return { token_at_rest: "file", token_in_child_env: false, token_source: own_ !== "none" ? own_ : recordAtRest(record, tokenSaved) };
+    }
+    case "openclaw": {
+      const t = atRestOf(own?.tokenRef);
+      return { token_at_rest: t, token_in_child_env: false, token_source: t };
+    }
     case "codex":
     case "deepseek": {
       const fromRecord = recordAtRest(record, tokenSaved);
-      return { token_at_rest: fromRecord === "none" && own !== null ? atRestOf(own.tokenRef) : fromRecord, token_in_child_env: true };
+      const t = fromRecord === "none" && own !== null ? atRestOf(own.tokenRef) : fromRecord;
+      return { token_at_rest: t, token_in_child_env: true, token_source: t };
     }
     default: {
       // Claude, or a folder never launched: its channel entry is what runs.
       if (entry !== null && entry !== undefined && entry.tokenAtRest !== undefined) {
         const t = entry.tokenAtRest;
-        return { token_at_rest: t, token_in_child_env: t === "inline" || t === "env" };
+        return { token_at_rest: t, token_in_child_env: t === "inline" || t === "env", token_source: t };
       }
-      return { token_at_rest: recordAtRest(record, tokenSaved), token_in_child_env: false };
+      const t = recordAtRest(record, tokenSaved);
+      return { token_at_rest: t, token_in_child_env: false, token_source: t };
     }
   }
 }
 
+/** The HERMES_HOME a Hermes roster entry runs with: its relaunch's `--hermes-home`, else `<root>/.hermes`. */
+export function hermesHomeOf(entry: Pick<RosterEntry, "command" | "cwd">): string {
+  const i = entry.command.indexOf("--hermes-home");
+  const value = i >= 0 ? entry.command[i + 1] : undefined;
+  return value !== undefined && value !== "" && value !== "--" ? value : join(entry.cwd, ".hermes");
+}
+
 /**
- * A row's channel. Claude rows only (a folder never launched runs Claude if
- * anything): Hermes, OpenClaw, Codex and DeepSeek do not run `channel-run`, so
- * they stay `unknown`. The session's own file first, then the runtime's (a
- * channel started outside a `burrow claude` session).
+ * A row's channel. Claude rows (a folder never launched runs Claude if
+ * anything) from `channel-run`'s file: the session's own first, then the
+ * runtime's (a channel started outside a `burrow claude` session). Hermes
+ * rows (0.28.0) from the gateway's log under `hermesHome`. OpenClaw, Codex
+ * and DeepSeek stay `unknown`.
  */
 function channelOf(
   src: InventorySource,
@@ -395,7 +435,12 @@ function channelOf(
   kind: RosterEntry["kind"] | null,
   runtimeId: string | null,
   state: SessionState,
+  hermesHome: string | null = null,
 ): { channel: ChannelStatus; channel_since: string | null } {
+  if (kind === "hermes") {
+    const record = hermesHome === null || src.hermesChannelRecord === undefined ? null : src.hermesChannelRecord(hermesHome);
+    return channelStatus(record, state, src.pidAlive ?? (() => false));
+  }
   if ((kind !== null && kind !== "claude") || src.channelRecord === undefined) return channelStatus(null, state, () => false);
   const keys = [channelKey(session, undefined), runtimeId === null ? null : channelKey(undefined, runtimeId)];
   let record: ChannelRecord | null = null;
@@ -484,8 +529,8 @@ export async function inventoryRows(src: InventorySource, detect: DetectState): 
     const runtimeId = record?.runtimeId || entry?.runtimeId || own?.runtimeId || null;
     const suiteUrl = record?.suiteUrl || own?.suiteUrl || suiteUrlFromTools(entry?.toolsUrl ?? null) || null;
     const base = { root: dir, runtime_id: runtimeId, suite_url: suiteUrl, recorded: record !== null, wiring, claims };
-    const channel = (session: string, kind: RosterEntry["kind"] | null, state: SessionState) =>
-      channelOf(src, session, kind, runtimeId, state);
+    const channel = (session: string, kind: RosterEntry["kind"] | null, state: SessionState, hermesHome: string | null = null) =>
+      channelOf(src, session, kind, runtimeId, state, hermesHome);
     const saved = record !== null && (src.tokenSaved?.(dir) ?? false);
     const tokens = (kind: RosterEntry["kind"] | null) => tokenFields(kind, record, saved, entry, own);
 
@@ -503,7 +548,7 @@ export async function inventoryRows(src: InventorySource, detect: DetectState): 
       const state = recordedState(found.state);
       rows.push({
         ...base,
-        ...channel(found.session, e.kind, state),
+        ...channel(found.session, e.kind, state, e.kind === "hermes" ? hermesHomeOf(e) : null),
         ...tokens(e.kind),
         session: found.state === "none" ? e.session : found.session,
         kind: e.kind,
