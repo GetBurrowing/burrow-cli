@@ -26,6 +26,8 @@
  *            config_backups.py keeps a copy of a changed file.
  *   configSetAlsoSets  {key: value}: every `config set` ALSO sets these (a
  *            writer that touches what it was not asked to; the join guard tests).
+ *   unsetNoop  "on": `config unset` exits 0 and changes nothing (a writer that
+ *            silently drops the unset; the Remove leftover tests).
  *   textRegex  [[pattern, flags, replacement], ...]: applied to config.yaml's
  *            text after every write (a writer that reflows spacing, or
  *            rewrites a comment; the join guard tests).
@@ -167,6 +169,10 @@ if (a0 === "--run-module" && a1 === "pm.environments") {
 } else if (a0 === "config" && a1 === "unset") {
   // The real CLI's shape: exit 1 "Config key not set" when absent.
   if (a2 === undefined) die("Usage: hermes config unset <key>", 1);
+  if (knobs.unsetNoop === "on") {
+    console.log(`✓ Unset ${a2} from ${cfgPath}`);
+    process.exit(0);
+  }
   const d = read();
   const parts = (a2 as string).split(".");
   const parent = lookup(d, parts.slice(0, -1).join("."));

@@ -1017,10 +1017,11 @@ is ever made; the channel goes live when their gateway next starts.
 `--restart-gateway` restarts their gateway with `launchctl kickstart -k`
 only when it is provably launchd-managed for this home (else
 `restart_not_safe`, nothing done). `--remove` is the only reversal (there is
-no Stop): it runs the channel's `uninstall.sh` and requires config.yaml to
-be byte-equal to the installer's pre-install copy, taken before the join
-wrote anything. An edit made while joined is kept by the uninstaller, not
-overwritten, and Remove then fails `remove_incomplete` saying so. A joined
+no Stop): it runs the channel's `uninstall.sh` and requires that none of
+Burrow's parts remain. Untouched, config.yaml must be byte-equal to the
+installer's pre-install copy, taken before the join wrote anything
+(`config: restored`). An edit made while joined is kept, never overwritten,
+and Remove still succeeds (`config: kept_your_edits`). A joined
 agent's `status --json` row carries `mode: joined` and `actions: [remove]`;
 `restore` and `watch` skip it.
 A SEPARATE copy (`--install-hermes`) is refused `launcher_exists` while any

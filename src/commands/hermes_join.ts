@@ -86,6 +86,14 @@ export interface JoinRemoveDocument {
   removed: JoinRemoveEntry[];
   /** Saved .env values written back, by NAME. */
   restored_env_keys: string[];
+  /**
+   * What became of config.yaml (null until Remove got that far):
+   * `restored`: byte-equal to the pre-install copy the installer took before
+   * the join wrote anything. `kept_your_edits`: it was edited while joined, so
+   * the uninstaller kept it as it is and removed only Burrow's keys; Remove
+   * still succeeds once none of Burrow's parts remain.
+   */
+  config: "restored" | "kept_your_edits" | null;
   /** Hermes's own files Remove leaves in place: the mcp package in its Python, and its config backups. */
   left: JoinRemoveEntry[];
   gateway: GatewayInfo | null;
@@ -291,6 +299,7 @@ export async function runJoinRemove(args: string[], deps: HermesDeps): Promise<n
     hermes_home: null,
     removed: [],
     restored_env_keys: [],
+    config: null,
     left: [],
     gateway: null,
     restart_needed: false,
@@ -384,21 +393,22 @@ export async function runJoinRemove(args: string[], deps: HermesDeps): Promise<n
       doc.restored_env_keys = prior.map(([k]) => k);
     }
 
-    // (d) Verify. config.yaml must be the pre-install copy, byte for byte.
+    // (d) Verify. Untouched, config.yaml must be the pre-install copy, byte for byte (`restored`).
+    // An edit made while joined is the person's: the uninstaller kept it (it never overwrites
+    // one), and Remove succeeds as long as none of Burrow's parts remain (checked below).
     const problems: string[] = [];
     const edited = /edited after the install/.test(u.stderr);
+    let config: JoinRemoveDocument["config"] = null;
     if (record.config_existed === "1" || (record.config_existed === undefined && preBytes !== null)) {
       const now = existsSync(configPath) ? readFileSync(configPath) : null;
       if (preBytes === null) problems.push(`the pre-install copy ${preCopy} is missing, so ${configPath} could not be checked`);
-      else if (now === null || !now.equals(preBytes)) {
-        problems.push(
-          edited
-            ? `${configPath} was edited after the join, so the uninstaller kept those edits and removed only Burrow's keys; it is not the pre-install copy`
-            : `${configPath} differs from the pre-install copy`,
-        );
-      }
+      else if (now !== null && now.equals(preBytes)) config = "restored";
+      else if (edited && now !== null) config = "kept_your_edits";
+      else problems.push(`${configPath} differs from the pre-install copy`);
     } else if (record.config_existed === "0") {
-      if (existsSync(configPath) && !edited) problems.push(`${configPath} did not exist before the join and is still present`);
+      if (!existsSync(configPath)) config = "restored";
+      else if (edited) config = "kept_your_edits";
+      else problems.push(`${configPath} did not exist before the join and is still present`);
     } else {
       problems.push(`no install record under ${recordDir}, so ${configPath} could not be checked against its pre-install copy`);
     }
@@ -412,12 +422,17 @@ export async function runJoinRemove(args: string[], deps: HermesDeps): Promise<n
       }
     })();
     if (lookupKey(configAfter, `mcp_servers.${MCP_SERVER_NAME}`) !== undefined) problems.push(`${configPath} still has mcp_servers.${MCP_SERVER_NAME}`);
+    const toolsetAfter = lookupKey(configAfter, TOOLSET_KEY);
+    if (toolsetAfter !== undefined && joinRec?.toolset !== undefined && canonicalJson(toolsetAfter) === canonicalJson(joinRec.toolset)) {
+      problems.push(`${configPath} still has the ${TOOLSET_KEY} value the join wrote`);
+    }
     const restored = new Set(doc.restored_env_keys);
     const leftover = envNonSecretValues(readText(envPath)).names.filter((n) => CHANNEL_ENV_NAMES.test(n) && !restored.has(n));
     if (leftover.length > 0) problems.push(`${envPath} still names ${leftover.join(", ")}`);
     if (problems.length > 0) {
       return fail("remove_incomplete", `Remove did not fully reverse the join (the joined record is kept, so it can be run again): ${problems.join("; ")}`, 1, u);
     }
+    doc.config = config;
 
     // (e) Forget the join.
     const rec = readAgentRecordExact(deps.env, canonicalDir(opts.root));
@@ -444,7 +459,10 @@ export async function runJoinRemove(args: string[], deps: HermesDeps): Promise<n
     }
     doc.ok = true;
     deps.stderr(
-      `${CLI_NAME}: removed Burrow from your Hermes at ${home}; config.yaml is back to its pre-install copy` +
+      `${CLI_NAME}: removed Burrow from your Hermes at ${home}; ` +
+        (doc.config === "kept_your_edits"
+          ? "config.yaml was edited while Burrow was added, so it was kept with your edits (only Burrow's keys were removed)"
+          : "config.yaml is back to its pre-install copy") +
         (doc.restart_needed ? `; your gateway (pid ${doc.gateway.pid}) still has the channel loaded until it restarts` : "") +
         "\n",
     );

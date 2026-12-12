@@ -49,8 +49,11 @@ if [ -e "$HH/plugins/burrow-platform" ]; then
 fi
 RECORD_DIR="$HH/.suite-channel"
 [ ! -f "$RECORD_DIR/record" ] || "$HB" __stub-uninstall-config "$RECORD_DIR" >&2
+# Failure knob (the remove_incomplete tests): `keep-token` in $HOME/uninstaller-knob leaves the token file.
+KNOB=""
+[ ! -f "$HOME/uninstaller-knob" ] || read -r KNOB <"$HOME/uninstaller-knob" || true
 TP="$HH/mcp-tokens/burrow-platform.runtime-token"
-[ ! -e "$TP" ] || { rm -f "$TP"; log "removed the token file $TP"; }
+[ "$KNOB" = keep-token ] || [ ! -e "$TP" ] || { rm -f "$TP"; log "removed the token file $TP"; }
 ENV_CREATED=0
 if [ -f "$RECORD_DIR/record" ]; then
   ! grep -qx 'mcp_tokens_existed=0' "$RECORD_DIR/record" || rmdir "$HH/mcp-tokens" 2>/dev/null || true

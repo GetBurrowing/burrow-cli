@@ -65,16 +65,18 @@ minor bump.
   holds what the join wrote; runs the pinned checkout's `uninstall.sh
   --hermes-home H --hermes BIN --python PY` (last line
   `burrow-channel-hermes: uninstalled`); writes back the saved `.env` values;
-  then verifies config.yaml is BYTE-equal to `.suite-channel/config.yaml.pre-install`
-  (taken by the installer before the join wrote anything), the token file is
-  gone and no BURROW_/SUITE_ key is left, else `remove_incomplete` naming
-  what differs. Then it forgets the joined record and the join file. It
+  then verifies that none of Burrow's parts remain (token file, BURROW_/SUITE_
+  .env keys, the plugin, `mcp_servers.burrow`, the toolset value the join
+  wrote), else `remove_incomplete` naming what is left. Untouched,
+  config.yaml must be BYTE-equal to `.suite-channel/config.yaml.pre-install`
+  (taken by the installer before the join wrote anything): `config:
+  restored`. Edited while joined (by the person, or by Hermes beyond
+  spacing), the uninstaller never overwrites it: it keeps the edits and
+  removes only Burrow's keys, and Remove still succeeds with `config:
+  kept_your_edits`. Then it forgets the joined record and the join file. It
   leaves the mcp package and Hermes's `backups/config/*` (reported in
   `left`), never stops or restarts the gateway, and reports `restart_needed`.
-  If config.yaml was edited while joined (by the person or by Hermes beyond
-  spacing), the uninstaller does NOT overwrite it: it keeps the edits, removes
-  only Burrow's keys, and Remove fails `remove_incomplete` saying so.
-  Document: `{contract_version, ok, hermes_home, removed, restored_env_keys, left, gateway, restart_needed, human_steps, error}`.
+  Document: `{contract_version, ok, hermes_home, removed, restored_env_keys, config, left, gateway, restart_needed, human_steps, error}`.
 - **`status --json`**: a joined agent's row adds `mode: joined`,
   `hermes_home`, `gateway_state`, `gateway_pid`, `gateway_supervisor`,
   `restart_needed` (a channel part changed after the gateway's start) and

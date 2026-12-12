@@ -3058,6 +3058,7 @@ describe("--join stage 2: restart only under launchd, Remove reverses the join, 
     expect(d.left.map((l) => l.kind)).toEqual(["mcp_package", "hermes_backups"]);
     expect(d.removed.map((r) => r.kind)).toContain("toolset");
     expect(d.restart_needed).toBe(false);
+    expect(d.config).toBe("restored");
     // The uninstaller ran from the pinned checkout with --hermes-home, --hermes and --python.
     const argv = readFileSync(join(home, "uninstaller-calls", "1", "argv"), "utf8").split("\0");
     expect(argv.slice(0, 4)).toEqual(["--hermes-home", theirs, "--hermes", STUB_HERMES]);
@@ -3076,15 +3077,64 @@ describe("--join stage 2: restart only under launchd, Remove reverses the join, 
     expect(d.human_steps.map((s) => s.kind)).toEqual(["restart_gateway"]);
   });
 
-  test("an edit made while joined is KEPT by the uninstaller, and Remove says so (remove_incomplete), never overwriting it", async () => {
+  /** Every Burrow part is gone from the home, and the join is forgotten. */
+  function expectNoBurrowParts(): void {
+    expect(existsSync(tokenFilePath(theirs))).toBe(false);
+    expect(channelEnvNames()).toEqual([]);
+    expect(existsSync(join(theirs, "plugins", "burrow-platform"))).toBe(false);
+    const cfg = parseYaml(readFileSync(join(theirs, "config.yaml"), "utf8")) as Record<string, unknown>;
+    expect(lookupKey(cfg, "mcp_servers.burrow")).toBeUndefined();
+    expect(lookupKey(cfg, TOOLSET_KEY)).toBeUndefined();
+    expect(readAgentRecordExact(makeDeps().env, root)).toBeNull();
+    expect(existsSync(join(root, ".burrow-hermes-join.json"))).toBe(false);
+  }
+
+  test("REMOVE KEEPS YOUR EDITS: a model-block edit made while joined is kept, every Burrow part goes, and Remove succeeds", async () => {
+    await joinNow();
+    const now = readFileSync(join(theirs, "config.yaml"), "utf8");
+    writeFileSync(join(theirs, "config.yaml"), now.replace("'anthropic/claude-x'", "'my-new-model'"));
+    const o = out();
+    expect(await runHermes([...base(), "--remove", "--json"], makeDeps({ stdout: o.stdout, gatewayProbe: launchd({}, {}).deps }))).toBe(0);
+    const d = o.doc<JoinRemoveDocument>();
+    expect(d).toMatchObject({ ok: true, error: null, config: "kept_your_edits" });
+    expect(readFileSync(join(theirs, "config.yaml"), "utf8")).toContain("default: 'my-new-model'");
+    expectNoBurrowParts();
+    // A second Remove finds nothing joined and nothing of Burrow's.
+  });
+
+  test("an edit outside the model block is kept the same way", async () => {
     await joinNow();
     const now = readFileSync(join(theirs, "config.yaml"), "utf8");
     writeFileSync(join(theirs, "config.yaml"), now.replace("backend: local", "backend: docker"));
     const o = out();
+    expect(await runHermes([...base(), "--remove", "--json"], makeDeps({ stdout: o.stdout, gatewayProbe: launchd({}, {}).deps }))).toBe(0);
+    expect(o.doc<JoinRemoveDocument>().config).toBe("kept_your_edits");
+    expect(readFileSync(join(theirs, "config.yaml"), "utf8")).toContain("backend: docker");
+    expectNoBurrowParts();
+  });
+
+  test("the toolset value the join wrote, left in place, is a Burrow part: remove_incomplete", async () => {
+    await joinNow();
+    // A Hermes whose `config unset` silently does nothing: the toolset key (and the MCP entry) stay.
+    writeFileSync(join(home, "hermes-stub-knobs.json"), JSON.stringify({ roundtrip: "document", backups: "on", unsetNoop: "on" }));
+    const o = out();
     expect(await runHermes([...base(), "--remove", "--json"], makeDeps({ stdout: o.stdout, gatewayProbe: launchd({}, {}).deps }))).toBe(1);
     const d = o.doc<JoinRemoveDocument>();
     expect(d.error?.code).toBe("remove_incomplete");
-    expect(d.error?.message).toMatch(/edited after the join/);
+    expect(d.error?.message).toContain(`still has the ${TOOLSET_KEY} value the join wrote`);
+  });
+
+  test("an edit while joined AND a Burrow part left behind: still remove_incomplete, naming what is left", async () => {
+    await joinNow();
+    const now = readFileSync(join(theirs, "config.yaml"), "utf8");
+    writeFileSync(join(theirs, "config.yaml"), now.replace("backend: local", "backend: docker"));
+    writeFileSync(join(home, "uninstaller-knob"), "keep-token\n");
+    const o = out();
+    expect(await runHermes([...base(), "--remove", "--json"], makeDeps({ stdout: o.stdout, gatewayProbe: launchd({}, {}).deps }))).toBe(1);
+    const d = o.doc<JoinRemoveDocument>();
+    expect(d.error?.code).toBe("remove_incomplete");
+    expect(d.error?.message).toContain(`the token file ${tokenFilePath(theirs)} is still present`);
+    expect(d.config).toBeNull();
     expect(readFileSync(join(theirs, "config.yaml"), "utf8")).toContain("backend: docker");
     // The joined record is kept, so Remove can be run again.
     expect(readAgentRecordExact(makeDeps().env, root)?.record.mode).toBe("joined");
@@ -3162,8 +3212,7 @@ describe("--join stage 2: restart only under launchd, Remove reverses the join, 
     // A Remove left incomplete reports the uninstaller's last lines.
     rmSync(join(theirs, "gateway.pid"));
     await joinNow();
-    const now = readFileSync(join(theirs, "config.yaml"), "utf8");
-    writeFileSync(join(theirs, "config.yaml"), now.replace("backend: local", "backend: docker"));
+    writeFileSync(join(home, "uninstaller-knob"), "keep-token\n");
     const o2 = out();
     expect(await runHermes([...base(), "--remove", "--json"], makeDeps({ stdout: o2.stdout, gatewayProbe: launchd({}, {}).deps }))).toBe(1);
     const d = o2.doc<JoinRemoveDocument>();
