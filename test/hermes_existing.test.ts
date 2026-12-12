@@ -193,8 +193,15 @@ describe("the detection table", () => {
     const forApp = (await harnessDocument(d, dir, true)).harnesses.find((r) => r.kind === "hermes");
     expect(forApp?.existing?.map((e) => e.hermes_home)).toEqual([join(home, ".hermes")]);
     expect(forApp?.launchers_present).toEqual([]);
+    // No launcher, but a Hermes found: a separate copy would ADD launchers; nothing blocks it.
+    expect(forApp).toMatchObject({ separate_copy_blocked_by: [], separate_copy_adds_launchers: true });
+    mkdirSync(join(home, ".local", "bin"), { recursive: true });
+    writeFileSync(join(home, ".local", "bin", "hermes"), "#!/bin/sh\n");
+    const blocked = (await harnessDocument(d, dir, true)).harnesses.find((r) => r.kind === "hermes");
+    expect(blocked).toMatchObject({ separate_copy_blocked_by: [join(home, ".local", "bin", "hermes")], separate_copy_adds_launchers: false });
     const plain = (await harnessDocument(d, dir)).harnesses.find((r) => r.kind === "hermes");
     expect(plain !== undefined && "existing" in plain).toBe(false);
+    expect(plain !== undefined && "separate_copy_blocked_by" in plain).toBe(false);
     for (const r of (await harnessDocument(d, dir, true)).harnesses) if (r.kind !== "hermes") expect("existing" in r).toBe(false);
   });
 });

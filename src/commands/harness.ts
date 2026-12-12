@@ -29,7 +29,7 @@ import { accessSync, constants, existsSync, readFileSync, statSync } from "node:
 import { delimiter, join, resolve } from "node:path";
 import { harnessChildEnv } from "../harness_env.ts";
 import { classifyClaudeAuthStatus, classifyCodexLoginStatus, type LoggedIn } from "../harness_login.ts";
-import { detectExistingHermes, gatewayProbeDeps, type ExistingHermes, type GatewayProbeDeps } from "../hermes_existing.ts";
+import { detectExistingHermes, existingLaunchers, gatewayProbeDeps, type ExistingHermes, type GatewayProbeDeps } from "../hermes_existing.ts";
 import { listAgentConnections } from "../agent_connections.ts";
 import { parseConfig } from "../config.ts";
 import { CLI_NAME } from "../version.ts";
@@ -96,6 +96,19 @@ export interface HarnessRow {
   existing?: ExistingHermes[];
   /** 0.29.0, additive, hermes row only, `--for-app` only: the upstream launchers present in ~/.local/bin. */
   launchers_present?: string[];
+  /**
+   * 0.29.0, additive, hermes row only, `--for-app` only: the launchers that
+   * block a SEPARATE copy (`burrow hermes --install-hermes` refuses
+   * `launcher_exists` while any exists; by lstat, so a dangling link counts).
+   * Empty when a separate copy can be installed.
+   */
+  separate_copy_blocked_by?: string[];
+  /**
+   * 0.29.0, additive: true when no launcher exists but a Hermes was found
+   * elsewhere, so a separate copy WOULD publish ~/.local/bin launchers that
+   * then shadow or sit beside it. The app says so before offering it.
+   */
+  separate_copy_adds_launchers?: boolean;
 }
 
 /** What the pinned upstream Hermes installer needs on PATH (it checks git and curl; it is a bash script). */
@@ -340,7 +353,16 @@ export async function harnessRow(deps: HarnessDeps, kind: HarnessKind, root: str
     install,
     notes,
     ...(kind === "hermes" ? { hermes_installable: missing.length === 0, hermes_missing_prerequisites: missing } : {}),
-    ...(detected !== null ? detected : {}),
+    ...(detected !== null
+      ? (() => {
+          const blocked = existingLaunchers(deps.env);
+          return {
+            ...detected,
+            separate_copy_blocked_by: blocked,
+            separate_copy_adds_launchers: blocked.length === 0 && (detected.existing.length > 0 || found || foundOffPath),
+          };
+        })()
+      : {}),
   };
 }
 

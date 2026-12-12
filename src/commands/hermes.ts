@@ -101,6 +101,7 @@ import {
   refused,
   type HumanStep,
   type StampAction,
+  type StampError,
   type StampIO,
   type ValidationCheck,
   type ValidationVerdict,
@@ -119,7 +120,9 @@ import { httpsCloneUrl } from "../repo_source.ts";
 import { classifyPullFailure, noGitPrompt, pullRemedyLines } from "./init.ts";
 import { loadRoster, recordLaunch, recordLaunchTerminal, liveRestoreDeps, type RestoreDeps } from "./restore.ts";
 import { readAgentRecordExact, writeAgentRecord } from "../agent_connections.ts";
+import { childLastLines, scrubContext, scrubText } from "../scrub.ts";
 import {
+  existingLaunchers,
   MANAGED_HERMES_BIN_REL,
   envNonSecretValues,
   liveGatewayProbeDeps,
@@ -305,6 +308,10 @@ export function isOperatorToolset(current: unknown): boolean {
 
 /** Where `--install-hermes` leaves the launcher, relative to HERMES_HOME. */
 export const MANAGED_HERMES_BIN = MANAGED_HERMES_BIN_REL;
+
+/** The stamp/detach error code for a separate install refused because a launcher already exists (hermes_existing.ts existingLaunchers). */
+export const LAUNCHER_EXISTS_CODE = "launcher_exists";
+export { existingLaunchers };
 
 /** What the upstream installer writes outside HERMES_HOME (install.sh:628-649, _launchers.py:549). */
 export const OUTSIDE_HOME_WRITES =
@@ -1361,7 +1368,17 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
   const channelRepo = deps.channelRepo ?? hermesChannelRepo(deps.env);
   const checkout = (): string => channelCheckoutDir(deps.env);
   const fail = (code: string, message: string): StampFailure =>
-    new StampFailure(EXIT_FAILED, code, redact(message, state.secrets));
+    new StampFailure(EXIT_FAILED, code, redact(scrubText(message, scrubContext(state.secrets, ctx.opts?.hermesHome)), state.secrets));
+  /**
+   * A failure that came from a child tool: the message, plus `last_lines`
+   * (its last 8 non-empty stderr+stdout lines, ANSI stripped and scrubbed).
+   */
+  const failChild = (code: string, message: string, r: { stdout: string; stderr: string }): StampFailure => {
+    const sc = scrubContext(state.secrets, ctx.opts?.hermesHome);
+    return new StampFailure(EXIT_FAILED, code, redact(scrubText(message, sc), state.secrets), [], {
+      last_lines: childLastLines(r.stderr, r.stdout, sc).map((l) => redact(l, state.secrets)),
+    });
+  };
 
   const spawn = async (argv: string[], extra: { cwd?: string; stdinSecret?: string; env?: Record<string, string> } = {}) =>
     await spawnHarness(argv, {
@@ -1372,6 +1389,20 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     });
 
   async function installHermes(): Promise<void> {
+    // NO-CLOBBER, before anything is fetched or written: the upstream installer publishes
+    // ~/.local/bin/{hermes,hermes-agent,hermes-acp}, and a person's own launcher there is never
+    // replaced, moved or renamed to make room (see existingLaunchers).
+    const blocking = existingLaunchers(deps.env);
+    if (blocking.length > 0) {
+      throw new StampFailure(
+        EXIT_REFUSED,
+        LAUNCHER_EXISTS_CODE,
+        `a separate Hermes copy would publish its own launchers, and these already exist: ${blocking.join(", ")}. ` +
+          `Nothing was fetched or written. Use your existing Hermes instead (--join), or remove those launchers yourself first.`,
+        [],
+        { paths: blocking },
+      );
+    }
     const home = opts().hermesHome;
     const source = deps.hermesInstaller ?? HERMES_INSTALLER_URL;
     const dir = dataEntry("hermes-agent", deps.env);
@@ -1399,7 +1430,7 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     if (r.stderr !== "") deps.stderr(r.stderr.endsWith("\n") ? r.stderr : `${r.stderr}\n`);
     if (r.stdout !== "") deps.stderr(r.stdout.endsWith("\n") ? r.stdout : `${r.stdout}\n`);
     if (r.exitCode !== 0) {
-      throw fail("hermes_install_failed", `the upstream Hermes installer exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`);
+      throw failChild("hermes_install_failed", `the upstream Hermes installer exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`, r);
     }
     state.installedNow = true;
     warn("installer_wrote_outside_home", `the upstream Hermes installer wrote outside HERMES_HOME: ${OUTSIDE_HOME_WRITES}`);
@@ -1453,21 +1484,22 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     if (!existsSync(join(dir, ".git"))) {
       mkdirSync(dirname(dir), { recursive: true });
       const r = await spawn(["git", "clone", "--quiet", channelRepo, dir], { env });
-      if (r.exitCode !== 0) throw fail("plugin_clone_failed", `git clone ${channelRepo} failed: ${(r.stderr || r.stdout).trim()}`);
+      if (r.exitCode !== 0) throw failChild("plugin_clone_failed", `git clone ${channelRepo} failed: ${lastLine(r.stderr || r.stdout)}`, r);
     }
     const has = await spawn(["git", "-C", dir, "cat-file", "-e", `${channelRef}^{commit}`], { env });
     if (has.exitCode !== 0) {
       const f = await spawn(["git", "-C", dir, "fetch", "--quiet", "origin"], { env });
       if (f.exitCode !== 0) {
         const detail = f.stderr || f.stdout;
-        throw fail(
+        throw failChild(
           "plugin_fetch_failed",
           [`the plugin checkout at ${dir} could not fetch ${channelRef}:`, detail.trim(), ...pullRemedyLines(classifyPullFailure(detail), dir, HERMES_CHANNEL_REPO_NAME, deps.env)].join("\n"),
+          f,
         );
       }
     }
     const co = await spawn(["git", "-C", dir, "checkout", "--quiet", "--detach", channelRef], { env });
-    if (co.exitCode !== 0) throw fail("plugin_checkout_failed", `git checkout ${channelRef} in ${dir} failed: ${co.stderr.trim()}`);
+    if (co.exitCode !== 0) throw failChild("plugin_checkout_failed", `git checkout ${channelRef} in ${dir} failed: ${lastLine(co.stderr)}`, co);
   }
 
   async function runInstaller(inputs: StampInputs): Promise<void> {
@@ -1511,10 +1543,10 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
       deps.stderr(`${line}\n`);
     }
     if (r.exitCode !== 0) {
-      throw fail("channel_install_failed", `the burrow-channel-hermes installer exited ${r.exitCode}: ${lastLine(r.stderr)}`);
+      throw failChild("channel_install_failed", `the burrow-channel-hermes installer exited ${r.exitCode}: ${lastLine(r.stderr)}`, r);
     }
     if (lastLine(r.stdout) !== INSTALLER_RESULT_LINE) {
-      throw fail("channel_install_unparseable", `the burrow-channel-hermes installer did not end with "${INSTALLER_RESULT_LINE}": ${lastLine(r.stdout)}`);
+      throw failChild("channel_install_unparseable", `the burrow-channel-hermes installer did not end with "${INSTALLER_RESULT_LINE}": ${lastLine(r.stdout)}`, r);
     }
   }
 
@@ -1584,10 +1616,11 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
       }
     }
     if (r.exitCode !== 0 || !(await importsMcp(py))) {
-      throw fail(
+      throw failChild(
         "mcp_sdk_install_failed",
         `could not install ${MCP_SDK_PIN} into ${py} (tried ${how}): ${lastLine(r.stderr || r.stdout)}. ` +
           `The venv may lack pip; install uv, or run: uv pip install --python ${py} ${MCP_SDK_PIN}`,
+        r,
       );
     }
   }
@@ -1635,7 +1668,7 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
       if (bin === null) return null;
       state.bin = bin;
       const r = await spawn([bin, "--version"]);
-      if (r.exitCode !== 0) throw fail("harness_broken", `${bin} --version exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`);
+      if (r.exitCode !== 0) throw failChild("harness_broken", `${bin} --version exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`, r);
       // The install's own commit, from git, when it is a git checkout; the
       // --version line's local token otherwise (never its `upstream` token).
       const dir = parseHermesInstallDir(r.stdout);
@@ -1813,7 +1846,7 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
           `AND restoring ${home} failed, so these paths are NOT as they were before this start:\n` +
           failed.map((l) => `  ${l}`).join("\n") +
           `\nThe snapshot is kept at ${snapshot.dir}.`;
-        if (e instanceof StampFailure) throw new StampFailure(e.exitCode, e.code, redact(both, state.secrets), e.humanSteps);
+        if (e instanceof StampFailure) throw new StampFailure(e.exitCode, e.code, redact(both, state.secrets), e.humanSteps, e.extra);
         throw fail("rename_restore_failed", both);
       }
       snapshot.discard();
@@ -2052,7 +2085,7 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
       const value = wanted.get(a.target) as string;
       const r = await spawn([bin, "config", "set", a.target, value]);
       guard?.check();
-      if (r.exitCode !== 0) throw fail("config_set_failed", `hermes config set ${a.target} exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`);
+      if (r.exitCode !== 0) throw failChild("config_set_failed", `hermes config set ${a.target} exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`, r);
     }
     const config = readHermesConfig(home);
     for (const [key, value] of wanted) {
@@ -2069,7 +2102,7 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
       if (a.kind !== "config_set" || value === undefined || a.outcome === "unchanged") continue;
       const r = await spawn([bin, "config", "set", a.target, value]);
       guard?.check();
-      if (r.exitCode !== 0) throw fail("config_set_failed", `hermes config set ${a.target} exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`);
+      if (r.exitCode !== 0) throw failChild("config_set_failed", `hermes config set ${a.target} exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`, r);
       const now = lookupKey(readHermesConfig(home), a.target);
       if (!sameConfigValue(now, value)) throw fail("config_set_ineffective", `hermes config set ${a.target} exited 0 but config.yaml does not hold the value`);
       a.applied = true;
@@ -2082,7 +2115,7 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
       const argv = o.fullToolset ? [bin, "config", "unset", TOOLSET_KEY] : [bin, "config", "set", TOOLSET_KEY, JSON.stringify(HEADLESS_TOOLSET)];
       const r = await spawn(argv);
       guard?.check();
-      if (r.exitCode !== 0) throw fail("config_set_failed", `hermes config ${argv[2]} ${TOOLSET_KEY} exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`);
+      if (r.exitCode !== 0) throw failChild("config_set_failed", `hermes config ${argv[2]} ${TOOLSET_KEY} exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`, r);
       const now = lookupKey(readHermesConfig(home), TOOLSET_KEY);
       const held = o.fullToolset ? now === undefined || now === null : isHeadlessToolset(now);
       if (!held) throw fail("config_set_ineffective", `hermes config ${argv[2]} ${TOOLSET_KEY} exited 0 but config.yaml does not reflect it`);
@@ -2390,7 +2423,8 @@ export interface HermesDetachDocument extends DetachBase {
   outcome: DetachOutcome | null;
   stamp: { verdict: Verdict; changed: boolean } | null;
   warnings: DetachWarning[];
-  error: { code: string; message: string } | null;
+  /** `last_lines` and `paths` (0.29.0, additive) as the stamp reports them (StampError). */
+  error: StampError | null;
   human_steps: HumanStep[];
   /** Present only when a live session was restarted, and why. */
   restarted?: "token_changed";
@@ -2412,7 +2446,8 @@ export interface JoinDryRunDocument {
   receipt: JoinReceiptEntry[];
   wont_change: string[];
   warnings: DetachWarning[];
-  error: { code: string; message: string } | null;
+  /** `last_lines` and `paths` (0.29.0, additive) as the stamp reports them (StampError). */
+  error: StampError | null;
 }
 
 /** Whether a receipt changes the channel itself (a running gateway must restart to load it). */

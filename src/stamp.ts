@@ -464,7 +464,8 @@ export async function runStamp(
   const { result } = progress;
   if (failure !== null) {
     result.ok = false;
-    result.error = { code: failure.code, message: redact(failure.message, progress.secrets) };
+    result.error = failure.toError(redact(failure.message, progress.secrets));
+    if (result.error.last_lines !== undefined) result.error.last_lines = result.error.last_lines.map((l) => redact(l, progress.secrets));
     result.human_steps.push(...failure.humanSteps);
     let record: StampAction | null = null;
     if (progress.writesStarted && progress.draft !== null) {

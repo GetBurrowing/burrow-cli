@@ -82,6 +82,27 @@ minor bump.
   `ps`, never a lock), never a missing Burrow session; `channel` comes from
   their `logs/gateway.log` since the gateway's start.
 - **`burrow restore` and `burrow watch` skip joined agents.**
+- **A separate copy never replaces a launcher.** `burrow hermes
+  --install-hermes` refuses `launcher_exists` (exit 2, `error.paths`) when
+  any of `~/.local/bin/hermes`, `hermes-agent` or `hermes-acp` exists (by
+  lstat), BEFORE anything is fetched or written. Upstream `install.sh` at
+  fdec926e has no option to skip publishing them (only config.yaml
+  `cli.expose_on_path: false`), so Burrow refuses rather than rely on its
+  ownership check. The harness `--for-app` hermes row adds
+  `separate_copy_blocked_by` and `separate_copy_adds_launchers`.
+- **`error.last_lines`** (additive) on every failure that came from a child
+  tool, in the stamp result and every hermes document: the upstream
+  installer, the channel installer, git (clone/fetch/checkout), the mcp
+  SDK install, `hermes config set`/`unset`, `hermes --version`, the channel
+  uninstaller (`remove_incomplete` included) and the restart (launchctl's
+  output, or gateway.log since the restart). The last 8 non-empty lines of
+  stderr+stdout, ANSI stripped, scrubbed.
+- **`src/scrub.ts`**: every `last_lines` and error message is scrubbed in the
+  CLI before it leaves (the app logs them as given). By value first: the
+  token and model key when held, values of .env/config.yaml keys named
+  KEY/TOKEN/SECRET/PASSWORD/AUTH, and other opaque values of 8+ characters;
+  then URL userinfo, key/token query values and opaque 20+ character path
+  segments; then `Bearer` and `key=` patterns. Replacement: `•••• hidden`.
 - **Replaced `.env` values** (BURROW_/SUITE_ URL, RUNTIME_ID, ALLOW_*) are
   saved to `<root>/.burrow-hermes-join.json` (0600) for Remove, with the
   `platform_toolsets.burrow` value the join wrote; never a token.

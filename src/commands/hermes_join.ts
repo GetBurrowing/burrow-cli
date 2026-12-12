@@ -32,7 +32,8 @@ import {
   type LaunchdReason,
 } from "../hermes_existing.ts";
 import { canonicalJson, IDENTITY_FILE } from "../stamp.ts";
-import { StampFailure, type HumanStep } from "../stamp_result.ts";
+import { StampFailure, type HumanStep, type StampError } from "../stamp_result.ts";
+import { childLastLines, scrubContext, scrubText, type ScrubContext } from "../scrub.ts";
 import { CLI_NAME } from "../version.ts";
 import {
   JOIN_PRIOR_FILE,
@@ -91,7 +92,8 @@ export interface JoinRemoveDocument {
   /** The person's gateway is running and still has the channel loaded: it unloads at its next start. */
   restart_needed: boolean;
   human_steps: HumanStep[];
-  error: { code: string; message: string } | null;
+  /** `last_lines` (0.29.0) is present for a failure from a child tool: scrubbed. */
+  error: StampError | null;
 }
 
 export type RestartOutcome = "restarted" | "refused" | "timed_out";
@@ -109,7 +111,8 @@ export interface JoinRestartDocument {
     /** What a timed-out restart was still waiting for. */
     waiting_for?: "new_pid" | "joined";
   } | null;
-  error: { code: string; message: string } | null;
+  /** `last_lines` (0.29.0): launchctl's output, or gateway.log since the restart, scrubbed. */
+  error: StampError | null;
 }
 
 function emit(deps: HermesDeps, json: boolean, doc: unknown): void {
@@ -179,9 +182,16 @@ export async function runJoinRestart(args: string[], deps: HermesDeps): Promise<
   const home = opts.hermesHome;
   doc.hermes_home = home;
   const probe = deps.gatewayProbe ?? liveGatewayProbeDeps(deps.env);
-  const refuse = (reason: NonNullable<NonNullable<JoinRestartDocument["restart"]>["reason"]>, message: string, code = "restart_not_safe", exit = 2): number => {
+  const sc = scrubContext([], home);
+  const refuse = (
+    reason: NonNullable<NonNullable<JoinRestartDocument["restart"]>["reason"]>,
+    message: string,
+    code = "restart_not_safe",
+    exit = 2,
+    lastLines?: string[],
+  ): number => {
     doc.restart = { outcome: "refused", new_pid: null, reason };
-    doc.error = { code, message };
+    doc.error = { code, message: scrubText(message, sc), ...(lastLines !== undefined ? { last_lines: lastLines } : {}) };
     deps.stderr(`${CLI_NAME}: ${message}\n`);
     emit(deps, json, doc);
     return exit;
@@ -211,7 +221,9 @@ export async function runJoinRestart(args: string[], deps: HermesDeps): Promise<
   const oldPid = check.pid as number;
   deps.stderr(`${CLI_NAME}: restarting your Hermes gateway through launchd (launchctl kickstart -k ${check.target})\n`);
   const kicked = await probe.launchctlKickstart(check.target);
-  if (kicked.exitCode !== 0) return refuse("kickstart_failed", `launchctl kickstart -k ${check.target} exited ${kicked.exitCode}`, "restart_failed", 1);
+  if (kicked.exitCode !== 0) {
+    return refuse("kickstart_failed", `launchctl kickstart -k ${check.target} exited ${kicked.exitCode}`, "restart_failed", 1, childLastLines(kicked.output ?? "", "", sc));
+  }
 
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   let newPid: number | null = null;
@@ -229,9 +241,12 @@ export async function runJoinRestart(args: string[], deps: HermesDeps): Promise<
   }
   const timedOut = (waiting: "new_pid" | "joined"): number => {
     doc.restart = { outcome: "timed_out", new_pid: newPid, waiting_for: waiting };
+    const text = readText(logPath) ?? "";
     doc.error = {
       code: "restart_timed_out",
       message: waiting === "new_pid" ? "launchd was asked to restart the gateway, but no new gateway pid appeared within 60 s" : "the gateway restarted, but the Burrow channel did not report joining within 60 s",
+      // What the gateway logged since the restart (scrubbed).
+      last_lines: childLastLines(text.length >= offset ? text.slice(offset) : text, "", sc),
     };
     deps.stderr(`${CLI_NAME}: ${doc.error.message}\n`);
     emit(deps, json, doc);
@@ -291,9 +306,11 @@ export async function runJoinRemove(args: string[], deps: HermesDeps): Promise<n
   const opts = parsed;
   const home = opts.hermesHome;
   doc.hermes_home = home;
-  const fail = (code: string, message: string, exit = 1): number => {
-    doc.error = { code, message };
-    deps.stderr(`${CLI_NAME}: ${message}\n`);
+  let sc: ScrubContext = scrubContext([], home);
+  const fail = (code: string, message: string, exit = 1, child?: { stdout: string; stderr: string }): number => {
+    const clean = scrubText(message, sc);
+    doc.error = { code, message: clean, ...(child !== undefined ? { last_lines: childLastLines(child.stderr, child.stdout, sc) } : {}) };
+    deps.stderr(`${CLI_NAME}: ${clean}\n`);
     emit(deps, json, doc);
     return exit;
   };
@@ -336,21 +353,23 @@ export async function runJoinRemove(args: string[], deps: HermesDeps): Promise<n
     const toolsetNow = lookupKey(configBefore, TOOLSET_KEY);
     if (toolsetNow !== undefined && joinRec?.toolset !== undefined && canonicalJson(toolsetNow) === canonicalJson(joinRec.toolset)) {
       const r = await spawn([bin, "config", "unset", TOOLSET_KEY]);
-      if (r.exitCode !== 0) return fail("config_unset_failed", `hermes config unset ${TOOLSET_KEY} exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`);
+      if (r.exitCode !== 0) return fail("config_unset_failed", `hermes config unset ${TOOLSET_KEY} exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`, 1, r);
       doc.removed.push({ kind: "toolset", path: configPath, keys: [TOOLSET_KEY] });
     } else if (toolsetNow !== undefined) {
       deps.stderr(`${CLI_NAME}: ${TOOLSET_KEY} holds a value this join did not write; left as it is\n`);
     }
 
-    // (b) The pinned channel checkout's own uninstaller.
+    // (b) The pinned channel checkout's own uninstaller. The scrub context is read first: the
+    // uninstaller removes the .env values it must still be able to hide.
+    sc = scrubContext([], home);
     const u = await spawn(["bash", uninstaller, "--hermes-home", home, "--hermes", bin, "--python", py], checkout);
     for (const line of u.stderr.split("\n")) {
       if (line.trim() === "" || /gateway restart/.test(line)) continue;
-      deps.stderr(`${line}\n`);
+      deps.stderr(`${scrubText(line, sc)}\n`);
     }
-    if (u.exitCode !== 0) return fail("channel_uninstall_failed", `the burrow-channel-hermes uninstaller exited ${u.exitCode}: ${lastLine(u.stderr)}`);
+    if (u.exitCode !== 0) return fail("channel_uninstall_failed", `the burrow-channel-hermes uninstaller exited ${u.exitCode}: ${lastLine(u.stderr)}`, 1, u);
     if (lastLine(u.stdout) !== UNINSTALLER_RESULT_LINE) {
-      return fail("channel_uninstall_unparseable", `the burrow-channel-hermes uninstaller did not end with "${UNINSTALLER_RESULT_LINE}": ${lastLine(u.stdout)}`);
+      return fail("channel_uninstall_unparseable", `the burrow-channel-hermes uninstaller did not end with "${UNINSTALLER_RESULT_LINE}": ${lastLine(u.stdout)}`, 1, u);
     }
 
     // (c) The .env values the join replaced, written back.
@@ -397,7 +416,7 @@ export async function runJoinRemove(args: string[], deps: HermesDeps): Promise<n
     const leftover = envNonSecretValues(readText(envPath)).names.filter((n) => CHANNEL_ENV_NAMES.test(n) && !restored.has(n));
     if (leftover.length > 0) problems.push(`${envPath} still names ${leftover.join(", ")}`);
     if (problems.length > 0) {
-      return fail("remove_incomplete", `Remove did not fully reverse the join (the joined record is kept, so it can be run again): ${problems.join("; ")}`);
+      return fail("remove_incomplete", `Remove did not fully reverse the join (the joined record is kept, so it can be run again): ${problems.join("; ")}`, 1, u);
     }
 
     // (e) Forget the join.
@@ -432,7 +451,12 @@ export async function runJoinRemove(args: string[], deps: HermesDeps): Promise<n
     emit(deps, json, doc);
     return 0;
   } catch (e) {
-    if (e instanceof StampFailure) return fail(e.code, e.message, e.exitCode);
+    if (e instanceof StampFailure) {
+      doc.error = e.toError(scrubText(e.message, sc));
+      deps.stderr(`${CLI_NAME}: ${doc.error.message}\n`);
+      emit(deps, json, doc);
+      return e.exitCode;
+    }
     throw e;
   }
 }

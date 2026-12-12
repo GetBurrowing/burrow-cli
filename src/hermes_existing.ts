@@ -24,7 +24,7 @@
  *     agent root is left out.
  */
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, join, resolve, sep } from "node:path";
 
@@ -34,6 +34,29 @@ const requireLazy = createRequire(import.meta.url);
 function parseYamlText(text: string): unknown {
   const { parse } = requireLazy("yaml") as { parse: (t: string) => unknown };
   return parse(text);
+}
+
+/**
+ * The upstream launchers that already exist under `$HOME/.local/bin`, by lstat
+ * (a dangling symlink counts). MEASURED at fdec926e: scripts/install.sh has
+ * NO option to skip publishing them (its options are --branch, --commit,
+ * --dir, --hermes-home, --stage, --manifest, --json, --non-interactive,
+ * --skip-setup, --skip-browser, --include-desktop, --verbose); only
+ * config.yaml `cli.expose_on_path: false` turns publishing off, and its own
+ * code skips a launcher it does not own. Burrow refuses rather than rely on
+ * that: a person's launcher is never at stake.
+ */
+export function existingLaunchers(env: Env): string[] {
+  const home = env.HOME ?? "";
+  if (home === "") return [];
+  return HERMES_LAUNCHER_NAMES.map((n) => join(home, ".local", "bin", n)).filter((p) => {
+    try {
+      lstatSync(p);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 /** Where `--install-hermes` leaves the launcher, relative to HERMES_HOME (hermes.ts re-exports it). */
@@ -138,7 +161,7 @@ export interface GatewayProbeDeps {
    * it, and only after {@link launchdCheck} passed. Optional: a probe that
    * cannot restart anything leaves it out.
    */
-  launchctlKickstart?(target: string): Promise<{ exitCode: number }>;
+  launchctlKickstart?(target: string): Promise<{ exitCode: number; output?: string }>;
 }
 
 /** Why a gateway is not provably launchd-managed for this home; `ok` when every check holds. */
@@ -293,7 +316,7 @@ export function gatewayProbeDeps(
     },
     launchctlKickstart: async (target) => {
       const r = await run(["launchctl", "kickstart", "-k", target], { env: childEnv, timeoutMs: 30_000 });
-      return { exitCode: r.timedOut ? 124 : r.exitCode };
+      return { exitCode: r.timedOut ? 124 : r.exitCode, output: r.stdout };
     },
   };
 }

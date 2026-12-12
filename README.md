@@ -1023,6 +1023,10 @@ wrote anything. An edit made while joined is kept by the uninstaller, not
 overwritten, and Remove then fails `remove_incomplete` saying so. A joined
 agent's `status --json` row carries `mode: joined` and `actions: [remove]`;
 `restore` and `watch` skip it.
+A SEPARATE copy (`--install-hermes`) is refused `launcher_exists` while any
+`~/.local/bin/hermes*` launcher exists: Burrow never replaces one. Every
+failure from a child tool carries `error.last_lines` (its last 8 output
+lines, scrubbed by `src/scrub.ts`: `•••• hidden`).
 `--detach --json` reports `outcome: joined` and
 `join: {hermes_home, gateway: {state, pid, supervisor, label}, restart_needed, receipt}`.
 `--dry-run --json` writes nothing and prints

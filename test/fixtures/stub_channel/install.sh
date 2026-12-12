@@ -21,6 +21,8 @@
 #   fail-early   exit 1 before writing anything
 #   fail-late    write every new name (token, .env, plugin, enable, MCP entry), then exit 1
 #   token-0644   do everything, then leave the token file mode 0644 and succeed
+#   fail-leak    print the token it read (and a URL with userinfo) to stderr, then exit 1:
+#                a misbehaving child whose output the CLI must scrub before reporting it
 #
 # Layout knob (the --join receipt tests): when $HOME/installer-real-layout
 # exists, it also writes what the real installer writes besides the above: the
@@ -70,6 +72,11 @@ else
   printf '%s' "$TOKEN" >"$CALL/stdin"
 fi
 [ -n "$TOKEN" ] || die "the runtime token is empty"
+if [ "$KNOB" = fail-leak ]; then
+  printf 'connecting to https://agent:hunter2pass@burrow.example.invalid/x\n' >&2
+  printf 'debug: using %s\n' "$TOKEN" >&2
+  die "injected failure after reading the token (fail-leak): $TOKEN"
+fi
 
 REAL_LAYOUT=""
 [ ! -f "$HOME/installer-real-layout" ] || REAL_LAYOUT=1

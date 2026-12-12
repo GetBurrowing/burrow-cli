@@ -3146,6 +3146,31 @@ describe("--join stage 2: restart only under launchd, Remove reverses the join, 
     expect(urlsFor()).toHaveLength(1);
   });
 
+  test("restart and remove failures carry scrubbed last_lines", async () => {
+    // A kickstart that fails, printing a URL with userinfo.
+    writeFileSync(join(theirs, "gateway.pid"), "4242\n");
+    const label = plistFor(theirs);
+    const target = `gui/501/${label}`;
+    const fake = launchd({ 4242: GATEWAY }, { [target]: "\tpid = 4242\n" });
+    fake.deps.launchctlKickstart = async () => ({ exitCode: 5, output: "Could not kickstart: see https://user:s3cretpass9@log.example.invalid/x\n" });
+    const o = out();
+    expect(await runHermes([...base(), "--restart-gateway", "--json", "--runtime-id", RT], makeDeps({ gatewayProbe: fake.deps, stdout: o.stdout, sleep: async () => {} }))).toBe(1);
+    const r = o.doc<JoinRestartDocument>();
+    expect(r.error?.code).toBe("restart_failed");
+    expect(r.error?.last_lines).toEqual([`Could not kickstart: see https://•••• hidden@log.example.invalid/x`]);
+
+    // A Remove left incomplete reports the uninstaller's last lines.
+    rmSync(join(theirs, "gateway.pid"));
+    await joinNow();
+    const now = readFileSync(join(theirs, "config.yaml"), "utf8");
+    writeFileSync(join(theirs, "config.yaml"), now.replace("backend: local", "backend: docker"));
+    const o2 = out();
+    expect(await runHermes([...base(), "--remove", "--json"], makeDeps({ stdout: o2.stdout, gatewayProbe: launchd({}, {}).deps }))).toBe(1);
+    const d = o2.doc<JoinRemoveDocument>();
+    expect(d.error?.code).toBe("remove_incomplete");
+    expect((d.error?.last_lines ?? []).some((l) => /uninstalled$/.test(l))).toBe(true);
+  });
+
   test("a planted token never appears in any join, restart or remove output", async () => {
     const planted = canary("planted2");
     makeManagedPython({ mcpPresent: true });
@@ -3161,5 +3186,89 @@ describe("--join stage 2: restart only under launchd, Remove reverses the join, 
     for (const secret of [planted, token]) {
       expect(scanTexts({ outs: outs.join(""), stderr: stderr.join(""), argv: argvs }, secret)).toEqual([]);
     }
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* Stage 3 (01a26be4): no launcher clobbered; scrubbed last lines              */
+/* ------------------------------------------------------------------------- */
+
+describe("a separate copy never replaces a launcher; child failures carry scrubbed last lines", () => {
+  /** An env whose PATH holds no hermes, so --install-hermes would run the upstream installer. */
+  function noHermesEnv(): Record<string, string> {
+    const env = baseEnv();
+    env.PATH = `${bin}:${BUN_DIR}:/usr/bin:/bin`;
+    return env;
+  }
+  function installArgs(): string[] {
+    const a = stampArgs(["--install-hermes"]);
+    a.splice(a.indexOf("--hermes"), 2);
+    return a;
+  }
+
+  test("LAUNCHER NEVER REPLACED", async () => {
+    const localBin = join(home, ".local", "bin");
+    mkdirSync(localBin, { recursive: true });
+    const launcher = join(localBin, "hermes");
+    writeFileSync(launcher, "#!/bin/sh\nexec /somewhere/else/hermes \"$@\"\n");
+    chmodSync(launcher, 0o755);
+    const before = { bytes: readFileSync(launcher), ino: statSync(launcher).ino, mtime: statSync(launcher).mtimeMs };
+    const env = noHermesEnv();
+    const { result, exitCode } = await stamp(installArgs(), makeDeps({}, env));
+    expect(exitCode).toBe(2);
+    expect(result.error).toMatchObject({ code: "launcher_exists", paths: [launcher] });
+    // The installer was never invoked, nothing was fetched or cached, and the launcher is untouched.
+    expect(existsSync(join(home, "upstream-installer.argv"))).toBe(false);
+    expect(existsSync(join(home, ".local", "share", "burrow", "hermes-agent"))).toBe(false);
+    expect(readFileSync(launcher).equals(before.bytes)).toBe(true);
+    expect(statSync(launcher).ino).toBe(before.ino);
+    expect(statSync(launcher).mtimeMs).toBe(before.mtime);
+    expect(readdirSync(localBin)).toEqual(["hermes"]);
+
+    // hermes-agent or hermes-acp alone blocks too.
+    rmSync(launcher);
+    writeFileSync(join(localBin, "hermes-acp"), "#!/bin/sh\n");
+    const second = await stamp(installArgs(), makeDeps({}, env));
+    expect(second.result.error).toMatchObject({ code: "launcher_exists", paths: [join(localBin, "hermes-acp")] });
+
+    // POSITIVE CONTROL: with no launcher, the same command runs the installer.
+    rmSync(join(localBin, "hermes-acp"));
+    makeManagedPython();
+    await stamp(installArgs(), makeDeps({}, env));
+    expect(existsSync(join(home, "upstream-installer.argv"))).toBe(true);
+    expect(existsSync(join(home, ".local", "share", "burrow", "hermes-agent"))).toBe(true);
+  });
+
+  test("the detach document carries launcher_exists with its paths", async () => {
+    mkdirSync(join(home, ".local", "bin"), { recursive: true });
+    writeFileSync(join(home, ".local", "bin", "hermes-agent"), "x");
+    const outs: string[] = [];
+    const code = await runHermes([...installArgs(), "--detach", "--json"], makeDeps({ stdout: (t) => void outs.push(t), sleep: async () => {} }, noHermesEnv()));
+    expect(code).toBe(2);
+    const d = JSON.parse(outs.join("")) as HermesDetachDocument;
+    expect(d.error).toMatchObject({ code: "launcher_exists", paths: [join(home, ".local", "bin", "hermes-agent")] });
+  });
+
+  test("a failing installer whose output holds the planted token: last_lines shows •••• hidden and zero token occurrences", async () => {
+    makeManagedPython();
+    const security = join(bin, "security");
+    writeFileSync(security, `#!/usr/bin/env bash\nprintf '%s\\n' ${JSON.stringify(token)}\n`);
+    chmodSync(security, 0o755);
+    writeFileSync(join(home, "installer-knob"), "fail-leak\n");
+    const args = stampArgs(["--detach", "--json"]);
+    args.splice(args.indexOf("--token-ref"), 2, "--token-ref", "keychain:RUNTIME_TOKEN.hermes", "--keychain-service", "suite-test");
+    const outs: string[] = [];
+    const code = await runHermes(args, makeDeps({ stdout: (t) => void outs.push(t), sleep: async () => {}, resolve: { platform: "darwin", securityBin: security } }));
+    expect(code).toBe(1);
+    const text = outs.join("");
+    const d = JSON.parse(text) as HermesDetachDocument;
+    expect(d.error?.code).toBe("channel_install_failed");
+    const lines = d.error?.last_lines ?? [];
+    expect(lines.length).toBeGreaterThan(0);
+    expect(lines.length).toBeLessThanOrEqual(8);
+    expect(lines.some((l) => l.includes("•••• hidden"))).toBe(true);
+    expect(lines.some((l) => l.includes("burrow.example.invalid") && !l.includes("hunter2pass"))).toBe(true);
+    expect(scanTexts({ doc: text, stderr: stderr.join("") }, token)).toEqual([]);
+    expect(text.includes("hunter2pass")).toBe(false);
   });
 });
