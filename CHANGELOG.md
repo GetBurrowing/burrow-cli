@@ -103,6 +103,10 @@ minor bump.
   KEY/TOKEN/SECRET/PASSWORD/AUTH, and other opaque values of 8+ characters;
   then URL userinfo, key/token query values and opaque 20+ character path
   segments; then `Bearer` and `key=` patterns. Replacement: `•••• hidden`.
+- **The channel is pinned to burrow-channel-hermes 0.5.2** (`HERMES_CHANNEL_REF`
+  d0ab0b0b, tag v0.5.2). Hermes 1.0.x needs it: 1.0's native admission refuses
+  every message 0.5.1 delivers (0.5.1 attached metadata keys 1.0 does not
+  accept). Its install.sh and uninstall.sh are unchanged from 0.5.1.
 - **Replaced `.env` values** (BURROW_/SUITE_ URL, RUNTIME_ID, ALLOW_*) are
   saved to `<root>/.burrow-hermes-join.json` (0600) for Remove, with the
   `platform_toolsets.burrow` value the join wrote; never a token.

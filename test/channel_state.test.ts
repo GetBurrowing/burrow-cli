@@ -201,8 +201,10 @@ describe("channelStatus", () => {
 /* ------------------------------------------------------------------------- */
 
 /**
- * burrow-channel-hermes at 71a14f1120166ac00895d122b0bef7a1e56ce665 (the
- * HERMES_CHANNEL_REF this CLI pins): burrow_client.py (blob
+ * burrow-channel-hermes at 71a14f1120166ac00895d122b0bef7a1e56ce665 (v0.5.1;
+ * the current pin, d0ab0b0b v0.5.2, has the same burrow_client.py blob, and its
+ * adapter.py differs only in the message metadata it no longer sends, no log
+ * template): burrow_client.py (blob
  * 55f58df026035f71eb8e2c22226a9941d7c17aac) and adapter.py (blob
  * 7e158de1ecef866159e7f64081f53e74c146e580). Each line is the plugin's log
  * template with example values, in Hermes's file-log format
