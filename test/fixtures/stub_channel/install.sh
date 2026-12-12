@@ -24,8 +24,9 @@
 #
 # Layout knob (the --join receipt tests): when $HOME/installer-real-layout
 # exists, it also writes what the real installer writes besides the above: the
-# install record $HERMES_HOME/.suite-channel/config.yaml.pre-install (0600, on
-# the first install, when config.yaml exists) and the plugin's entry in
+# install record $HERMES_HOME/.suite-channel/ (`record` with what existed
+# before, and config.yaml.pre-install, 0600, when config.yaml existed), on the
+# first install and the plugin's entry in
 # $HERMES_HOME/plugins/.install-metadata.json (as `hermes plugins install` does),
 # and removes a BURROW_RUNTIME_TOKEN / SUITE_RUNTIME_TOKEN line from .env.
 set -euo pipefail
@@ -72,9 +73,14 @@ fi
 
 REAL_LAYOUT=""
 [ ! -f "$HOME/installer-real-layout" ] || REAL_LAYOUT=1
-if [ -n "$REAL_LAYOUT" ] && [ -f "$HH/config.yaml" ] && [ ! -d "$HH/.suite-channel" ]; then
+if [ -n "$REAL_LAYOUT" ] && [ ! -d "$HH/.suite-channel" ]; then
+  # The install record, as the real installer writes it on the first install: what existed before.
   mkdir -p "$HH/.suite-channel"
-  (umask 077 && cp "$HH/config.yaml" "$HH/.suite-channel/config.yaml.pre-install")
+  ce=0; [ ! -f "$HH/config.yaml" ] || ce=1
+  ee=0; [ ! -f "$HH/.env" ] || ee=1
+  me=0; [ ! -d "$HH/mcp-tokens" ] || me=1
+  printf 'pre_install_known=1\nconfig_existed=%s\nenv_existed=%s\nmcp_tokens_existed=%s\n' "$ce" "$ee" "$me" >"$HH/.suite-channel/record"
+  [ "$ce" = 0 ] || (umask 077 && cp "$HH/config.yaml" "$HH/.suite-channel/config.yaml.pre-install")
 fi
 mkdir -p "$HH/mcp-tokens"
 TP="$HH/mcp-tokens/burrow-platform.runtime-token"

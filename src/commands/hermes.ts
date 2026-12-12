@@ -123,7 +123,7 @@ import {
   MANAGED_HERMES_BIN_REL,
   envNonSecretValues,
   liveGatewayProbeDeps,
-  modelBlockSha,
+  modelBlockComments,
   probeGateway,
   type GatewayInfo,
   type GatewayProbeDeps,
@@ -153,6 +153,7 @@ import {
 import { snapshotHermesHome, type HermesHomeSnapshot } from "../hermes_home_snapshot.ts";
 import { RENAME_REFUSED_EXIT } from "./claude.ts";
 import type { DetachBase } from "../detach_document.ts";
+import { runJoinRemove, runJoinRestart } from "./hermes_join.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -362,6 +363,10 @@ export interface HermesOptions {
   join: boolean;
   /** `--join --dry-run [--json]` (0.29.0): plan only, write nothing, print the receipt of what a join would change. */
   dryRun: boolean;
+  /** `--join --remove [--json]` (0.29.0): take Burrow back out of the person's Hermes (hermes_join.ts). */
+  remove: boolean;
+  /** `--join --restart-gateway [--json]` (0.29.0): restart THEIR gateway through launchd, only when that is provably safe (hermes_join.ts). */
+  restartGateway: boolean;
   /** Everything after `--`, handed to `hermes gateway run`. */
   rest: string[];
   /** Our own arguments as given, minus `--stamp-only`: the session command. */
@@ -399,10 +404,14 @@ const BOOL_FLAGS: Record<
   | "json"
   | "join"
   | "dryRun"
+  | "remove"
+  | "restartGateway"
 > = {
   "--install-hermes": "installHermes",
   "--join": "join",
   "--dry-run": "dryRun",
+  "--remove": "remove",
+  "--restart-gateway": "restartGateway",
   "--detach": "detach",
   "--json": "json",
   "--remote-terminal": "remoteTerminal",
@@ -414,7 +423,7 @@ const BOOL_FLAGS: Record<
 };
 
 /** True when `flag` appears before any `--`. */
-function hasFlag(args: string[], flag: string): boolean {
+export function hasFlag(args: string[], flag: string): boolean {
   for (const a of args) {
     if (a === "--") return false;
     if (a === flag) return true;
@@ -481,6 +490,8 @@ export function parseHermesOptions(args: string[], cwd: string = process.cwd()):
     json: false,
     join: false,
     dryRun: false,
+    remove: false,
+    restartGateway: false,
   };
   let gatewayArgs: string[] = [];
   for (let i = 0; i < rest.length; i++) {
@@ -513,8 +524,25 @@ export function parseHermesOptions(args: string[], cwd: string = process.cwd()):
   if (bools.remoteTerminal && bools.noRemoteTerminal) {
     throw refused("flag_conflict", "--remote-terminal and --no-remote-terminal cannot be used together");
   }
-  if (bools.json && !bools.detach && !bools.dryRun) {
-    throw refused("flag_conflict", "--json needs --detach or --dry-run (--stamp-only prints its own document)");
+  if (bools.json && !bools.detach && !bools.dryRun && !bools.remove && !bools.restartGateway) {
+    throw refused("flag_conflict", "--json needs --detach, --dry-run, --remove or --restart-gateway (--stamp-only prints its own document)");
+  }
+  for (const [flag, on] of [
+    ["--remove", bools.remove],
+    ["--restart-gateway", bools.restartGateway],
+  ] as const) {
+    if (!on) continue;
+    if (!bools.join) throw refused("flag_conflict", `${flag} needs --join`);
+    const other = bools.dryRun
+      ? "--dry-run"
+      : bools.detach
+        ? "--detach"
+        : bools.stampOnly
+          ? "--stamp-only"
+          : flag === "--remove" && bools.restartGateway
+            ? "--restart-gateway"
+            : null;
+    if (other !== null) throw refused("flag_conflict", `${flag} cannot be combined with ${other}`);
   }
   if (bools.join) {
     const given = (f: string): boolean =>
@@ -555,7 +583,7 @@ export function parseHermesOptions(args: string[], cwd: string = process.cwd()):
       break;
     }
     // The session command a person re-runs: never the machine-only flags.
-    if (args[i] !== "--stamp-only" && args[i] !== "--detach" && args[i] !== "--json" && args[i] !== "--dry-run") sessionArgs.push(args[i] ?? "");
+    if (!["--stamp-only", "--detach", "--json", "--dry-run", "--remove", "--restart-gateway"].includes(args[i] ?? "")) sessionArgs.push(args[i] ?? "");
   }
 
   return {
@@ -975,6 +1003,30 @@ export const JOIN_PRIOR_FILE = ".burrow-hermes-join.json";
 /** The .env names whose prior values a join saves. Never a *TOKEN* name. */
 export const JOIN_PRIOR_ENV = /^(?:BURROW|SUITE)_(?:URL|RUNTIME_ID|ALLOW_ALL_USERS|ALLOWED_USERS)$/;
 
+/** `<root>/.burrow-hermes-join.json`: the .env values a join replaced, and the toolset value it wrote. Never a token. */
+export interface JoinRecord {
+  hermes_home: string;
+  prior: Record<string, string>;
+  toolset?: unknown;
+}
+
+/** The join record under a root, or null when absent or unreadable. Prior values of a TOKEN name are dropped. */
+export function readJoinRecord(root: string): JoinRecord | null {
+  try {
+    const doc = JSON.parse(readFileSync(join(root, JOIN_PRIOR_FILE), "utf8")) as Record<string, unknown>;
+    const prior: Record<string, string> = {};
+    const raw = doc.prior !== null && typeof doc.prior === "object" ? (doc.prior as Record<string, unknown>) : {};
+    for (const [k, v] of Object.entries(raw)) if (typeof v === "string" && JOIN_PRIOR_ENV.test(k)) prior[k] = v;
+    return {
+      hermes_home: typeof doc.hermes_home === "string" ? doc.hermes_home : "",
+      prior,
+      ...("toolset" in doc ? { toolset: doc.toolset } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** The receipt kinds that are part of the channel: a change to any of them needs the running gateway restarted. */
 export const CHANNEL_RECEIPT_KINDS: readonly JoinReceiptKind[] = ["token_file", "env_keys", "channel_plugin", "mcp_server", "toolset", "mcp_package"];
 
@@ -1042,26 +1094,36 @@ function receiptDigest(entry: JoinReceiptEntry, home: string): string {
   return pathDigest(entry.path);
 }
 
-/** The model block's sha and the whole-Hermes values, as the join guard compares them. */
-function guardReading(home: string): { model: string; whole: string } {
+/**
+ * What the join guard compares: the parsed `model` value plus the comment
+ * texts inside the model block (never the bytes: Hermes's round-trip writer
+ * normalises spacing on every write, MEASURED at fdec926e and 0d114654:
+ * `default:   'x'   #   c` comes back `default: 'x'     #   c`), and the
+ * parsed whole-Hermes values.
+ */
+export function guardReading(home: string): { model: string; whole: string } {
   const text = readTextOrNull(join(home, "config.yaml"));
-  let whole: string;
+  let data: Record<string, unknown> | null;
   try {
-    const data = text === null ? null : (parseYaml(text) as Record<string, unknown> | null);
-    whole = canonicalJson(WHOLE_HERMES_KEYS.map((k) => lookupKey(data !== null && typeof data === "object" ? data : null, k) ?? null));
+    const parsed = text === null ? null : (parseYaml(text) as unknown);
+    data = parsed !== null && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
   } catch {
-    whole = "unparseable";
+    return { model: "unparseable", whole: "unparseable" };
   }
-  return { model: modelBlockSha(text), whole };
+  const model = canonicalJson([lookupKey(data, "model") ?? null, modelBlockComments(text)]);
+  const whole = canonicalJson(WHOLE_HERMES_KEYS.map((k) => lookupKey(data, k) ?? null));
+  return { model, whole };
 }
 
 /**
  * The join guard. Hermes's writer is a round-trip (ruamel at fdec926e,
  * hermes_cli/config.py:2049) and `plugins enable` rewrites the whole file, so
- * skipping OUR model writes proves nothing about the bytes. The guard
- * snapshots config.yaml before anything is written; after the installer and
- * after every `config set` it compares the model block's bytes and the
- * whole-Hermes values, and on a mismatch writes the snapshot back and fails.
+ * skipping OUR model writes proves nothing about the person's settings. The
+ * guard snapshots config.yaml before anything is written; after the installer
+ * and after every `config set` it compares the model settings (parsed values)
+ * and their comments' texts, and the whole-Hermes values. Spacing is not
+ * compared: Hermes may normalise it on any write, the person's own included.
+ * On a mismatch it writes the snapshot bytes back and fails.
  */
 export interface JoinGuard {
   check(): void;
@@ -1227,7 +1289,7 @@ function assertEnvValue(name: string, value: string): void {
   }
 }
 
-function envFileWithKey(text: string | null, key: string, value: string): string {
+export function envFileWithKey(text: string | null, key: string, value: string): string {
   const re = new RegExp(`^\\s*(export\\s+)?${key}\\s*=`);
   const lines = text === null || text === "" ? [] : text.replace(/\n$/, "").split("\n");
   let found = false;
@@ -1259,6 +1321,8 @@ export function shellJoin(argv: string[]): string {
 
 export type HermesWriter = HarnessWriter & {
   state: WriterState;
+  /** The shared channel checkout at the pinned ref (clone, fetch, refuse a dirty one). For `--join --remove`. */
+  ensureChannelCheckout(): Promise<string>;
   /** `--join`: the planned receipt (a dry run), or what this run changed (`applied`). Never a `restart` entry. */
   joinReceipt(applied: boolean): JoinReceiptEntry[];
 };
@@ -1549,6 +1613,10 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     joinReceipt(applied) {
       return applied ? appliedReceipt(appliedActions) : [...state.receipt];
     },
+    async ensureChannelCheckout() {
+      await ensureCheckout();
+      return checkout();
+    },
     harness: "hermes",
     writerVersion: WRITER_VERSION,
     measuredHarnessVersions: MEASURED_HERMES_VERSIONS,
@@ -1799,7 +1867,8 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     // The installer also removes a token line an older install left in .env (by name; its value is never read here).
     state.joinEnvChanges.push(...names.filter((n) => /^(?:BURROW|SUITE)_RUNTIME_TOKEN$/.test(n)));
     state.joinEnvReplaced = state.joinEnvChanges.filter((k) => JOIN_PRIOR_ENV.test(k) && current[k] !== undefined);
-    if (state.joinEnvReplaced.length > 0) {
+    const toolsetPlanned = actions.some((a) => a.kind === "config_set" && a.target === TOOLSET_KEY && a.outcome !== "unchanged");
+    if (state.joinEnvReplaced.length > 0 || toolsetPlanned) {
       const prior = join(o.root, JOIN_PRIOR_FILE);
       actions.push(planned("join_prior_env", prior, existsSync(prior) ? "repaired" : "written"));
     }
@@ -1845,17 +1914,16 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     const o = opts();
     const after = joinPriorValues(o.hermesHome);
     const replaced = Object.keys(before).filter((k) => after[k] !== before[k]);
-    if (replaced.length === 0) return;
+    // The toolset value THIS join wrote: Remove unsets the key only while it still holds exactly this.
+    const ts = actions.find((x) => x.kind === "config_set" && x.target === TOOLSET_KEY && x.applied && x.outcome !== "unchanged");
+    const toolsetWritten = ts === undefined ? undefined : lookupKey(readHermesConfig(o.hermesHome), TOOLSET_KEY);
     const path = join(o.root, JOIN_PRIOR_FILE);
-    let prior: Record<string, string> = {};
-    try {
-      const doc = JSON.parse(readFileSync(path, "utf8")) as { prior?: Record<string, unknown> };
-      for (const [k, v] of Object.entries(doc.prior ?? {})) if (typeof v === "string" && JOIN_PRIOR_ENV.test(k)) prior[k] = v;
-    } catch {
-      prior = {};
-    }
+    const existing = readJoinRecord(o.root);
+    if (replaced.length === 0 && toolsetWritten === undefined) return;
+    const prior: Record<string, string> = { ...(existing?.prior ?? {}) };
     for (const k of replaced) if (!(k in prior)) prior[k] = before[k] as string;
-    const body = `${JSON.stringify({ hermes_home: o.hermesHome, prior }, null, 2)}\n`;
+    const toolset = toolsetWritten ?? existing?.toolset;
+    const body = `${JSON.stringify({ hermes_home: o.hermesHome, prior, ...(toolset === undefined ? {} : { toolset }) }, null, 2)}\n`;
     mkdirSync(o.root, { recursive: true });
     const tmp = `${path}.tmp-${process.pid}`;
     writeFileSync(tmp, body, { mode: 0o600 });
@@ -1868,7 +1936,7 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
       actions.push(a);
     }
     a.applied = true;
-    deps.stderr(`${CLI_NAME}: saved the earlier values of ${replaced.join(", ")} to ${path} (mode 0600)\n`);
+    if (replaced.length > 0) deps.stderr(`${CLI_NAME}: saved the earlier values of ${replaced.join(", ")} to ${path} (mode 0600)\n`);
   }
 
   /** `--join`: the receipt of what this run changed: each planned entry whose digest moved, plus the SDK when it was installed. */
@@ -2437,6 +2505,8 @@ export async function runHermes(args: string[], deps: HermesDeps): Promise<numbe
     return await stampCommand(writer, build, stampDeps);
   }
   if (wantsDryRun(args)) return await runJoinDryRun(args, deps);
+  if (hasFlag(args, "--remove") && !wantsStampOnly(args)) return await runJoinRemove(args, deps);
+  if (hasFlag(args, "--restart-gateway") && !wantsStampOnly(args)) return await runJoinRestart(args, deps);
   if (!wantsDetach(args)) return await runHermesInner(args, deps, () => {});
 
   let doc = emptyDetachDocument();

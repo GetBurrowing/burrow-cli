@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import {
+  appendFileSync,
   chmodSync,
   copyFileSync,
   cpSync,
@@ -58,12 +59,13 @@ import {
   type JoinDryRunDocument,
   type JoinReceiptEntry,
 } from "../src/commands/hermes.ts";
-import { modelBlockBytes, modelBlockSha, type GatewayProbeDeps } from "../src/hermes_existing.ts";
+import { launchdLabelFor, modelBlockBytes, modelBlockSha, type GatewayProbeDeps } from "../src/hermes_existing.ts";
+import type { JoinRemoveDocument, JoinRestartDocument } from "../src/commands/hermes_join.ts";
 import { renderStampResult, type StampResult } from "../src/stamp_result.ts";
 import { DETACH_BASE_FIELDS, isDetachBase } from "../src/detach_document.ts";
 import { classify, parseProcesses, type TmuxDeps } from "../src/tmux.ts";
 import { liveRestoreDeps, runRestore, type RestoreDeps } from "../src/commands/restore.ts";
-import { parseRoster } from "../src/roster.ts";
+import { parseRoster, serializeRoster, type RosterEntry } from "../src/roster.ts";
 import { agentCredentialsPath, canonicalDir, listAgentConnections, readAgentRecordExact } from "../src/agent_connections.ts";
 import { HostManager } from "../src/host/manager.ts";
 import { remoteTerminalOf, setRemoteTerminal } from "../src/terminal/host.ts";
@@ -2554,7 +2556,8 @@ describe("--join: add Burrow to your own Hermes, never its model, settings or ga
     // Positive control: the file WAS rewritten (the channel's MCP entry and plugin enable landed through Hermes's writer).
     expect(after).not.toBe(THEIR_CONFIG);
     expect(lookupKey(parseYaml(after) as Record<string, unknown>, "mcp_servers.burrow.command")).toBeDefined();
-    // The model block's bytes, comments and quoting included, are exactly as they were.
+    // Not one model setting or comment changed. (This stub's round-trip also keeps the bytes;
+    // real Hermes may normalise spacing, which the guard tolerates.)
     expect(modelBlockSha(after)).toBe(before);
     expect(modelBlockBytes(after)).toContain("  # the provider I pay for\n");
     expect(modelSets()).toEqual([]);
@@ -2565,12 +2568,53 @@ describe("--join: add Burrow to your own Hermes, never its model, settings or ga
 
   test("JOIN GUARD RESTORES", async () => {
     makeManagedPython({ mcpPresent: true });
-    // A Hermes writer that edits model.default whenever anything is set.
+    // A writer that changes the model VALUE in place, comments and spacing untouched.
+    knobs({ textRegex: [["'anthropic/claude-x'", "", "'someone-elses-model'"]] });
+    const { deps, doc } = joinDeps();
+    expect(await runHermes(joinArgs(["--detach", "--json"]), deps)).toBe(1);
+    expect(doc().error?.code).toBe("model_block_changed");
+    expect(readFileSync(join(theirs, "config.yaml")).equals(configBytes)).toBe(true);
+  });
+
+  test("JOIN GUARD RESTORES when a writer re-sets model.default on every config set", async () => {
+    makeManagedPython({ mcpPresent: true });
     knobs({ configSetAlsoSets: { "model.default": "someone-elses-model" } });
     const { deps, doc } = joinDeps();
     expect(await runHermes(joinArgs(["--detach", "--json"]), deps)).toBe(1);
     expect(doc().error?.code).toBe("model_block_changed");
     expect(readFileSync(join(theirs, "config.yaml")).equals(configBytes)).toBe(true);
+  });
+
+  test("JOIN GUARD FIRES when a model comment's text changes", async () => {
+    makeManagedPython({ mcpPresent: true });
+    knobs({ textRegex: [["# the provider I pay for", "", "# a different note"]] });
+    const { deps, doc } = joinDeps();
+    expect(await runHermes(joinArgs(["--detach", "--json"]), deps)).toBe(1);
+    expect(doc().error?.code).toBe("model_block_changed");
+    expect(readFileSync(join(theirs, "config.yaml")).equals(configBytes)).toBe(true);
+  });
+
+  test("JOIN GUARD FIRES when a model comment is removed", async () => {
+    makeManagedPython({ mcpPresent: true });
+    knobs({ textRegex: [["^  # the provider I pay for\\n", "m", ""]] });
+    const { deps, doc } = joinDeps();
+    expect(await runHermes(joinArgs(["--detach", "--json"]), deps)).toBe(1);
+    expect(doc().error?.code).toBe("model_block_changed");
+  });
+
+  test("JOIN GUARD TOLERATES Hermes's measured spacing reflow (values and comment words unchanged)", async () => {
+    makeManagedPython({ mcpPresent: true });
+    // MEASURED on real Hermes fdec926e and 0d114654: `default:   'x'   #   c` comes back `default: 'x'     #   c`.
+    const reflowFrom = "  default:   'anthropic/claude-x'   #   pinned";
+    writeFileSync(join(theirs, "config.yaml"), THEIR_CONFIG.replace("  default: 'anthropic/claude-x' # pinned", reflowFrom));
+    knobs({ textRegex: [["^  default:.*$", "m", "  default: 'anthropic/claude-x'     #   pinned"]] });
+    const { deps, doc } = joinDeps();
+    expect(await runHermes(joinArgs(["--detach", "--json"]), deps)).toBe(0);
+    expect(doc()).toMatchObject({ outcome: "joined", error: null });
+    const after = readFileSync(join(theirs, "config.yaml"), "utf8");
+    // The bytes DID change (the reflow happened), and the join went through.
+    expect(after).toContain("  default: 'anthropic/claude-x'     #   pinned\n");
+    expect(after).not.toContain(reflowFrom);
   });
 
   test("JOIN GUARD RESTORES a whole-Hermes setting changed underneath it", async () => {
@@ -2778,8 +2822,13 @@ describe("--join: add Burrow to your own Hermes, never its model, settings or ga
     expect(await runHermes(joinArgs(["--detach", "--json"]), deps)).toBe(0);
     const prior = join(root, ".burrow-hermes-join.json");
     expect(statSync(prior).mode & 0o777).toBe(0o600);
-    const saved = JSON.parse(readFileSync(prior, "utf8")) as { hermes_home: string; prior: Record<string, string> };
-    expect(saved).toEqual({ hermes_home: theirs, prior: { SUITE_URL: "wss://old.example.invalid/runtime/ws", SUITE_RUNTIME_ID: "old-rt" } });
+    const saved = JSON.parse(readFileSync(prior, "utf8")) as { hermes_home: string; prior: Record<string, string>; toolset?: unknown };
+    // Plus the toolset value this join wrote, which Remove unsets only while it still holds exactly that.
+    expect(saved).toEqual({
+      hermes_home: theirs,
+      prior: { SUITE_URL: "wss://old.example.invalid/runtime/ws", SUITE_RUNTIME_ID: "old-rt" },
+      toolset: [...HEADLESS_TOOLSET],
+    });
 
     const argvs = [...stubCalls().map((c) => c.argv), ...installerCalls().map((c) => c.argv)];
     expect(
@@ -2795,5 +2844,322 @@ describe("--join: add Burrow to your own Hermes, never its model, settings or ga
     const { deps, doc } = joinDeps();
     expect(await runHermes(joinArgs(["--dry-run", "--json", "--model", "m"]), deps)).toBe(2);
     expect(doc<JoinDryRunDocument>()).toMatchObject({ ok: false, error: { code: "flag_conflict" }, receipt: [] });
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* --join stage 2: restart through launchd, Remove, restore and watch skip     */
+/* ------------------------------------------------------------------------- */
+
+describe("--join stage 2: restart only under launchd, Remove reverses the join, restore and watch skip it", () => {
+  const THEIR_CONFIG = [
+    "# my own Hermes",
+    "model:",
+    "  # the provider I pay for",
+    '  provider: "openrouter"',
+    "  default: 'anthropic/claude-x' # pinned",
+    "",
+    "terminal:",
+    "  backend: local",
+    "",
+  ].join("\n");
+  const RT = "hermes-01a26be4-rt";
+  let theirs: string;
+
+  beforeEach(() => {
+    theirs = join(dir, "their-hermes");
+    hermesHome = theirs;
+    mkdirSync(theirs, { recursive: true });
+    writeFileSync(join(theirs, "config.yaml"), THEIR_CONFIG);
+    writeFileSync(join(home, "hermes-stub-knobs.json"), JSON.stringify({ roundtrip: "document", backups: "on" }));
+    writeFileSync(join(home, "installer-real-layout"), "");
+    // The channel repo fixture carries the stub uninstaller too.
+  });
+
+  beforeAll(() => {
+    copyFileSync(join(STUB_CHANNEL, "uninstall.sh"), join(channelRepo, "uninstall.sh"));
+    chmodSync(join(channelRepo, "uninstall.sh"), 0o755);
+    sh(["git", "add", "uninstall.sh"], channelRepo);
+    sh(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "stub uninstall"], channelRepo);
+    channelRef = sh(["git", "rev-parse", "HEAD"], channelRepo);
+  });
+
+  const base = (): string[] => ["--root", root, "--hermes", STUB_HERMES, "--hermes-home", theirs, "--join"];
+  const joinArgs = (extra: string[] = []): string[] => [
+    ...base(),
+    "--burrow-url",
+    "https://suite.example.invalid",
+    "--runtime-id",
+    RT,
+    "--token-ref",
+    `file:${tokenPath}`,
+    ...extra,
+  ];
+
+  interface FakeLaunchd {
+    deps: GatewayProbeDeps;
+    kicks: string[];
+  }
+
+  /** ps and launchctl over a mutable table; a kickstart runs `onKick` (the "restarted" gateway). */
+  function launchd(ps: Record<number, string>, printed: Record<string, string>, onKick: () => void = () => {}): FakeLaunchd {
+    const kicks: string[] = [];
+    return {
+      kicks,
+      deps: {
+        userHome: home,
+        launchAgentsDir: join(home, "Library", "LaunchAgents"),
+        uid: 501,
+        psArgs: async (pid) => ps[pid] ?? null,
+        launchctlPrint: async (t) => (t in printed ? { exitCode: 0, stdout: printed[t] ?? "" } : { exitCode: 113, stdout: "" }),
+        launchctlKickstart: async (t) => {
+          kicks.push(t);
+          onKick();
+          return { exitCode: 0 };
+        },
+      },
+    };
+  }
+
+  function plistFor(hermesHomeInPlist: string): string {
+    const label = launchdLabelFor(theirs, home);
+    const d = join(home, "Library", "LaunchAgents");
+    mkdirSync(d, { recursive: true });
+    writeFileSync(
+      join(d, `${label}.plist`),
+      `<?xml version="1.0"?>\n<plist version="1.0"><dict><key>Label</key><string>${label}</string>` +
+        `<key>EnvironmentVariables</key><dict><key>HERMES_HOME</key><string>${hermesHomeInPlist}</string></dict></dict></plist>\n`,
+    );
+    return label;
+  }
+
+  function withNoSignals<T>(f: () => Promise<T>): Promise<{ value: T; signals: unknown[][] }> {
+    const signals: unknown[][] = [];
+    const orig = process.kill;
+    process.kill = ((...a: unknown[]) => {
+      signals.push(a);
+      return true;
+    }) as typeof process.kill;
+    return f()
+      .then((value) => ({ value, signals }))
+      .finally(() => {
+        process.kill = orig;
+      });
+  }
+
+  function out() {
+    const lines: string[] = [];
+    return { lines, stdout: (t: string) => void lines.push(t), doc: <T>() => JSON.parse(lines.join("")) as T };
+  }
+
+  const GATEWAY = "/v/bin/python /v/bin/hermes gateway run";
+
+  test("RESTART ONLY UNDER LAUNCHD", async () => {
+    writeFileSync(join(theirs, "gateway.pid"), JSON.stringify({ pid: 4242 }));
+    const label = launchdLabelFor(theirs, home);
+    const target = `gui/501/${label}`;
+    const cases: [string, () => void, Record<string, string>][] = [
+      ["no_plist", () => {}, { [target]: "\tpid = 4242\n" }],
+      ["home_mismatch", () => plistFor(join(dir, "someone-elses-hermes")), { [target]: "\tpid = 4242\n" }],
+      ["pid_mismatch", () => plistFor(theirs), { [target]: "\tpid = 999\n" }],
+    ];
+    for (const [reason, setup, printed] of cases) {
+      setup();
+      const fake = launchd({ 4242: GATEWAY }, printed);
+      const o = out();
+      const { value: code, signals } = await withNoSignals(() =>
+        runHermes([...base(), "--restart-gateway", "--json", "--runtime-id", RT], makeDeps({ gatewayProbe: fake.deps, stdout: o.stdout, sleep: async () => {} })),
+      );
+      expect(`${reason} ${code}`).toBe(`${reason} 2`);
+      expect(o.doc<JoinRestartDocument>()).toMatchObject({ ok: false, restart: { outcome: "refused", reason }, error: { code: "restart_not_safe" } });
+      expect(fake.kicks).toEqual([]);
+      expect(signals).toEqual([]);
+    }
+
+    // POSITIVE CONTROL: all three hold. launchd restarts it (a new gateway.pid), and the channel joins.
+    plistFor(theirs);
+    mkdirSync(join(theirs, "logs"), { recursive: true });
+    writeFileSync(join(theirs, "logs", "gateway.log"), `2026-12-12 10:00:00,000 INFO hermes_plugins.burrow_platform.hermes_burrow_channel.adapter: Burrow: joined runtime:${RT}\n`);
+    const ps: Record<number, string> = { 4242: GATEWAY };
+    const fake = launchd(ps, { [target]: "\tpid = 4242\n" }, () => {
+      delete ps[4242];
+      ps[5555] = GATEWAY;
+      writeFileSync(join(theirs, "gateway.pid"), JSON.stringify({ pid: 5555 }));
+      appendFileSync(join(theirs, "logs", "gateway.log"), `2026-12-12 10:05:00,000 INFO hermes_plugins.burrow_platform.hermes_burrow_channel.adapter: Burrow: joined runtime:${RT}\n`);
+    });
+    const o = out();
+    const { value: code, signals } = await withNoSignals(() =>
+      runHermes([...base(), "--restart-gateway", "--json", "--runtime-id", RT], makeDeps({ gatewayProbe: fake.deps, stdout: o.stdout, sleep: async () => {} })),
+    );
+    expect(code).toBe(0);
+    expect(o.doc<JoinRestartDocument>()).toEqual({ contract_version: 1, ok: true, hermes_home: theirs, restart: { outcome: "restarted", new_pid: 5555 }, error: null });
+    expect(fake.kicks).toEqual([target]);
+    expect(signals).toEqual([]);
+    // Never a Hermes restart/start/stop/install command, never --replace.
+    expect(stubCalls().some((c) => c.argv[0] === "gateway")).toBe(false);
+  });
+
+  test("a restart whose old join line is the only one, or with no new pid, times out (the pre-restart log does not count)", async () => {
+    writeFileSync(join(theirs, "gateway.pid"), "4242\n");
+    const label = plistFor(theirs);
+    const target = `gui/501/${label}`;
+    mkdirSync(join(theirs, "logs"), { recursive: true });
+    writeFileSync(join(theirs, "logs", "gateway.log"), `2026-12-12 10:00:00,000 INFO hermes_plugins.burrow_platform.hermes_burrow_channel.adapter: Burrow: joined runtime:${RT}\n`);
+    const ps: Record<number, string> = { 4242: GATEWAY };
+    const noNewPid = launchd(ps, { [target]: "\tpid = 4242\n" });
+    const o1 = out();
+    expect(await runHermes([...base(), "--restart-gateway", "--json", "--runtime-id", RT], makeDeps({ gatewayProbe: noNewPid.deps, stdout: o1.stdout, sleep: async () => {} }))).toBe(1);
+    expect(o1.doc<JoinRestartDocument>().restart).toEqual({ outcome: "timed_out", new_pid: null, waiting_for: "new_pid" });
+
+    const newPidNoJoin = launchd(ps, { [target]: "\tpid = 4242\n" }, () => {
+      ps[6000] = GATEWAY;
+      writeFileSync(join(theirs, "gateway.pid"), "6000\n");
+    });
+    const o2 = out();
+    expect(await runHermes([...base(), "--restart-gateway", "--json", "--runtime-id", RT], makeDeps({ gatewayProbe: newPidNoJoin.deps, stdout: o2.stdout, sleep: async () => {} }))).toBe(1);
+    expect(o2.doc<JoinRestartDocument>().restart).toEqual({ outcome: "timed_out", new_pid: 6000, waiting_for: "joined" });
+  });
+
+  const sha256 = (b: Buffer | string): string => createHash("sha256").update(b).digest("hex");
+  const channelEnvNames = (): string[] => {
+    const p = join(theirs, ".env");
+    if (!existsSync(p)) return [];
+    return readFileSync(p, "utf8")
+      .split("\n")
+      .map((l) => /^([A-Z_]+)=/.exec(l)?.[1])
+      .filter((n): n is string => n !== undefined && /^(BURROW|SUITE)_/.test(n));
+  };
+
+  async function joinNow(extraEnv: string | null = null): Promise<void> {
+    makeManagedPython({ mcpPresent: true });
+    if (extraEnv !== null) writeFileSync(join(theirs, ".env"), extraEnv);
+    expect(await runHermes(joinArgs(["--detach", "--json"]), makeDeps({ stdout: () => {}, sleep: async () => {}, gatewayProbe: launchd({}, {}).deps }))).toBe(0);
+    expect(lookupKey(parseYaml(readFileSync(join(theirs, "config.yaml"), "utf8")) as Record<string, unknown>, TOOLSET_KEY)).toEqual([...HEADLESS_TOOLSET]);
+  }
+
+  test("REMOVE RESTORES CONFIG BYTES", async () => {
+    const before = sha256(readFileSync(join(theirs, "config.yaml")));
+    await joinNow();
+    expect(sha256(readFileSync(join(theirs, "config.yaml")))).not.toBe(before);
+    const o = out();
+    const code = await runHermes([...base(), "--remove", "--json"], makeDeps({ stdout: o.stdout, gatewayProbe: launchd({}, {}).deps }));
+    const d = o.doc<JoinRemoveDocument>();
+    expect(d.error).toBeNull();
+    expect(code).toBe(0);
+    expect(sha256(readFileSync(join(theirs, "config.yaml")))).toBe(before);
+    expect(existsSync(tokenFilePath(theirs))).toBe(false);
+    expect(channelEnvNames()).toEqual([]);
+    expect(existsSync(join(theirs, "plugins", "burrow-platform"))).toBe(false);
+    expect(existsSync(join(theirs, ".suite-channel"))).toBe(false);
+    // The join is forgotten: no joined record, no join file.
+    expect(readAgentRecordExact(makeDeps().env, root)).toBeNull();
+    expect(existsSync(join(root, ".burrow-hermes-join.json"))).toBe(false);
+    // Hermes's own files are left, and said so.
+    expect(d.left.map((l) => l.kind)).toEqual(["mcp_package", "hermes_backups"]);
+    expect(d.removed.map((r) => r.kind)).toContain("toolset");
+    expect(d.restart_needed).toBe(false);
+    // The uninstaller ran from the pinned checkout with --hermes-home, --hermes and --python.
+    const argv = readFileSync(join(home, "uninstaller-calls", "1", "argv"), "utf8").split("\0");
+    expect(argv.slice(0, 4)).toEqual(["--hermes-home", theirs, "--hermes", STUB_HERMES]);
+    expect(argv[4]).toBe("--python");
+  });
+
+  test("Remove writes back the saved prior .env values and reports restart_needed while the gateway runs", async () => {
+    await joinNow("SUITE_RUNTIME_ID=old-rt\nOTHER=kept\n");
+    writeFileSync(join(theirs, "gateway.pid"), "4242\n");
+    const o = out();
+    expect(await runHermes([...base(), "--remove", "--json"], makeDeps({ stdout: o.stdout, gatewayProbe: launchd({ 4242: GATEWAY }, {}).deps }))).toBe(0);
+    const d = o.doc<JoinRemoveDocument>();
+    expect(d.restored_env_keys).toEqual(["SUITE_RUNTIME_ID"]);
+    expect(readFileSync(join(theirs, ".env"), "utf8")).toBe("OTHER=kept\nSUITE_RUNTIME_ID=old-rt\n");
+    expect(d.restart_needed).toBe(true);
+    expect(d.human_steps.map((s) => s.kind)).toEqual(["restart_gateway"]);
+  });
+
+  test("an edit made while joined is KEPT by the uninstaller, and Remove says so (remove_incomplete), never overwriting it", async () => {
+    await joinNow();
+    const now = readFileSync(join(theirs, "config.yaml"), "utf8");
+    writeFileSync(join(theirs, "config.yaml"), now.replace("backend: local", "backend: docker"));
+    const o = out();
+    expect(await runHermes([...base(), "--remove", "--json"], makeDeps({ stdout: o.stdout, gatewayProbe: launchd({}, {}).deps }))).toBe(1);
+    const d = o.doc<JoinRemoveDocument>();
+    expect(d.error?.code).toBe("remove_incomplete");
+    expect(d.error?.message).toMatch(/edited after the join/);
+    expect(readFileSync(join(theirs, "config.yaml"), "utf8")).toContain("backend: docker");
+    // The joined record is kept, so Remove can be run again.
+    expect(readAgentRecordExact(makeDeps().env, root)?.record.mode).toBe("joined");
+  });
+
+  test("RESTORE SKIPS JOINED", async () => {
+    await joinNow();
+    const session = `burrow-${agentNameForRoot(root)}`;
+    const tmux = fakeTmux();
+    const roster = serializeRoster([
+      { session, command: ["tmux", "new-session", "-d", "-s", session, "/bin/true"], cwd: root, kind: "hermes", recordedAt: "2026-12-01T00:00:00Z" } as RosterEntry,
+    ]);
+    const written: Record<string, string> = {};
+    const restore: RestoreDeps = {
+      tmux: { ...tmux.deps, env: { XDG_DATA_HOME: join(home, ".local", "share") } },
+      readRoster: () => roster,
+      writeRoster: (p, c) => void (written[p] = c),
+      now: () => new Date("2026-12-12T00:00:00Z"),
+      log: () => {},
+    };
+    const r = await runRestore(restore, home);
+    expect(r.started).toEqual([]);
+    expect(r.skipped).toEqual([session]);
+    expect(tmux.ran.filter((a) => a[1] === "new-session")).toEqual([]);
+  });
+
+  test("watch serves no host connection for a joined folder (positive control: the same record not joined is served)", async () => {
+    await joinNow();
+    const env = makeDeps().env;
+    const rec = readAgentRecordExact(env, root);
+    expect(rec?.record.mode).toBe("joined");
+    const withAccess = (joined: boolean) => {
+      const raw = JSON.parse(readFileSync(rec!.path, "utf8")) as Record<string, unknown>;
+      raw.configAccess = "admins";
+      if (!joined) delete raw.mode;
+      else raw.mode = "joined";
+      writeFileSync(rec!.path, JSON.stringify(raw));
+    };
+    const urlsFor = (): string[] => {
+      const urls: string[] = [];
+      const mgr = new HostManager({
+        env,
+        socket: (url) => {
+          urls.push(url);
+          return { readyState: 0, send: () => {}, close: () => {}, onopen: null, onclose: null, onerror: null, onmessage: null } as SocketLike;
+        },
+        log: () => {},
+        harnessFor: () => "hermes",
+        codexHomeFor: () => null,
+        setTimer: () => 0,
+        clearTimer: () => {},
+      });
+      mgr.sync();
+      return urls;
+    };
+    withAccess(true);
+    expect(urlsFor()).toEqual([]);
+    withAccess(false);
+    expect(urlsFor()).toHaveLength(1);
+  });
+
+  test("a planted token never appears in any join, restart or remove output", async () => {
+    const planted = canary("planted2");
+    makeManagedPython({ mcpPresent: true });
+    writeFileSync(join(theirs, ".env"), `BURROW_RUNTIME_TOKEN=${planted}\n`);
+    const outs: string[] = [];
+    const deps = () => makeDeps({ stdout: (t) => void outs.push(t), sleep: async () => {}, gatewayProbe: launchd({}, {}).deps });
+    expect(await runHermes(joinArgs(["--dry-run", "--json"]), deps())).toBe(0);
+    expect(await runHermes(joinArgs(["--detach", "--json"]), deps())).toBe(0);
+    expect(await runHermes([...base(), "--restart-gateway", "--json", "--runtime-id", RT], deps())).toBe(2);
+    expect(await runHermes([...base(), "--remove", "--json"], deps())).toBe(0);
+    const uninstallArgv = existsSync(join(home, "uninstaller-calls")) ? readdirSync(join(home, "uninstaller-calls")).map((n) => readFileSync(join(home, "uninstaller-calls", n, "argv"), "utf8")) : [];
+    const argvs = JSON.stringify([...stubCalls().map((c) => c.argv), ...installerCalls().map((c) => c.argv), uninstallArgv]);
+    for (const secret of [planted, token]) {
+      expect(scanTexts({ outs: outs.join(""), stderr: stderr.join(""), argv: argvs }, secret)).toEqual([]);
+    }
   });
 });

@@ -64,6 +64,40 @@ export function modelBlockBytes(text: string | null): string {
   return lines.slice(start, end).join("");
 }
 
+/**
+ * The comment texts inside the model block, each stripped of `#` and of the
+ * spacing around it, in order. A `#` inside a quoted scalar is not a comment.
+ * Pure. What the join guard compares besides the parsed values: Hermes's
+ * round-trip writer may move a comment's column, never its words.
+ */
+export function modelBlockComments(text: string | null): string[] {
+  const block = modelBlockBytes(text);
+  if (block === MODEL_BLOCK_ABSENT) return [];
+  const out: string[] = [];
+  for (const line of block.split("\n")) {
+    let quote: string | null = null;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (quote !== null) {
+        if (ch === "\\" && quote === '"') i++;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        // Only a quote that opens a scalar (after `: `, `- `, `[`, `,` or the line start) starts quoting.
+        const prev = line.slice(0, i).trimEnd();
+        if (prev === "" || /[:\-\[,{]$/.test(prev)) quote = ch;
+        continue;
+      }
+      if (ch === "#" && (i === 0 || /\s/.test(line[i - 1] ?? ""))) {
+        out.push(line.slice(i + 1).trim());
+        break;
+      }
+    }
+  }
+  return out;
+}
+
 /** The sha256 of {@link modelBlockBytes}. */
 export function modelBlockSha(text: string | null): string {
   return createHash("sha256").update(modelBlockBytes(text)).digest("hex");
@@ -98,6 +132,51 @@ export interface GatewayProbeDeps {
   psArgs(pid: number): Promise<string | null | undefined>;
   /** `launchctl print <target>`; null when launchctl could not be run. */
   launchctlPrint(target: string): Promise<{ exitCode: number; stdout: string } | null>;
+  /**
+   * `launchctl kickstart -k <target>`: the person's own service, restarted by
+   * its own supervisor. Only `burrow hermes --join --restart-gateway` calls
+   * it, and only after {@link launchdCheck} passed. Optional: a probe that
+   * cannot restart anything leaves it out.
+   */
+  launchctlKickstart?(target: string): Promise<{ exitCode: number }>;
+}
+
+/** Why a gateway is not provably launchd-managed for this home; `ok` when every check holds. */
+export type LaunchdReason = "ok" | "not_running" | "no_plist" | "plist_unreadable" | "home_mismatch" | "pid_mismatch";
+
+/**
+ * Stage 1's three checks, with the reason the first failing one gives: the
+ * gateway runs (gateway.pid's pid alive with gateway args), the plist for the
+ * home's label exists and names this home, and `launchctl print` reports the
+ * same pid. Read-only.
+ */
+export async function launchdCheck(
+  hermesHome: string,
+  deps: GatewayProbeDeps,
+): Promise<{ reason: LaunchdReason; label: string; target: string; pid: number | null }> {
+  const label = launchdLabelFor(hermesHome, deps.userHome);
+  const target = `gui/${deps.uid}/${label}`;
+  const recorded = readGatewayPid(hermesHome);
+  const pid = typeof recorded === "number" ? recorded : null;
+  const out = (reason: LaunchdReason) => ({ reason, label, target, pid });
+  if (pid === null) return out("not_running");
+  const args = await deps.psArgs(pid);
+  if (args === null || args === undefined || !looksLikeGateway(args)) return out("not_running");
+  const plist = join(deps.launchAgentsDir, `${label}.plist`);
+  if (!existsSync(plist)) return out("no_plist");
+  let named: string | null | undefined;
+  try {
+    named = plistHermesHome(readFileSync(plist, "utf8"));
+  } catch {
+    named = undefined;
+  }
+  if (named === undefined) return out("plist_unreadable");
+  const plistHome = named === null || named === "" ? join(deps.userHome, ".hermes") : named;
+  if (canonical(plistHome) !== canonical(hermesHome)) return out("home_mismatch");
+  const printed = await deps.launchctlPrint(target);
+  const lpid = printed !== null && printed.exitCode === 0 ? /^\s*pid = (\d+)\s*$/m.exec(printed.stdout)?.[1] : undefined;
+  if (lpid === undefined || Number.parseInt(lpid, 10) !== pid) return out("pid_mismatch");
+  return out("ok");
 }
 
 function canonical(path: string): string {
@@ -211,6 +290,10 @@ export function gatewayProbeDeps(
     launchctlPrint: async (target) => {
       const r = await run(["launchctl", "print", target], { env: childEnv, timeoutMs: 5_000 });
       return r.timedOut ? null : { exitCode: r.exitCode, stdout: r.stdout };
+    },
+    launchctlKickstart: async (target) => {
+      const r = await run(["launchctl", "kickstart", "-k", target], { env: childEnv, timeoutMs: 30_000 });
+      return { exitCode: r.timedOut ? 124 : r.exitCode };
     },
   };
 }
@@ -472,4 +555,49 @@ export async function liveProbeRun(
 /** Real `ps` and `launchctl`. */
 export function liveGatewayProbeDeps(env: Env = process.env): GatewayProbeDeps {
   return gatewayProbeDeps(env, liveProbeRun);
+}
+
+/** The channel parts a join installs into a home, whose change a running gateway only picks up at its next start. */
+function channelPartPaths(hermesHome: string): string[] {
+  const out = [join(hermesHome, "mcp-tokens", "burrow-platform.runtime-token"), join(hermesHome, ".env")];
+  const plugin = join(hermesHome, "plugins", "burrow-platform");
+  const walk = (d: string, depth: number) => {
+    out.push(d);
+    if (depth > 3) return;
+    let names: string[] = [];
+    try {
+      names = readdirSync(d);
+    } catch {
+      return;
+    }
+    for (const n of names) {
+      const p = join(d, n);
+      if (isDir(p)) walk(p, depth + 1);
+      else out.push(p);
+    }
+  };
+  if (isDir(plugin)) walk(plugin, 0);
+  return out;
+}
+
+/**
+ * Whether any channel part changed after the running gateway started: the
+ * gateway's start is gateway.pid's mtime (written O_EXCL once, at start;
+ * gateway/run.py at fdec926e). False when no gateway.pid exists.
+ */
+export function channelNewerThanGateway(hermesHome: string): boolean {
+  let started: number;
+  try {
+    started = statSync(join(hermesHome, "gateway.pid")).mtimeMs;
+  } catch {
+    return false;
+  }
+  for (const p of channelPartPaths(hermesHome)) {
+    try {
+      if (statSync(p).mtimeMs > started) return true;
+    } catch {
+      // absent: not newer
+    }
+  }
+  return false;
 }

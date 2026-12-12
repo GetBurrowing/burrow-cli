@@ -4,17 +4,23 @@
  * real ~/.hermes or any real launcher.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { inventoryRows, type InventorySource } from "../src/agent_inventory.ts";
+import { readHermesChannelRecord } from "../src/channel_state.ts";
+import { JOINED_AGENT_FIELDS, renderStatusDocument, statusDocument } from "../src/commands/status.ts";
+import type { RosterEntry } from "../src/roster.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeAgentRecord } from "../src/agent_connections.ts";
 import { harnessDocument, type HarnessDeps } from "../src/commands/harness.ts";
 import {
   MODEL_BLOCK_ABSENT,
+  channelNewerThanGateway,
   detectExistingHermes,
   launchdLabelFor,
   launcherHome,
   modelBlockBytes,
+  modelBlockComments,
   plistHermesHome,
   probeGateway,
   readModel,
@@ -82,6 +88,15 @@ describe("modelBlockBytes", () => {
     expect(modelBlockBytes(null)).toBe(MODEL_BLOCK_ABSENT);
     // A nested `model:` key is not the top-level block.
     expect(modelBlockBytes("agent:\n  model: x\n")).toBe(MODEL_BLOCK_ABSENT);
+  });
+});
+
+describe("modelBlockComments", () => {
+  test("comment words only, spacing ignored; a # inside quotes is not a comment", () => {
+    const text = "model:\n  # paid\n  provider: \"a # b\"   #   pinned \n  default: 'x#y' # two\n  base_url: http://h/#frag\nother: 1 # not model\n";
+    expect(modelBlockComments(text)).toEqual(["paid", "pinned", "two"]);
+    expect(modelBlockComments(text.replace("   #   pinned ", " # pinned"))).toEqual(["paid", "pinned", "two"]);
+    expect(modelBlockComments(null)).toEqual([]);
   });
 });
 
@@ -239,5 +254,92 @@ describe("the gateway's state", () => {
     expect(launchdLabelFor(join(dir, "x"), home)).toMatch(/^ai\.hermes\.gateway-[0-9a-f]{8}$/);
     expect(plistHermesHome("bplist00garbage")).toBeUndefined();
     expect(plistHermesHome("<plist version=\"1.0\"><dict></dict></plist>")).toBeNull();
+  });
+});
+
+describe("status: a joined agent's row comes from the person's own gateway", () => {
+  const LOG_LINE = (at: string) => `${at} INFO hermes_plugins.burrow_platform.hermes_burrow_channel.adapter: Burrow: joined runtime:rt-joined\n`;
+
+  function joinedSource(theirs: string, ps: Record<number, string>) {
+    const record = {
+      dir: join(dir, "agent"),
+      suiteUrl: "https://burrow.example.invalid",
+      runtimeId: "rt-joined",
+      headerNames: [],
+      tokenRef: "file:/x",
+      mode: "joined" as const,
+      hermesHome: theirs,
+    };
+    const src: InventorySource = {
+      records: [{ record, path: "/p" }],
+      // A stale roster entry from before the join: never what the row's state comes from.
+      roster: [{ session: "burrow-agent", command: ["tmux"], cwd: record.dir, kind: "hermes", recordedAt: "" } as RosterEntry],
+      claudeJson: { projects: {}, userScope: [] },
+      sessionNaming: "cwd",
+      readFile: () => null,
+      hermesChannelRecord: (h) => readHermesChannelRecord(h),
+      pidAlive: (pid) => pid in ps,
+      joinedGateway: (h) => probeGateway(h, probe(ps)),
+      joinedRestartNeeded: channelNewerThanGateway,
+    };
+    return src;
+  }
+
+  function fixtureGateway(theirs: string, pid: number): void {
+    mkdirSync(join(theirs, "logs"), { recursive: true });
+    const started = new Date(Date.now() - 60_000);
+    writeFileSync(join(theirs, "gateway-starts.log"), `${Math.floor(started.getTime() / 1000)}\n`);
+    writeFileSync(join(theirs, "gateway_state.json"), JSON.stringify({ pid }));
+    writeFileSync(join(theirs, "gateway.pid"), JSON.stringify({ pid }));
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const t = new Date(Date.now() - 30_000);
+    const at = `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())} ${pad(t.getHours())}:${pad(t.getMinutes())}:${pad(t.getSeconds())},000`;
+    writeFileSync(join(theirs, "logs", "gateway.log"), LOG_LINE(at));
+  }
+
+  test("connected: the gateway runs and its log says the channel joined since its start", async () => {
+    const theirs = hermesHomeAt(join(dir, "theirs"), "model:\n  default: x\n");
+    fixtureGateway(theirs, 4242);
+    const rows = await inventoryRows(joinedSource(theirs, { 4242: "python hermes gateway run" }), async () => "none");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      mode: "joined",
+      hermes_home: theirs,
+      kind: "hermes",
+      state: "live",
+      channel: "connected",
+      gateway_state: "running",
+      gateway_pid: 4242,
+      gateway_supervisor: "none",
+      restart_needed: false,
+      actions: ["remove"],
+    });
+  });
+
+  test("stopped: no live gateway; never stale because a Burrow session is missing", async () => {
+    const theirs = hermesHomeAt(join(dir, "theirs"), "model:\n  default: x\n");
+    fixtureGateway(theirs, 4242);
+    const rows = await inventoryRows(joinedSource(theirs, {}), async () => "stale");
+    expect(rows[0]).toMatchObject({ mode: "joined", state: "none", gateway_state: "stopped", channel: "unknown", restart_needed: false });
+  });
+
+  test("restart_needed: a channel part changed after the running gateway started", async () => {
+    const theirs = hermesHomeAt(join(dir, "theirs"), "model:\n  default: x\n");
+    fixtureGateway(theirs, 4242);
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(join(theirs, "gateway.pid"), old, old);
+    mkdirSync(join(theirs, "mcp-tokens"), { recursive: true });
+    writeFileSync(join(theirs, "mcp-tokens", "burrow-platform.runtime-token"), "not-a-real-token\n");
+    const rows = await inventoryRows(joinedSource(theirs, { 4242: "python hermes gateway run" }), async () => "none");
+    expect(rows[0]).toMatchObject({ state: "live", restart_needed: true });
+  });
+
+  test("status --json emits the joined fields only on a joined row", async () => {
+    const theirs = hermesHomeAt(join(dir, "theirs"), "model:\n  default: x\n");
+    fixtureGateway(theirs, 4242);
+    const doc = await statusDocument({ source: joinedSource(theirs, { 4242: "hermes gateway run" }), connection: null, legacy: null, detect: async () => "none" });
+    const a = (JSON.parse(renderStatusDocument(doc)) as { agents: Record<string, unknown>[] }).agents[0] ?? {};
+    expect(Object.keys(a).slice(-JOINED_AGENT_FIELDS.length)).toEqual([...JOINED_AGENT_FIELDS]);
+    expect(a.actions).toEqual(["remove"]);
   });
 });

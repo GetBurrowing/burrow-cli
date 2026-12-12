@@ -462,8 +462,10 @@ burrow hermes --root ~/agents/scribe \
 | `--full-toolset` | Leave the Burrow platform's toolset to Hermes's own default instead of the bounded headless set (see [the toolset](#the-burrow-platforms-headless-defaults)) |
 | `--stamp-only` | [The stamp contract](#stamp-contract---stamp-only): stamp, print one JSON document, start nothing |
 | `--no-session` | Run the gateway in the foreground instead of in tmux |
-| `--join` | Add the agent to your OWN Hermes at an explicit `--hermes-home`, through your gateway: no model or whole-Hermes setting is written and no gateway is started ([details](#burrow-hermes---root-dir---hermes-home-home---join---detach---json----dry-run---json-0290)) |
+| `--join` | Add the agent to your OWN Hermes at an explicit `--hermes-home`, through your gateway: no model or whole-Hermes setting is written and no gateway is started ([details](#burrow-hermes---root-dir---hermes-home-home---join---detach---json----dry-run---json----restart-gateway---json----remove---json-0290)) |
 | `--dry-run` | With `--join`: write nothing and print the receipt of what a join would change |
+| `--restart-gateway` | With `--join`: restart your own gateway through launchd, only when that is provably safe |
+| `--remove` | With `--join`: take Burrow back out of your Hermes (the only reversal; joined mode has no Stop) |
 | `-- ARGS` | Everything after `--` goes to `hermes gateway run` |
 
 What it writes, and with what mode:
@@ -1002,14 +1004,25 @@ the stamp contract's, with 7 for `legacy_name_conflict`. `human_steps` never
 carries a `command`. The warning `model_key_in_env` means the model key sits
 in `$HERMES_HOME/.env`, readable by Hermes's children.
 
-### `burrow hermes --root DIR --hermes-home HOME --join [--detach --json | --dry-run --json]` (0.29.0)
+### `burrow hermes --root DIR --hermes-home HOME --join [--detach --json | --dry-run --json | --restart-gateway --json | --remove --json]` (0.29.0)
 
 Add this agent to the person's OWN Hermes at `HOME`, through THEIR gateway.
 The model block and the whole-Hermes settings (`approvals.mode`,
-`hooks_auto_accept`) are never written, and a guard puts config.yaml back
-byte for byte (`model_block_changed`, `whole_hermes_setting_changed`) if
-anything else changes them. No gateway, session or restore-roster entry is
-ever made; the channel goes live when their gateway next starts.
+`hooks_auto_accept`) are never written, and a guard writes config.yaml's
+snapshot back (`model_block_changed`, `whole_hermes_setting_changed`) if
+anything else changes a model value, a model comment's words or one of those
+settings. Model settings and their comments are unchanged; Hermes may
+normalise spacing on any write. No gateway, session or restore-roster entry
+is ever made; the channel goes live when their gateway next starts.
+`--restart-gateway` restarts their gateway with `launchctl kickstart -k`
+only when it is provably launchd-managed for this home (else
+`restart_not_safe`, nothing done). `--remove` is the only reversal (there is
+no Stop): it runs the channel's `uninstall.sh` and requires config.yaml to
+be byte-equal to the installer's pre-install copy, taken before the join
+wrote anything. An edit made while joined is kept by the uninstaller, not
+overwritten, and Remove then fails `remove_incomplete` saying so. A joined
+agent's `status --json` row carries `mode: joined` and `actions: [remove]`;
+`restore` and `watch` skip it.
 `--detach --json` reports `outcome: joined` and
 `join: {hermes_home, gateway: {state, pid, supervisor, label}, restart_needed, receipt}`.
 `--dry-run --json` writes nothing and prints

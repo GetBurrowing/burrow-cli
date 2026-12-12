@@ -25,11 +25,15 @@ minor bump.
   SDK only when it is not importable, and sets `platform_toolsets.burrow` only
   when unset. It writes NO model key, NO `approvals.mode` / `hooks_auto_accept`
   (not even when unset) and no model key in `.env`.
-- **The model-block guard.** config.yaml is snapshotted before the first
-  write; after the installer and after every `config set` the sha256 of the
-  top-level `model:` block's bytes and the values of `approvals.mode` and
-  `hooks_auto_accept` are compared. A mismatch writes the snapshot back and
-  fails `model_block_changed` or `whole_hermes_setting_changed` (exit 1).
+- **The model-settings guard.** config.yaml is snapshotted before the first
+  write. After the installer and after every `config set`, the parsed
+  `model` value and the comment texts inside the model block, and the parsed
+  `approvals.mode` and `hooks_auto_accept`, are compared with the snapshot.
+  A mismatch writes the snapshot back and fails `model_block_changed` or
+  `whole_hermes_setting_changed` (exit 1). Model settings and their comments
+  are unchanged; Hermes may normalise spacing (MEASURED on Hermes fdec926e
+  and 0d114654: its round-trip writer turns `default:   'x'   #   c` into
+  `default: 'x'     #   c` on any write), so bytes are not compared.
 - **No gateway.** A join starts no session, relaunch or `gateway run`, kills
   nothing on a token change, and records nothing in the restore roster. The
   agent record says `mode: joined` with `hermes_home`; `--gateway-only` refuses
@@ -45,8 +49,42 @@ minor bump.
   `replaces_env_key`, `install_record`, `hermes_backups`, `restart`: paths and
   names only, never a value. `wont_change` is
   `[model_settings, whole_hermes_settings, launchers]`.
+- **`--join --restart-gateway [--json]`** restarts the person's gateway with
+  `launchctl kickstart -k gui/<uid>/<label>`, only when the launchd checks
+  hold again at call time (plist present, its HERMES_HOME is this home,
+  `launchctl print` reports gateway.pid's pid); otherwise `restart_not_safe`
+  (exit 2) with `reason` (`not_running`, `no_plist`, `plist_unreadable`,
+  `home_mismatch`, `pid_mismatch`) and nothing done. It then waits up to 60 s
+  for a new gateway.pid pid and up to 60 s for `Burrow: joined runtime:<id>`
+  written to `logs/gateway.log` after the restart. Document:
+  `{contract_version, ok, hermes_home, restart: {outcome: restarted|refused|timed_out, new_pid, reason?, waiting_for?}, error}`.
+  Never a signal, `hermes gateway restart|start|stop|install` or `--replace`.
+- **`--join --remove [--json]`** is the only reversal (joined mode has no
+  Stop: Burrow did not start the gateway, and stopping it stops every platform
+  it serves). It unsets `platform_toolsets.burrow` first, only while it still
+  holds what the join wrote; runs the pinned checkout's `uninstall.sh
+  --hermes-home H --hermes BIN --python PY` (last line
+  `burrow-channel-hermes: uninstalled`); writes back the saved `.env` values;
+  then verifies config.yaml is BYTE-equal to `.suite-channel/config.yaml.pre-install`
+  (taken by the installer before the join wrote anything), the token file is
+  gone and no BURROW_/SUITE_ key is left, else `remove_incomplete` naming
+  what differs. Then it forgets the joined record and the join file. It
+  leaves the mcp package and Hermes's `backups/config/*` (reported in
+  `left`), never stops or restarts the gateway, and reports `restart_needed`.
+  If config.yaml was edited while joined (by the person or by Hermes beyond
+  spacing), the uninstaller does NOT overwrite it: it keeps the edits, removes
+  only Burrow's keys, and Remove fails `remove_incomplete` saying so.
+  Document: `{contract_version, ok, hermes_home, removed, restored_env_keys, left, gateway, restart_needed, human_steps, error}`.
+- **`status --json`**: a joined agent's row adds `mode: joined`,
+  `hermes_home`, `gateway_state`, `gateway_pid`, `gateway_supervisor`,
+  `restart_needed` (a channel part changed after the gateway's start) and
+  `actions: [remove]`. Its `state` is the person's gateway (gateway.pid and
+  `ps`, never a lock), never a missing Burrow session; `channel` comes from
+  their `logs/gateway.log` since the gateway's start.
+- **`burrow restore` and `burrow watch` skip joined agents.**
 - **Replaced `.env` values** (BURROW_/SUITE_ URL, RUNTIME_ID, ALLOW_*) are
-  saved to `<root>/.burrow-hermes-join.json` (0600) for Remove; never a token.
+  saved to `<root>/.burrow-hermes-join.json` (0600) for Remove, with the
+  `platform_toolsets.burrow` value the join wrote; never a token.
 - **`burrow harness --json --for-app`**: the hermes row gains `existing`
   (`[{hermes_home, source, version, model, model_problem,
   model_problem_category, gateway, burrow_added}]`) and `launchers_present`.
