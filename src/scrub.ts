@@ -139,6 +139,27 @@ function scrubUrl(url: string): string {
   return `${scheme}${authority}${path}${query ?? ""}${frag ?? ""}`;
 }
 
+/** The words a key name is made of: split at `_`, `-` and camelCase humps, lowercased. */
+export function nameWords(name: string): string[] {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .split(/[\s_-]+/)
+    .filter((w) => w !== "")
+    .map((w) => w.toLowerCase());
+}
+
+const SECRET_WORDS = new Set(["key", "keys", "apikey", "token", "tokens", "secret", "secrets", "password", "passwords", "passwd", "auth", "authorization", "credential", "credentials"]);
+
+/**
+ * Whether a `name=` / `name:` names a secret: one of its WORDS (nameWords) is
+ * key, token, secret, password, auth or a plural/compound of them. Word-bounded,
+ * so `keyboard`, `monkey` or `author` are not, while a bare `token`, `api_key`,
+ * `BOT_TOKEN` and `authToken` are, at the start of a line as anywhere else.
+ */
+export function isSecretName(name: string): boolean {
+  return nameWords(name).some((w) => SECRET_WORDS.has(w));
+}
+
 /** One line, scrubbed. */
 export function scrubText(text: string, ctx: ScrubContext): string {
   let out = text;
@@ -146,11 +167,12 @@ export function scrubText(text: string, ctx: ScrubContext): string {
   out = out.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, (u) => scrubUrl(u));
   out = out.replace(/\b(Bearer|Basic|Token)\s+(?!••••)[A-Za-z0-9._~+/=-]{6,}/g, (_m, kind: string) => `${kind} ${HIDDEN}`);
   out = out.replace(
-    /\b([A-Za-z_][A-Za-z0-9_-]*(?:key|token|secret|password|passwd|auth)[A-Za-z0-9_-]*)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/gi,
+    /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]+)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/g,
     (m, name: string, sep: string, value: string) => {
-      if (PATH_NAME.test(name)) return m;
+      if (!isSecretName(name) || PATH_NAME.test(name)) return m;
       const bare = value.replace(/^(["'])(.*)\1$/, "$2");
-      if (bare.startsWith("••••") || isNumber(bare) || isBoolean(bare) || isPath(bare) || (isWord(bare) && bare.length <= 10) || bare.length < 4) return m;
+      // Readable: booleans, paths, short plain words, and numbers under 6 digits (a port, a count); a longer digit string is hidden.
+      if (bare.startsWith("••••") || (isNumber(bare) && bare.length < 6) || isBoolean(bare) || isPath(bare) || (isWord(bare) && bare.length <= 10) || bare.length < 4) return m;
       return `${name}${sep}${HIDDEN}`;
     },
   );

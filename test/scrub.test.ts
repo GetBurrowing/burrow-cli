@@ -73,6 +73,18 @@ describe("the scrubber table", () => {
     expect(hidesValue("PORT", "8080")).toBe(false);
   });
 
+  test("bare key=value / key: value at the start of a line is hidden; a word merely containing a keyword is not", () => {
+    const ctx = { values: [] };
+    const hidden = ["token: abcdefgh12345", "password=hunter2pass", "api_key=zz99yy88xx77", "secret: s3cr3t-value", "auth=Zm9vOmJhcg==", "authToken: qwertyuiop123", "BOT_TOKEN=9988776655"];
+    for (const line of hidden) {
+      const out = scrubText(line, ctx);
+      expect(`${line} -> ${out}`).toBe(`${line} -> ${line.replace(/([=:]\s*).*$/, `$1${HIDDEN}`)}`);
+    }
+    // Word-bounded: these contain a keyword but name no secret, so they stay readable.
+    const readable = ["keyboard: on", "monkey=banana42split", "author: someone-with-a-long-name-123", "tokenizer: cl100k_base_v2x", "token: true", "password: 8080", "auth: none"];
+    expect(readable.map((l) => scrubText(l, ctx))).toEqual(readable);
+  });
+
   test("childLastLines keeps the last 8 non-empty lines of stderr+stdout, ANSI stripped, scrubbed", () => {
     const err = Array.from({ length: 10 }, (_, i) => `\x1b[31merr ${i}\x1b[0m`).join("\n");
     const out = childLastLines(`${err}\n\n`, "final secret-sauce-123456\n", { values: ["secret-sauce-123456"] });
