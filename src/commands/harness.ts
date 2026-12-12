@@ -2,7 +2,7 @@
  * `burrow harness` — which agent harnesses this machine has, whether each is
  * logged in, and how to install one. A machine verb: the Mac app reads it.
  *
- *   burrow harness --json [--root DIR] [--for-app]
+ *   burrow harness --json [--root DIR] [--for-app] [--runtime-id ID]
  *   burrow harness install claude --yes [--json]
  *   burrow harness install codex|openclaw|hermes|deepseek [--json]   (human step)
  *
@@ -25,10 +25,13 @@
  * read here: Claude's `auth status --json` and Codex's `login status` report
  * a state, not a token, and the children run with the allowlisted env.
  */
-import { accessSync, constants, existsSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import { harnessChildEnv } from "../harness_env.ts";
 import { classifyClaudeAuthStatus, classifyCodexLoginStatus, type LoggedIn } from "../harness_login.ts";
+import { detectExistingHermes, gatewayProbeDeps, type ExistingHermes, type GatewayProbeDeps } from "../hermes_existing.ts";
+import { listAgentConnections } from "../agent_connections.ts";
+import { parseConfig } from "../config.ts";
 import { CLI_NAME } from "../version.ts";
 
 /** How long `burrow harness` waits for one `<harness> --version` / login-status probe. */
@@ -85,6 +88,14 @@ export interface HarnessRow {
   hermes_installable?: boolean;
   /** 0.28.0, additive, hermes row only: the prerequisites missing from that PATH, by name (empty when installable). */
   hermes_missing_prerequisites?: string[];
+  /**
+   * 0.29.0, additive, hermes row only, `--for-app` only: the person's OWN
+   * Hermes homes (src/hermes_existing.ts), for "Use my Hermes". Burrow's own
+   * copies (homes under a recorded agent folder) are left out.
+   */
+  existing?: ExistingHermes[];
+  /** 0.29.0, additive, hermes row only, `--for-app` only: the upstream launchers present in ~/.local/bin. */
+  launchers_present?: string[];
 }
 
 /** What the pinned upstream Hermes installer needs on PATH (it checks git and curl; it is a bash script). */
@@ -130,6 +141,8 @@ export interface HarnessDeps {
   isDirectory(path: string): boolean;
   stdout(text: string): void;
   stderr(text: string): void;
+  /** How a Hermes gateway's state is read (`existing`). Absent: real `ps` and `launchctl` through `run`. */
+  gatewayProbe?: GatewayProbeDeps;
 }
 
 /** The binary name each kind runs. */
@@ -221,9 +234,14 @@ export function parseHarnessArgs(args: string[]): {
   install?: string;
   yes: boolean;
   forApp: boolean;
+  runtimeId?: string;
   error?: string;
 } {
-  const out: { json: boolean; root?: string; install?: string; yes: boolean; forApp: boolean; error?: string } = { json: false, yes: false, forApp: false };
+  const out: { json: boolean; root?: string; install?: string; yes: boolean; forApp: boolean; runtimeId?: string; error?: string } = {
+    json: false,
+    yes: false,
+    forApp: false,
+  };
   for (let i = 0; i < args.length; i++) {
     const a = args[i] as string;
     if (a === "--json") out.json = true;
@@ -233,6 +251,10 @@ export function parseHarnessArgs(args: string[]): {
       const v = args[++i];
       if (v === undefined || v.startsWith("--")) out.error = "--root needs a value";
       else out.root = resolve(v);
+    } else if (a === "--runtime-id") {
+      const v = args[++i];
+      if (v === undefined || v.startsWith("--")) out.error = "--runtime-id needs a value";
+      else out.runtimeId = v;
     } else if (a === "install" && i === 0) {
       const v = args[++i];
       if (v === undefined || v.startsWith("--")) out.error = "install needs a harness: claude, codex, openclaw, hermes or deepseek";
@@ -243,7 +265,7 @@ export function parseHarnessArgs(args: string[]): {
 }
 
 /** One row. Probes run with the allowlisted env (no Burrow credential). */
-export async function harnessRow(deps: HarnessDeps, kind: HarnessKind, root: string, forApp = false): Promise<HarnessRow> {
+export async function harnessRow(deps: HarnessDeps, kind: HarnessKind, root: string, forApp = false, runtimeId?: string): Promise<HarnessRow> {
   const home = deps.env.HOME ?? "";
   const bin = BINARY[kind];
   const install = installInfo(kind, deps.platform, forApp);
@@ -296,6 +318,16 @@ export async function harnessRow(deps: HarnessDeps, kind: HarnessKind, root: str
   }
   const needsLogin = kind === "claude" || kind === "codex";
   const missing = kind === "hermes" ? HERMES_INSTALL_PREREQUISITES.filter((t) => whichOn(t, deps.env.PATH, deps.isExecutable) === null) : [];
+  const detected =
+    kind === "hermes" && forApp
+      ? await detectExistingHermes({
+          env: deps.env,
+          isExecutable: deps.isExecutable,
+          agentRoots: listAgentConnections(deps.env).map((c) => c.record.dir),
+          runtimeId: runtimeId ?? rootRuntimeId(root),
+          gateway: deps.gatewayProbe ?? gatewayProbeDeps(deps.env, deps.run),
+        })
+      : null;
   return {
     kind,
     found,
@@ -308,12 +340,23 @@ export async function harnessRow(deps: HarnessDeps, kind: HarnessKind, root: str
     install,
     notes,
     ...(kind === "hermes" ? { hermes_installable: missing.length === 0, hermes_missing_prerequisites: missing } : {}),
+    ...(detected !== null ? detected : {}),
   };
 }
 
-export async function harnessDocument(deps: HarnessDeps, root: string, forApp = false): Promise<HarnessDocument> {
+/** The runtime id `<root>/burrow.json` names, or null. */
+function rootRuntimeId(root: string): string | null {
+  try {
+    const id = parseConfig(readFileSync(join(root, "burrow.json"), "utf8")).runtimeId;
+    return id === "" ? null : id;
+  } catch {
+    return null;
+  }
+}
+
+export async function harnessDocument(deps: HarnessDeps, root: string, forApp = false, runtimeId?: string): Promise<HarnessDocument> {
   const harnesses: HarnessRow[] = [];
-  for (const kind of HARNESS_KINDS) harnesses.push(await harnessRow(deps, kind, root, forApp));
+  for (const kind of HARNESS_KINDS) harnesses.push(await harnessRow(deps, kind, root, forApp, runtimeId));
   return { contract_version: HARNESS_CONTRACT_VERSION, harnesses };
 }
 
@@ -406,7 +449,7 @@ export async function runHarness(args: string[], deps: HarnessDeps): Promise<num
     }
     return code;
   }
-  const doc = await harnessDocument(deps, root, opts.forApp);
+  const doc = await harnessDocument(deps, root, opts.forApp, opts.runtimeId);
   if (opts.json) {
     deps.stdout(`${JSON.stringify(doc, null, 2)}\n`);
     return 0;

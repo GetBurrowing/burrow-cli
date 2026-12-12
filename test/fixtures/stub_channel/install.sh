@@ -21,6 +21,13 @@
 #   fail-early   exit 1 before writing anything
 #   fail-late    write every new name (token, .env, plugin, enable, MCP entry), then exit 1
 #   token-0644   do everything, then leave the token file mode 0644 and succeed
+#
+# Layout knob (the --join receipt tests): when $HOME/installer-real-layout
+# exists, it also writes what the real installer writes besides the above: the
+# install record $HERMES_HOME/.suite-channel/config.yaml.pre-install (0600, on
+# the first install, when config.yaml exists) and the plugin's entry in
+# $HERMES_HOME/plugins/.install-metadata.json (as `hermes plugins install` does),
+# and removes a BURROW_RUNTIME_TOKEN / SUITE_RUNTIME_TOKEN line from .env.
 set -euo pipefail
 
 log() { printf 'burrow-channel-hermes: %s\n' "$*" >&2; }
@@ -63,6 +70,12 @@ else
 fi
 [ -n "$TOKEN" ] || die "the runtime token is empty"
 
+REAL_LAYOUT=""
+[ ! -f "$HOME/installer-real-layout" ] || REAL_LAYOUT=1
+if [ -n "$REAL_LAYOUT" ] && [ -f "$HH/config.yaml" ] && [ ! -d "$HH/.suite-channel" ]; then
+  mkdir -p "$HH/.suite-channel"
+  (umask 077 && cp "$HH/config.yaml" "$HH/.suite-channel/config.yaml.pre-install")
+fi
 mkdir -p "$HH/mcp-tokens"
 TP="$HH/mcp-tokens/burrow-platform.runtime-token"
 tmp="$(umask 077 && mktemp "$HH/mcp-tokens/.hsc-token.XXXXXX")"
@@ -104,6 +117,13 @@ env_set SUITE_RUNTIME_ID "$RID"
 env_set SUITE_RUNTIME_TOKEN_FILE "$TP"
 [ -z "$ALLOW" ] || env_set SUITE_ALLOW_ALL_USERS "$ALLOW"
 [ -z "$USERS" ] || env_set SUITE_ALLOWED_USERS "$USERS"
+# The real installer also removes a token line an older install left in .env (env_unset).
+if [ -n "$REAL_LAYOUT" ] && [ -f "$ENV_FILE" ] && grep -Eq '^(BURROW|SUITE)_RUNTIME_TOKEN=' "$ENV_FILE"; then
+  grep -Ev '^(BURROW|SUITE)_RUNTIME_TOKEN=' "$ENV_FILE" >"$ENV_FILE.tmp" || true
+  chmod 600 "$ENV_FILE.tmp"
+  mv -f "$ENV_FILE.tmp" "$ENV_FILE"
+  ENV_CHANGED=1
+fi
 [ "$ENV_CHANGED" = 0 ] || log "wrote Burrow settings to $ENV_FILE (mode 0600)"
 
 SHA="$(git -C "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" rev-parse HEAD)"
@@ -116,6 +136,7 @@ else
   mkdir -p "$PD/hermes_burrow_channel"
   printf 'name: burrow-platform\n' >"$PD/plugin.yaml"
   printf 'BUILD = "%s"\n' "$SHA" >"$BUILD"
+  [ -z "$REAL_LAYOUT" ] || printf '{"burrow-platform": {"ref": "%s"}}\n' "$SHA" >"$HH/plugins/.install-metadata.json"
   log "installing plugin burrow-platform at $SHA"
 fi
 if "$HB" config get plugins.enabled --json 2>/dev/null | grep -q '"burrow-platform"'; then

@@ -55,7 +55,10 @@ import {
   MODEL_KEY_IN_ENV_WARNING,
   type HermesDeps,
   type HermesDetachDocument,
+  type JoinDryRunDocument,
+  type JoinReceiptEntry,
 } from "../src/commands/hermes.ts";
+import { modelBlockBytes, modelBlockSha, type GatewayProbeDeps } from "../src/hermes_existing.ts";
 import { renderStampResult, type StampResult } from "../src/stamp_result.ts";
 import { DETACH_BASE_FIELDS, isDetachBase } from "../src/detach_document.ts";
 import { classify, parseProcesses, type TmuxDeps } from "../src/tmux.ts";
@@ -2444,5 +2447,353 @@ describe("0.28.0: `burrow hermes --detach --json`", () => {
 
   test("appHumanSteps drops a command and keeps the rest", () => {
     expect(appHumanSteps([{ kind: "k", text: "t", command: "burrow secret put", url: "https://x.example" }])).toEqual([{ kind: "k", text: "t", url: "https://x.example" }]);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* --join: Burrow added to the person's OWN Hermes (0.29.0, task 01a26be4)    */
+/* ------------------------------------------------------------------------- */
+
+describe("--join: add Burrow to your own Hermes, never its model, settings or gateway", () => {
+  /** The person's config.yaml: a model block with comments, quoting and a blank line; no approvals or hooks keys. */
+  const THEIR_CONFIG = [
+    "# my own Hermes, set up by hand",
+    "model:",
+    "  # the provider I pay for",
+    '  provider: "openrouter"',
+    "  default: 'anthropic/claude-x' # pinned",
+    '  base_url: "https://openrouter.example.invalid/api/v1"',
+    "",
+    "  context_length: 200000",
+    "# about the terminal",
+    "terminal:",
+    "  backend: local",
+    "",
+  ].join("\n");
+
+  let theirs: string;
+  let configBytes: Buffer;
+
+  beforeEach(() => {
+    theirs = join(dir, "their-hermes");
+    hermesHome = theirs;
+    mkdirSync(theirs, { recursive: true });
+    writeFileSync(join(theirs, "config.yaml"), THEIR_CONFIG);
+    configBytes = readFileSync(join(theirs, "config.yaml"));
+    // Hermes's own writer is a round-trip, and it keeps a backup copy of a changed file.
+    writeFileSync(join(home, "hermes-stub-knobs.json"), JSON.stringify({ roundtrip: "document", backups: "on" }));
+  });
+
+  function knobs(extra: Record<string, unknown>): void {
+    writeFileSync(join(home, "hermes-stub-knobs.json"), JSON.stringify({ roundtrip: "document", backups: "on", ...extra }));
+  }
+
+  function joinArgs(extra: string[] = []): string[] {
+    return [
+      "--root",
+      root,
+      "--burrow-url",
+      "https://suite.example.invalid",
+      "--runtime-id",
+      "hermes-01a26be4-rt",
+      "--token-ref",
+      `file:${tokenPath}`,
+      "--hermes",
+      STUB_HERMES,
+      "--hermes-home",
+      theirs,
+      "--join",
+      ...extra,
+    ];
+  }
+
+  interface Probe {
+    deps: GatewayProbeDeps;
+    psCalls: number[];
+  }
+
+  /** A gateway probe over a fixed process table and launchctl answers. */
+  function probe(ps: Record<number, string> = {}, launchctl: Record<string, string> = {}): Probe {
+    const psCalls: number[] = [];
+    return {
+      psCalls,
+      deps: {
+        userHome: home,
+        launchAgentsDir: join(home, "Library", "LaunchAgents"),
+        uid: 501,
+        psArgs: async (pid) => {
+          psCalls.push(pid);
+          return ps[pid] ?? null;
+        },
+        launchctlPrint: async (target) => (target in launchctl ? { exitCode: 0, stdout: launchctl[target] ?? "" } : { exitCode: 113, stdout: "" }),
+      },
+    };
+  }
+
+  function joinDeps(overrides: Partial<HermesDeps> = {}) {
+    const out: string[] = [];
+    const tmux = fakeTmux();
+    const deps = makeDeps({ stdout: (t) => void out.push(t), sleep: async () => {}, tmux: tmux.deps, gatewayProbe: probe().deps, ...overrides });
+    const doc = <T = HermesDetachDocument>(): T => {
+      expect(out).toHaveLength(1);
+      return JSON.parse(out[0] ?? "") as T;
+    };
+    return { deps, out, doc, tmux };
+  }
+
+  const modelSets = (): StubCall[] => configSets(stubCalls()).filter((c) => (c.argv[2] ?? "").startsWith("model"));
+
+  test("JOIN NEVER WRITES THE MODEL BLOCK", async () => {
+    makeManagedPython({ mcpPresent: true });
+    const before = modelBlockSha(THEIR_CONFIG);
+    const { deps, doc } = joinDeps();
+    expect(await runHermes(joinArgs(["--detach", "--json"]), deps)).toBe(0);
+    const d = doc();
+    expect(d).toMatchObject({ outcome: "joined", session: null, state: "none", created: false, error: null });
+    const after = readFileSync(join(theirs, "config.yaml"), "utf8");
+    // Positive control: the file WAS rewritten (the channel's MCP entry and plugin enable landed through Hermes's writer).
+    expect(after).not.toBe(THEIR_CONFIG);
+    expect(lookupKey(parseYaml(after) as Record<string, unknown>, "mcp_servers.burrow.command")).toBeDefined();
+    // The model block's bytes, comments and quoting included, are exactly as they were.
+    expect(modelBlockSha(after)).toBe(before);
+    expect(modelBlockBytes(after)).toContain("  # the provider I pay for\n");
+    expect(modelSets()).toEqual([]);
+    expect(stubCalls().some((c) => c.argv.join(" ").includes("model."))).toBe(false);
+    // Not even planned: the stamp reports no model action at all.
+    expect(stderr.join("")).not.toMatch(/config_set model\./);
+  });
+
+  test("JOIN GUARD RESTORES", async () => {
+    makeManagedPython({ mcpPresent: true });
+    // A Hermes writer that edits model.default whenever anything is set.
+    knobs({ configSetAlsoSets: { "model.default": "someone-elses-model" } });
+    const { deps, doc } = joinDeps();
+    expect(await runHermes(joinArgs(["--detach", "--json"]), deps)).toBe(1);
+    expect(doc().error?.code).toBe("model_block_changed");
+    expect(readFileSync(join(theirs, "config.yaml")).equals(configBytes)).toBe(true);
+  });
+
+  test("JOIN GUARD RESTORES a whole-Hermes setting changed underneath it", async () => {
+    makeManagedPython({ mcpPresent: true });
+    knobs({ configSetAlsoSets: { "approvals.mode": "off" } });
+    const { deps, doc } = joinDeps();
+    expect(await runHermes(joinArgs(["--detach", "--json"]), deps)).toBe(1);
+    expect(doc().error?.code).toBe("whole_hermes_setting_changed");
+    expect(readFileSync(join(theirs, "config.yaml")).equals(configBytes)).toBe(true);
+  });
+
+  test("JOIN SKIPS WHOLE-HERMES SETTINGS", async () => {
+    makeManagedPython({ mcpPresent: true });
+    const { deps } = joinDeps();
+    expect(await runHermes(joinArgs(["--detach", "--json"]), deps)).toBe(0);
+    const config = parseYaml(readFileSync(join(theirs, "config.yaml"), "utf8")) as Record<string, unknown>;
+    // Unset before, unset after: not even an unset key is filled in.
+    expect(lookupKey(config, "approvals.mode")).toBeUndefined();
+    expect(lookupKey(config, "hooks_auto_accept")).toBeUndefined();
+    expect(configSets(stubCalls()).filter((c) => c.argv[2] === "approvals.mode" || c.argv[2] === "hooks_auto_accept")).toEqual([]);
+    // The channel's own key is still written when unset.
+    expect(lookupKey(config, TOOLSET_KEY)).toEqual([...HEADLESS_TOOLSET]);
+  });
+
+  test("an operator's own toolset value is kept under --join", async () => {
+    makeManagedPython({ mcpPresent: true });
+    writeFileSync(join(theirs, "config.yaml"), `${THEIR_CONFIG}platform_toolsets:\n  burrow: [hermes-webhook, web]\n`);
+    const { deps } = joinDeps();
+    expect(await runHermes(joinArgs(["--detach", "--json"]), deps)).toBe(0);
+    expect(configSets(stubCalls()).filter((c) => c.argv[2] === TOOLSET_KEY)).toEqual([]);
+  });
+
+  test("JOIN STARTS NO GATEWAY", async () => {
+    makeManagedPython({ mcpPresent: true });
+    const tmux = fakeTmux();
+    const written: Record<string, string> = {};
+    const restore: RestoreDeps = {
+      tmux: tmux.deps,
+      readRoster: (p) => written[p] ?? null,
+      writeRoster: (p, c) => void (written[p] = c),
+      now: () => new Date("2026-12-12T00:00:00Z"),
+      log: () => {},
+    };
+    const { deps, doc } = joinDeps({ tmux: tmux.deps, restore });
+    expect(await runHermes(joinArgs(["--detach", "--json"]), deps)).toBe(0);
+    expect(doc().outcome).toBe("joined");
+    const argvs = [...stubCalls().map((c) => c.argv), ...installerCalls().map((c) => c.argv), ...tmux.ran, ...deps.execs.map((e) => e.argv)];
+    expect(argvs.some((a) => a.includes("gateway") && a.includes("run"))).toBe(false);
+    expect(argvs.some((a) => a.includes("--replace"))).toBe(false);
+    expect(tmux.ran.filter((a) => a[1] === "new-session" || a[1] === "kill-session")).toEqual([]);
+    expect(deps.execs).toEqual([]);
+    // The restore roster is untouched: restore must never start a joined agent.
+    expect(written).toEqual({});
+    // The folder is recorded as joined, with the home it rides.
+    const rec = readAgentRecordExact(deps.env, root);
+    expect(rec?.record).toMatchObject({ mode: "joined", hermesHome: theirs });
+    // And a --gateway-only relaunch (a stale roster entry, say) refuses to run one.
+    expect(await runHermes(["--root", root, "--gateway-only", "--no-session", "--hermes", STUB_HERMES, "--hermes-home", theirs], makeDeps())).toBe(2);
+  });
+
+  test("--join refuses every flag that would touch the model, settings or gateway, and needs an explicit --hermes-home", () => {
+    const pairs: [string, string[]][] = [
+      ["--install-hermes", []],
+      ["--model-base-url", ["u"]],
+      ["--model", ["m"]],
+      ["--model-provider", ["custom"]],
+      ["--context-length", ["100"]],
+      ["--model-api-key-ref", ["file:/x"]],
+      ["--full-toolset", []],
+      ["--no-session", []],
+      ["--gateway-only", []],
+    ];
+    for (const [flag, value] of pairs) {
+      let code = "";
+      try {
+        parseHermesOptions(["--root", root, "--hermes-home", "/h", "--join", flag, ...value]);
+      } catch (e) {
+        code = (e as { code: string }).code;
+      }
+      expect(`${flag} ${code}`).toBe(`${flag} flag_conflict`);
+    }
+    expect(() => parseHermesOptions(["--root", root, "--join"])).toThrow(/explicit --hermes-home/);
+    expect(() => parseHermesOptions(["--root", root, "--dry-run"])).toThrow(/--dry-run needs --join/);
+    expect(parseHermesOptions(["--root", root, "--hermes-home", "/h", "--join", "--dry-run", "--json"])).toMatchObject({ join: true, dryRun: true, json: true });
+  });
+
+  test("a join needs no model flag (the stamp request asks for none)", async () => {
+    makeManagedPython({ mcpPresent: true });
+    const { result, exitCode } = await stamp(joinArgs());
+    expect(result.error).toBeNull();
+    expect(exitCode).toBe(0);
+    expect(result.human_steps).toEqual([]);
+  });
+
+  /** Every file under `top` with a content hash, minus logs/ and sessions/. */
+  function snapshot(top: string): Map<string, string> {
+    const out = new Map<string, string>();
+    const walk = (d: string) => {
+      for (const name of readdirSync(d)) {
+        const p = join(d, name);
+        const rel = relative(top, p);
+        if (rel === "logs" || rel === "sessions") continue;
+        const st = lstatSync(p);
+        if (st.isDirectory()) walk(p);
+        else out.set(p, createHash("sha256").update(readFileSync(p)).digest("hex"));
+      }
+    };
+    walk(top);
+    return out;
+  }
+
+  function changedPaths(a: Map<string, string>, b: Map<string, string>): string[] {
+    const keys = new Set([...a.keys(), ...b.keys()]);
+    return [...keys].filter((k) => a.get(k) !== b.get(k)).sort();
+  }
+
+  const covers = (entry: JoinReceiptEntry, path: string): boolean => path === entry.path || path.startsWith(`${entry.path}/`);
+
+  test("the receipt is complete: the paths a join changes on disk EQUAL the dry run's receipt paths", async () => {
+    makeManagedPython({ mcpPresent: true });
+    writeFileSync(join(home, "installer-real-layout"), "");
+    mkdirSync(join(theirs, "logs"));
+    const before = snapshot(theirs);
+
+    const dry = joinDeps();
+    expect(await runHermes(joinArgs(["--dry-run", "--json"]), dry.deps)).toBe(0);
+    const receiptDoc = dry.doc<JoinDryRunDocument>();
+    expect(receiptDoc).toMatchObject({ ok: true, hermes_home: theirs, error: null, wont_change: ["model_settings", "whole_hermes_settings", "launchers"] });
+    // A dry run writes nothing, in the home or the agent root.
+    expect(changedPaths(before, snapshot(theirs))).toEqual([]);
+    expect(existsSync(root)).toBe(false);
+
+    const { deps, doc } = joinDeps();
+    expect(await runHermes(joinArgs(["--detach", "--json"]), deps)).toBe(0);
+    const changed = changedPaths(before, snapshot(theirs));
+    const onDisk = receiptDoc.receipt.filter((r) => r.kind !== "restart" && r.kind !== "mcp_package");
+    // Every changed path is covered by a receipt entry...
+    for (const p of changed) expect(`${relative(theirs, p)} ${onDisk.some((r) => covers(r, p))}`).toBe(`${relative(theirs, p)} true`);
+    // ...and every receipt path covers a change: the two sets are EQUAL.
+    const receiptPaths = [...new Set(onDisk.map((r) => r.path))].sort();
+    const coveredPaths = [...new Set(changed.map((p) => onDisk.find((r) => covers(r, p))?.path ?? ""))].sort();
+    expect(coveredPaths).toEqual(receiptPaths);
+    // Hermes's own backups are listed, and did appear.
+    expect(receiptPaths).toContain(join(theirs, "backups", "config"));
+    expect(changed.some((p) => p.startsWith(join(theirs, "backups", "config")))).toBe(true);
+    // The token file is listed by path and mode, never by value.
+    expect(receiptDoc.receipt.find((r) => r.kind === "token_file")).toEqual({ kind: "token_file", path: tokenFilePath(theirs), mode: "0600" });
+    // The applied receipt in the detach document names the same paths on a fresh home.
+    const applied = doc().join;
+    expect(applied?.hermes_home).toBe(theirs);
+    expect([...new Set(applied?.receipt.map((r) => r.path))].sort()).toEqual(receiptPaths);
+  });
+
+  test("a dry run lists mcp_package only when mcp is not importable, and restart only when the gateway runs", async () => {
+    makeManagedPython({ mcpPresent: false });
+    writeFileSync(join(theirs, "gateway.pid"), JSON.stringify({ pid: 4242, kind: "hermes-gateway" }));
+    const dry = joinDeps({ gatewayProbe: probe({ 4242: "/v/bin/python /v/bin/hermes gateway run" }).deps });
+    expect(await runHermes(joinArgs(["--dry-run", "--json"]), dry.deps)).toBe(0);
+    const d = dry.doc<JoinDryRunDocument>();
+    expect(d.receipt.find((r) => r.kind === "mcp_package")).toMatchObject({ package: MCP_SDK_PIN });
+    expect(d.receipt.find((r) => r.kind === "restart")).toEqual({ kind: "restart", path: theirs });
+    expect(d.gateway).toEqual({ state: "running", pid: 4242, supervisor: "none", label: null });
+    expect(d.restart_needed).toBe(true);
+    // Nothing was installed by the dry run.
+    expect(existsSync(join(home, "mcp-installed"))).toBe(false);
+  });
+
+  test("restart_needed after a join: true when the gateway runs and the channel changed; false on an identical re-run", async () => {
+    makeManagedPython({ mcpPresent: true });
+    writeFileSync(join(theirs, "gateway.pid"), "4242\n");
+    const running = probe({ 4242: "python hermes gateway run" }).deps;
+    const first = joinDeps({ gatewayProbe: running });
+    expect(await runHermes(joinArgs(["--detach", "--json"]), first.deps)).toBe(0);
+    const d1 = first.doc();
+    expect(d1.join).toMatchObject({ restart_needed: true, gateway: { state: "running", pid: 4242 } });
+    expect(d1.join?.receipt.some((r) => r.kind === "restart")).toBe(true);
+    expect(d1.human_steps).toEqual([{ kind: "restart_gateway", text: `Restart your Hermes gateway (${theirs}) so it loads the Burrow channel` }]);
+    const again = joinDeps({ gatewayProbe: running });
+    expect(await runHermes(joinArgs(["--detach", "--json"]), again.deps)).toBe(0);
+    const d2 = again.doc();
+    expect(d2.join?.restart_needed).toBe(false);
+    expect(d2.join?.receipt.filter((r) => r.kind !== "hermes_backups")).toEqual([]);
+  });
+
+  test("replaced .env values are saved for Remove (0600), never a token; a planted token is in no document, receipt or argv", async () => {
+    makeManagedPython({ mcpPresent: true });
+    // The real installer removes an old token line from .env: a saver that kept every replaced line would save it.
+    writeFileSync(join(home, "installer-real-layout"), "");
+    const planted = canary("planted");
+    writeFileSync(
+      join(theirs, ".env"),
+      `SUITE_URL=wss://old.example.invalid/runtime/ws\nSUITE_RUNTIME_ID=old-rt\nBURROW_RUNTIME_TOKEN=${planted}\nOPENROUTER_API_KEY=${planted}\n`,
+    );
+    chmodSync(join(theirs, ".env"), 0o600);
+
+    const dry = joinDeps();
+    expect(await runHermes(joinArgs(["--dry-run", "--json"]), dry.deps)).toBe(0);
+    const dryText = dry.out.join("");
+    const d = JSON.parse(dryText) as JoinDryRunDocument;
+    expect(d.receipt.find((r) => r.kind === "replaces_env_key")?.keys?.sort()).toEqual(["SUITE_RUNTIME_ID", "SUITE_URL"]);
+    // The old token line's removal is listed by NAME.
+    expect(d.receipt.find((r) => r.kind === "env_keys")?.keys).toContain("BURROW_RUNTIME_TOKEN");
+
+    const { deps, out } = joinDeps();
+    expect(await runHermes(joinArgs(["--detach", "--json"]), deps)).toBe(0);
+    const prior = join(root, ".burrow-hermes-join.json");
+    expect(statSync(prior).mode & 0o777).toBe(0o600);
+    const saved = JSON.parse(readFileSync(prior, "utf8")) as { hermes_home: string; prior: Record<string, string> };
+    expect(saved).toEqual({ hermes_home: theirs, prior: { SUITE_URL: "wss://old.example.invalid/runtime/ws", SUITE_RUNTIME_ID: "old-rt" } });
+
+    const argvs = [...stubCalls().map((c) => c.argv), ...installerCalls().map((c) => c.argv)];
+    expect(
+      scanTexts(
+        { dry: dryText, doc: out.join(""), prior: readFileSync(prior, "utf8"), argv: JSON.stringify(argvs), stderr: stderr.join("") },
+        planted,
+      ),
+    ).toEqual([]);
+    expect(scanTexts({ dry: dryText, doc: out.join(""), argv: JSON.stringify(argvs) }, token)).toEqual([]);
+  });
+
+  test("a refused --join flag still yields one dry-run document", async () => {
+    const { deps, doc } = joinDeps();
+    expect(await runHermes(joinArgs(["--dry-run", "--json", "--model", "m"]), deps)).toBe(2);
+    expect(doc<JoinDryRunDocument>()).toMatchObject({ ok: false, error: { code: "flag_conflict" }, receipt: [] });
   });
 });

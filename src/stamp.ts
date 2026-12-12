@@ -147,6 +147,13 @@ export interface StampDeps {
   /** Stdin state. Defaults to probing the real stdin. */
   stdin?: () => Promise<StdinState>;
   probe?: GitProbe;
+  /**
+   * Stop after `plan()`: nothing is written (no identity, no record, no root
+   * rename), the token value is never resolved, and the result's `actions`
+   * are the plan, every one `applied: false`. For a receipt (`burrow hermes
+   * --join --dry-run`).
+   */
+  planOnly?: boolean;
 }
 
 /** The stamp record, as persisted. Holds refs and a digest, never a value. */
@@ -293,7 +300,7 @@ async function runStampInner(
   // (0.10.3, `attachWithoutStamp`); `--stamp-only` stamps, and so renames,
   // regardless.
   try {
-    for (const r of migrateAgentRoot(root)) io.stderr(`${CLI_NAME}: renamed ${r.from} -> ${r.to}\n`);
+    if (deps.planOnly !== true) for (const r of migrateAgentRoot(root)) io.stderr(`${CLI_NAME}: renamed ${r.from} -> ${r.to}\n`);
   } catch (e) {
     if (e instanceof AgentRootConflict || e instanceof LegacyNameConflict) throw refused("agent_root_conflict", e.message);
     throw e;
@@ -365,7 +372,7 @@ async function runStampInner(
     harnessVersion,
     env: req.env ?? process.env,
   };
-  if (writer.needsTokenValue(ref)) {
+  if (deps.planOnly !== true && writer.needsTokenValue(ref)) {
     inputs.tokenValue = await resolveTokenRef(ref, deps.resolve);
     progress.secrets.push(inputs.tokenValue);
   }
@@ -383,6 +390,11 @@ async function runStampInner(
     tokenRef: ref.raw,
     ...(ref.kind === "keychain" ? { keychainService: ref.service } : {}),
   };
+  if (deps.planOnly === true) {
+    result.actions = [...progress.plan];
+    result.ok = true;
+    return;
+  }
 
   progress.writesStarted = true;
   if (identityAction.outcome !== "unchanged") {

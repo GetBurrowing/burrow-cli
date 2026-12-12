@@ -10,6 +10,53 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.29.0
+
+**`burrow hermes --join`: add a Burrow agent to a person's OWN Hermes, through
+their gateway, instead of installing a second copy.** A new capability, so a
+minor bump.
+
+- **`--join`** needs an explicit `--hermes-home` and refuses (`flag_conflict`,
+  exit 2) `--install-hermes`, `--model-base-url`, `--model`,
+  `--model-provider`, `--context-length`, `--model-api-key-ref`,
+  `--full-toolset`, `--no-session` and `--gateway-only`. It still runs the
+  pinned channel installer (the 0600 token file, the `.env` BURROW_/SUITE_
+  keys, the plugin, `mcp_servers.burrow`, `.suite-channel/`), installs the mcp
+  SDK only when it is not importable, and sets `platform_toolsets.burrow` only
+  when unset. It writes NO model key, NO `approvals.mode` / `hooks_auto_accept`
+  (not even when unset) and no model key in `.env`.
+- **The model-block guard.** config.yaml is snapshotted before the first
+  write; after the installer and after every `config set` the sha256 of the
+  top-level `model:` block's bytes and the values of `approvals.mode` and
+  `hooks_auto_accept` are compared. A mismatch writes the snapshot back and
+  fails `model_block_changed` or `whole_hermes_setting_changed` (exit 1).
+- **No gateway.** A join starts no session, relaunch or `gateway run`, kills
+  nothing on a token change, and records nothing in the restore roster. The
+  agent record says `mode: joined` with `hermes_home`; `--gateway-only` refuses
+  a joined folder.
+- **`--detach --json`** reports `outcome: joined` and
+  `join: {hermes_home, gateway: {state, pid, supervisor, label}, restart_needed, receipt}`;
+  `restart_needed` (the gateway runs and a channel part changed) adds the human
+  step `restart_gateway`.
+- **`--join --dry-run --json`** plans only and prints
+  `{contract_version, ok, hermes_home, gateway, restart_needed, receipt, wont_change, warnings, error}`.
+  `receipt` is `[{kind, path, keys?, mode?, package?}]`, kinds `channel_plugin`,
+  `token_file`, `env_keys`, `mcp_server`, `toolset`, `mcp_package`,
+  `replaces_env_key`, `install_record`, `hermes_backups`, `restart`: paths and
+  names only, never a value. `wont_change` is
+  `[model_settings, whole_hermes_settings, launchers]`.
+- **Replaced `.env` values** (BURROW_/SUITE_ URL, RUNTIME_ID, ALLOW_*) are
+  saved to `<root>/.burrow-hermes-join.json` (0600) for Remove; never a token.
+- **`burrow harness --json --for-app`**: the hermes row gains `existing`
+  (`[{hermes_home, source, version, model, model_problem,
+  model_problem_category, gateway, burrow_added}]`) and `launchers_present`.
+  Homes under a recorded Burrow agent folder are left out; config.yaml is
+  parsed, never `hermes config get --raw`; `base_url` is never reported; an
+  unreadable file gives a category only. The gateway is read from
+  `gateway.pid` and `ps`, never by locking `gateway.lock`. `supervisor:
+  launchd` only when the plist exists, names this home, and `launchctl print`
+  reports gateway.pid's pid. New `--runtime-id ID` for `burrow_added`.
+
 ## 0.28.0
 
 **`burrow hermes --detach --json`: the desktop app can start a Hermes agent

@@ -17,6 +17,15 @@
  *   mcp      ok | zero | fail | garbage | timeout | auth
  *   mcpSeq   a list of `mcp` modes, one per `mcp test` call in order (the last
  *            repeats); wins over `mcp`. The call count is $HOME/mcp-test-calls.
+ *   roundtrip  "document": config.yaml is rewritten as a round-trip (yaml's
+ *            Document API: comments, quoting and untouched blocks kept, as
+ *            Hermes's ruamel writer keeps them) instead of a fresh dump.
+ *            Only top-level keys whose value changed are replaced.
+ *   backups  "on": before each config.yaml write, copy the file to
+ *            $HERMES_HOME/backups/config/config.yaml.good.<n>, as Hermes's own
+ *            config_backups.py keeps a copy of a changed file.
+ *   configSetAlsoSets  {key: value}: every `config set` ALSO sets these (a
+ *            writer that touches what it was not asked to; the join guard tests).
  *   activation  ok (default) | none | garbage | switch — `--run-module pm.environments`,
  *            which at fdec926e prints Hermes's activation environment as JSON
  *            with PYTHONPATH `<repo>:<venv>/lib/python3.14/site-packages` of
@@ -40,9 +49,9 @@
  * digits-only value to an integer and a JSON list/object to structure, as the
  * real CLI does (measured: `context_length: 65536` lands unquoted).
  */
-import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, readdirSync as listDir, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { parse, stringify } from "yaml";
+import { parse, parseDocument, stringify } from "yaml";
 
 const HOME = process.env.HOME ?? "";
 const HH = process.env.HERMES_HOME ?? join(HOME, ".hermes");
@@ -50,12 +59,27 @@ const argv = process.argv.slice(2);
 appendFileSync(join(HOME, "hermes-stub.jsonl"), `${JSON.stringify({ argv, env: process.env, cwd: process.cwd() })}\n`);
 
 const knobsPath = join(HOME, "hermes-stub-knobs.json");
-const knobs: Record<string, string> = existsSync(knobsPath) ? JSON.parse(readFileSync(knobsPath, "utf8")) : {};
+// Values are strings, lists (mcpSeq) or maps (configSetAlsoSets).
+const knobs: Record<string, any> = existsSync(knobsPath) ? JSON.parse(readFileSync(knobsPath, "utf8")) : {};
 
 const cfgPath = join(HH, "config.yaml");
 const read = (): Record<string, unknown> => (existsSync(cfgPath) ? ((parse(readFileSync(cfgPath, "utf8")) as Record<string, unknown>) ?? {}) : {});
 const write = (d: Record<string, unknown>): void => {
   mkdirSync(HH, { recursive: true });
+  const old = existsSync(cfgPath) ? readFileSync(cfgPath, "utf8") : null;
+  if (knobs.backups === "on" && old !== null) {
+    const dir = join(HH, "backups", "config");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `config.yaml.good.${listDir(dir).length + 1}`), old);
+  }
+  if (knobs.roundtrip === "document" && old !== null) {
+    const doc = parseDocument(old);
+    const before = (parse(old) as Record<string, unknown>) ?? {};
+    for (const k of Object.keys(before)) if (!(k in d)) doc.delete(k);
+    for (const [k, v] of Object.entries(d)) if (JSON.stringify(before[k]) !== JSON.stringify(v)) doc.set(k, doc.createNode(v));
+    writeFileSync(cfgPath, doc.toString());
+    return;
+  }
   writeFileSync(cfgPath, stringify(d));
 };
 const lookup = (d: unknown, key: string): unknown => {
@@ -128,6 +152,8 @@ if (a0 === "--run-module" && a1 === "pm.environments") {
   if (a2 === undefined || a3 === undefined) die("usage: hermes config set KEY VALUE", 2);
   const d = read();
   assign(d, a2 as string, coerce(a3 as string));
+  const also = knobs.configSetAlsoSets;
+  if (also !== null && typeof also === "object") for (const [k, v] of Object.entries(also)) assign(d, k, coerce(String(v)));
   write(d);
   console.log(`✓ Set ${a2} = ${a3} in ${cfgPath}`);
 } else if (a0 === "config" && a1 === "unset") {

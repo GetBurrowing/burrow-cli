@@ -452,7 +452,7 @@ burrow hermes --root ~/agents/scribe \
 | `--root DIR` | Required. The agent root; its directory name is the agent name |
 | `--burrow-url URL`, `--runtime-id ID` | The Burrow runtime (the legacy `--suite-url` is still accepted). Recorded in `<root>/burrow.json`, so a re-run may omit them |
 | `--token-ref REF`, `--keychain-service SVC` | The runtime token, by reference only (see [token refs](#token-refs)) |
-| `--model-base-url URL`, `--model ID` | Required. The inference endpoint and model id |
+| `--model-base-url URL`, `--model ID` | Required, except with `--join`. The inference endpoint and model id |
 | `--model-provider PROVIDER` | Optional Hermes provider override. Defaults to `openai-codex` for the official ChatGPT Codex backend, otherwise `custom` |
 | `--context-length N` | Optional `model.context_length` |
 | `--model-api-key-ref REF` | Optional model key, by reference |
@@ -462,6 +462,8 @@ burrow hermes --root ~/agents/scribe \
 | `--full-toolset` | Leave the Burrow platform's toolset to Hermes's own default instead of the bounded headless set (see [the toolset](#the-burrow-platforms-headless-defaults)) |
 | `--stamp-only` | [The stamp contract](#stamp-contract---stamp-only): stamp, print one JSON document, start nothing |
 | `--no-session` | Run the gateway in the foreground instead of in tmux |
+| `--join` | Add the agent to your OWN Hermes at an explicit `--hermes-home`, through your gateway: no model or whole-Hermes setting is written and no gateway is started ([details](#burrow-hermes---root-dir---hermes-home-home---join---detach---json----dry-run---json-0290)) |
+| `--dry-run` | With `--join`: write nothing and print the receipt of what a join would change |
 | `-- ARGS` | Everything after `--` goes to `hermes gateway run` |
 
 What it writes, and with what mode:
@@ -919,7 +921,7 @@ Each human step is `{kind, text, command, url}`; kinds are `install_bun`,
 `install_tmux`, `keychain_item_missing` (its command is the `burrow secret put`
 that adds the item) and `keychain_unlock`.
 
-### `burrow harness --json [--root DIR]` and `burrow harness install claude --yes --json`
+### `burrow harness --json [--root DIR] [--for-app] [--runtime-id ID]` and `burrow harness install claude --yes --json`
 
 `{contract_version, harnesses: [{kind, found, found_off_path, path, path_line, version, logged_in, suite_ready, install: {mode, command, url}, notes}]}`,
 one row each for `claude`, `codex`, `openclaw`, `hermes` and `deepseek`. Only the
@@ -999,6 +1001,24 @@ code (`harness_absent` reads `hermes_not_found`), or `tmux_missing`,
 the stamp contract's, with 7 for `legacy_name_conflict`. `human_steps` never
 carries a `command`. The warning `model_key_in_env` means the model key sits
 in `$HERMES_HOME/.env`, readable by Hermes's children.
+
+### `burrow hermes --root DIR --hermes-home HOME --join [--detach --json | --dry-run --json]` (0.29.0)
+
+Add this agent to the person's OWN Hermes at `HOME`, through THEIR gateway.
+The model block and the whole-Hermes settings (`approvals.mode`,
+`hooks_auto_accept`) are never written, and a guard puts config.yaml back
+byte for byte (`model_block_changed`, `whole_hermes_setting_changed`) if
+anything else changes them. No gateway, session or restore-roster entry is
+ever made; the channel goes live when their gateway next starts.
+`--detach --json` reports `outcome: joined` and
+`join: {hermes_home, gateway: {state, pid, supervisor, label}, restart_needed, receipt}`.
+`--dry-run --json` writes nothing and prints
+`{contract_version, ok, hermes_home, gateway, restart_needed, receipt, wont_change, warnings, error}`;
+each receipt entry is `{kind, path, keys?, mode?, package?}`, paths and
+names only. Replaced `.env` values are saved to
+`<root>/.burrow-hermes-join.json` (0600). `burrow harness --json --for-app`
+lists the person's own homes as `existing` on the hermes row, with
+`launchers_present`.
 
 **`status --json` before bun.** With bun absent, `status --json` answers with
 the status shape (`connection: null`, `agents: []`) plus `error: bun_missing`
