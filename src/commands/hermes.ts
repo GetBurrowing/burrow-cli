@@ -44,7 +44,13 @@
  *  5. IDEMPOTENT. A re-run with identical inputs makes zero `config set`
  *     calls, finds the installer reporting "already", and returns
  *     `changed:false`. The installer's own outcomes are MEASURED (a
- *     fingerprint of each file it owns, before and after), not predicted.
+ *     fingerprint of each file it owns, before and after), not predicted. *
+ * `--join` (0.29.0) points all of this at the person's OWN Hermes home
+ * instead of one under the root, with three differences: no model key and no
+ * whole-Hermes setting is planned or written (a guard, {@link joinGuard},
+ * puts config.yaml back if anything changes them anyway); no gateway, session
+ * or restore-roster entry is ever made, because the agent rides THEIR
+ * gateway; and `--dry-run` prints a receipt of exactly what would change.
  */
 import { createHash } from "node:crypto";
 import {
@@ -56,6 +62,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -94,6 +101,7 @@ import {
   refused,
   type HumanStep,
   type StampAction,
+  type StampError,
   type StampIO,
   type ValidationCheck,
   type ValidationVerdict,
@@ -111,7 +119,18 @@ import { derivedCandidates, detectState, liveTmuxDeps, resolveLaunchSession, ses
 import { httpsCloneUrl } from "../repo_source.ts";
 import { classifyPullFailure, noGitPrompt, pullRemedyLines } from "./init.ts";
 import { loadRoster, recordLaunch, recordLaunchTerminal, liveRestoreDeps, type RestoreDeps } from "./restore.ts";
-import { writeAgentRecord } from "../agent_connections.ts";
+import { readAgentRecordExact, writeAgentRecord } from "../agent_connections.ts";
+import { childLastLines, scrubContext, scrubText } from "../scrub.ts";
+import {
+  existingLaunchers,
+  MANAGED_HERMES_BIN_REL,
+  envNonSecretValues,
+  liveGatewayProbeDeps,
+  modelBlockComments,
+  probeGateway,
+  type GatewayInfo,
+  type GatewayProbeDeps,
+} from "../hermes_existing.ts";
 import { parseConfig } from "../config.ts";
 import { IDENTITY_FILE } from "../stamp.ts";
 import { launchRemoteTerminal } from "../terminal/host.ts";
@@ -137,6 +156,7 @@ import {
 import { snapshotHermesHome, type HermesHomeSnapshot } from "../hermes_home_snapshot.ts";
 import { RENAME_REFUSED_EXIT } from "./claude.ts";
 import type { DetachBase } from "../detach_document.ts";
+import { runJoinRemove, runJoinRestart } from "./hermes_join.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -147,10 +167,13 @@ type Env = Record<string, string | undefined>;
 /**
  * DEPLOYER: BUMP THIS BEFORE burrow-cli MERGES.
  *
- * burrow-channel-hermes v0.5.1 (PR #12), the head of its branch
- * fix/vendor-gateway-running-check. MERGE THAT PR FIRST, with a merge commit
- * (a squash makes a new commit on main and this pin must move to it). v0.5.1
- * drops the import Hermes removed on 2026-09-14 (`gateway.status.
+ * burrow-channel-hermes v0.5.2 (d0ab0b0b, tag v0.5.2, merged on its main).
+ * Hermes 1.0.x needs it: 1.0's native admission takes a closed metadata
+ * contract and refused every message v0.5.1 delivered (v0.5.1 attached
+ * `burrow_*` metadata keys); 0.5.2 sends none. Its install.sh and
+ * uninstall.sh are byte-identical to v0.5.1's, and so are the log lines
+ * channel_state.ts folds. Before: 71a14f11 (v0.5.1, PR #12), which dropped
+ * the import Hermes removed on 2026-09-14 (`gateway.status.
  * is_gateway_running`), for which Hermes refused to load v0.5.0 at all.
  * v0.5.0 (1df1199f, #11) registered the platform as `burrow` (legacy:
  * `startup_suite`) and ships the `platform_rename` module this verb runs on
@@ -161,7 +184,7 @@ type Env = Record<string, string | undefined>;
  * always passes, so the pin cannot move older). Pin a commit on main,
  * never a branch tip: a squash merge deletes the branch.
  */
-export const HERMES_CHANNEL_REF = "71a14f1120166ac00895d122b0bef7a1e56ce665";
+export const HERMES_CHANNEL_REF = "d0ab0b0bd7195e70da8fe0dc8ca05d8805e9bff5";
 /** The channel repo's name. Its owner comes from repo_source.ts (SUITE_GITHUB_OWNER). */
 // The repo's own name since Burrow rename C. Its old name, hermes-suite-channel, redirects; nothing relies on that.
 export const HERMES_CHANNEL_REPO_NAME = "burrow-channel-hermes";
@@ -287,7 +310,11 @@ export function isOperatorToolset(current: unknown): boolean {
 }
 
 /** Where `--install-hermes` leaves the launcher, relative to HERMES_HOME. */
-export const MANAGED_HERMES_BIN = join("hermes-agent", ".hermes", "bin", "hermes");
+export const MANAGED_HERMES_BIN = MANAGED_HERMES_BIN_REL;
+
+/** The stamp/detach error code for a separate install refused because a launcher already exists (hermes_existing.ts existingLaunchers). */
+export const LAUNCHER_EXISTS_CODE = "launcher_exists";
+export { existingLaunchers };
 
 /** What the upstream installer writes outside HERMES_HOME (install.sh:628-649, _launchers.py:549). */
 export const OUTSIDE_HOME_WRITES =
@@ -337,6 +364,19 @@ export interface HermesOptions {
   detach: boolean;
   /** `--detach --json` (0.28.0): ONE {@link HermesDetachDocument} on stdout. Refused without `--detach`. */
   json: boolean;
+  /**
+   * `--join` (0.29.0): add this agent to the person's OWN Hermes at the
+   * explicit `--hermes-home`, through THEIR gateway. The model block and the
+   * whole-Hermes settings are never written (a guard puts config.yaml back if
+   * anything changes them), and no gateway or session is ever started.
+   */
+  join: boolean;
+  /** `--join --dry-run [--json]` (0.29.0): plan only, write nothing, print the receipt of what a join would change. */
+  dryRun: boolean;
+  /** `--join --remove [--json]` (0.29.0): take Burrow back out of the person's Hermes (hermes_join.ts). */
+  remove: boolean;
+  /** `--join --restart-gateway [--json]` (0.29.0): restart THEIR gateway through launchd, only when that is provably safe (hermes_join.ts). */
+  restartGateway: boolean;
   /** Everything after `--`, handed to `hermes gateway run`. */
   rest: string[];
   /** Our own arguments as given, minus `--stamp-only`: the session command. */
@@ -363,9 +403,25 @@ const VALUE_FLAGS: Record<string, keyof HermesOptions> = {
 
 const BOOL_FLAGS: Record<
   string,
-  "installHermes" | "fullToolset" | "stampOnly" | "noSession" | "gatewayOnly" | "remoteTerminal" | "noRemoteTerminal" | "detach" | "json"
+  | "installHermes"
+  | "fullToolset"
+  | "stampOnly"
+  | "noSession"
+  | "gatewayOnly"
+  | "remoteTerminal"
+  | "noRemoteTerminal"
+  | "detach"
+  | "json"
+  | "join"
+  | "dryRun"
+  | "remove"
+  | "restartGateway"
 > = {
   "--install-hermes": "installHermes",
+  "--join": "join",
+  "--dry-run": "dryRun",
+  "--remove": "remove",
+  "--restart-gateway": "restartGateway",
   "--detach": "detach",
   "--json": "json",
   "--remote-terminal": "remoteTerminal",
@@ -377,7 +433,7 @@ const BOOL_FLAGS: Record<
 };
 
 /** True when `flag` appears before any `--`. */
-function hasFlag(args: string[], flag: string): boolean {
+export function hasFlag(args: string[], flag: string): boolean {
   for (const a of args) {
     if (a === "--") return false;
     if (a === flag) return true;
@@ -397,6 +453,27 @@ export function wantsStampOnly(args: string[]): boolean {
 export function wantsDetach(args: string[]): boolean {
   return !wantsStampOnly(args) && hasFlag(args, "--detach");
 }
+
+/** `--dry-run` (with `--join`): a receipt, nothing written. Decided before parsing, so a refusal still yields its document. */
+export function wantsDryRun(args: string[]): boolean {
+  return !wantsStampOnly(args) && hasFlag(args, "--dry-run");
+}
+
+/**
+ * What `--join` refuses beside it, by flag: everything that writes the model
+ * block or whole-Hermes settings, installs a Hermes, or runs a gateway.
+ */
+export const JOIN_CONFLICTS: readonly string[] = [
+  "--install-hermes",
+  "--model-base-url",
+  "--model",
+  "--model-provider",
+  "--context-length",
+  "--model-api-key-ref",
+  "--full-toolset",
+  "--no-session",
+  "--gateway-only",
+];
 
 /** `--detach --json`: the caller reads ONE document on stdout. Decided before parsing, like {@link wantsDetach}. */
 export function wantsDetachJson(args: string[]): boolean {
@@ -421,6 +498,10 @@ export function parseHermesOptions(args: string[], cwd: string = process.cwd()):
     noRemoteTerminal: false,
     detach: false,
     json: false,
+    join: false,
+    dryRun: false,
+    remove: false,
+    restartGateway: false,
   };
   let gatewayArgs: string[] = [];
   for (let i = 0; i < rest.length; i++) {
@@ -453,7 +534,41 @@ export function parseHermesOptions(args: string[], cwd: string = process.cwd()):
   if (bools.remoteTerminal && bools.noRemoteTerminal) {
     throw refused("flag_conflict", "--remote-terminal and --no-remote-terminal cannot be used together");
   }
-  if (bools.json && !bools.detach) throw refused("flag_conflict", "--json needs --detach (--stamp-only prints its own document)");
+  if (bools.json && !bools.detach && !bools.dryRun && !bools.remove && !bools.restartGateway) {
+    throw refused("flag_conflict", "--json needs --detach, --dry-run, --remove or --restart-gateway (--stamp-only prints its own document)");
+  }
+  for (const [flag, on] of [
+    ["--remove", bools.remove],
+    ["--restart-gateway", bools.restartGateway],
+  ] as const) {
+    if (!on) continue;
+    if (!bools.join) throw refused("flag_conflict", `${flag} needs --join`);
+    const other = bools.dryRun
+      ? "--dry-run"
+      : bools.detach
+        ? "--detach"
+        : bools.stampOnly
+          ? "--stamp-only"
+          : flag === "--remove" && bools.restartGateway
+            ? "--restart-gateway"
+            : null;
+    if (other !== null) throw refused("flag_conflict", `${flag} cannot be combined with ${other}`);
+  }
+  if (bools.join) {
+    const given = (f: string): boolean =>
+      f in raw || (f === "--install-hermes" && bools.installHermes) || (f === "--full-toolset" && bools.fullToolset) ||
+      (f === "--no-session" && bools.noSession) || (f === "--gateway-only" && bools.gatewayOnly);
+    const clash = JOIN_CONFLICTS.find(given);
+    if (clash !== undefined) {
+      throw refused("flag_conflict", `--join adds Burrow to your own Hermes and changes neither its model nor its gateway; it cannot be combined with ${clash}`);
+    }
+    if (raw["--hermes-home"] === undefined) throw refused("hermes_home_required", "--join needs an explicit --hermes-home DIR (the Hermes to add Burrow to)");
+  }
+  if (bools.dryRun) {
+    if (!bools.join) throw refused("flag_conflict", "--dry-run needs --join");
+    const clash = bools.detach ? "--detach" : bools.stampOnly ? "--stamp-only" : null;
+    if (clash !== null) throw refused("flag_conflict", `--dry-run writes nothing; it cannot be combined with ${clash}`);
+  }
   if (bools.detach) {
     const clash = bools.noSession ? "--no-session" : bools.gatewayOnly ? "--gateway-only" : bools.stampOnly ? "--stamp-only" : null;
     if (clash !== null) throw refused("flag_conflict", `--detach starts a persistent session; it cannot be combined with ${clash}`);
@@ -478,7 +593,7 @@ export function parseHermesOptions(args: string[], cwd: string = process.cwd()):
       break;
     }
     // The session command a person re-runs: never the machine-only flags.
-    if (args[i] !== "--stamp-only" && args[i] !== "--detach" && args[i] !== "--json") sessionArgs.push(args[i] ?? "");
+    if (!["--stamp-only", "--detach", "--json", "--dry-run", "--remove", "--restart-gateway"].includes(args[i] ?? "")) sessionArgs.push(args[i] ?? "");
   }
 
   return {
@@ -854,6 +969,211 @@ export interface HermesDeps {
   stdout?(text: string): void;
   /** Injected so a detached start's settle wait is instant in tests. Absent: real time. */
   sleep?(ms: number): Promise<void>;
+  /** How `--join` reads the person's gateway (src/hermes_existing.ts). Absent: real `ps` and `launchctl`. */
+  gatewayProbe?: GatewayProbeDeps;
+}
+
+/* ------------------------------------------------------------------------- */
+/* --join: the receipt, the guard, the prior values                           */
+/* ------------------------------------------------------------------------- */
+
+/** One thing a join changes (or, in a dry run, would change). Paths and NAMES only: never a value. */
+export type JoinReceiptKind =
+  | "channel_plugin"
+  | "token_file"
+  | "env_keys"
+  | "mcp_server"
+  | "toolset"
+  | "mcp_package"
+  | "replaces_env_key"
+  | "install_record"
+  | "hermes_backups"
+  | "restart";
+
+export interface JoinReceiptEntry {
+  kind: JoinReceiptKind;
+  path: string;
+  /** config.yaml keys or .env NAMES, when the entry is part of a file. */
+  keys?: string[];
+  /** `token_file` only: the mode the file is held at. */
+  mode?: "0600";
+  /** `mcp_package` only: the package pin installed into `path` (the interpreter). */
+  package?: string;
+}
+
+/** What a join never changes, by name (`wont_change`). */
+export const JOIN_WONT_CHANGE = ["model_settings", "whole_hermes_settings", "launchers"] as const;
+
+/** The whole-Hermes settings the join guard watches (never written in join mode). */
+export const WHOLE_HERMES_KEYS: readonly string[] = HEADLESS_CONFIG_DEFAULTS.map(([k]) => k);
+
+/** Where a join saves the .env values it replaced, for Remove (stage 2): under the agent root, mode 0600. */
+export const JOIN_PRIOR_FILE = ".burrow-hermes-join.json";
+
+/** The .env names whose prior values a join saves. Never a *TOKEN* name. */
+export const JOIN_PRIOR_ENV = /^(?:BURROW|SUITE)_(?:URL|RUNTIME_ID|ALLOW_ALL_USERS|ALLOWED_USERS)$/;
+
+/** `<root>/.burrow-hermes-join.json`: the .env values a join replaced, and the toolset value it wrote. Never a token. */
+export interface JoinRecord {
+  hermes_home: string;
+  prior: Record<string, string>;
+  toolset?: unknown;
+}
+
+/** The join record under a root, or null when absent or unreadable. Prior values of a TOKEN name are dropped. */
+export function readJoinRecord(root: string): JoinRecord | null {
+  try {
+    const doc = JSON.parse(readFileSync(join(root, JOIN_PRIOR_FILE), "utf8")) as Record<string, unknown>;
+    const prior: Record<string, string> = {};
+    const raw = doc.prior !== null && typeof doc.prior === "object" ? (doc.prior as Record<string, unknown>) : {};
+    for (const [k, v] of Object.entries(raw)) if (typeof v === "string" && JOIN_PRIOR_ENV.test(k)) prior[k] = v;
+    return {
+      hermes_home: typeof doc.hermes_home === "string" ? doc.hermes_home : "",
+      prior,
+      ...("toolset" in doc ? { toolset: doc.toolset } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** The receipt kinds that are part of the channel: a change to any of them needs the running gateway restarted. */
+export const CHANNEL_RECEIPT_KINDS: readonly JoinReceiptKind[] = ["token_file", "env_keys", "channel_plugin", "mcp_server", "toolset", "mcp_package"];
+
+/** The .env keys the pinned channel installer writes for these inputs, BURROW_ and legacy SUITE_ alike (its install.sh header). */
+export function joinExpectedEnv(inputs: Pick<StampInputs, "suiteUrl" | "runtimeId">, opts: Pick<HermesOptions, "allowedUsers" | "hermesHome">): Record<string, string> {
+  const out: Record<string, string> = {};
+  const both = (suffix: string, value: string) => {
+    out[`BURROW_${suffix}`] = value;
+    out[`SUITE_${suffix}`] = value;
+  };
+  both("URL", runtimeWsUrl(inputs.suiteUrl));
+  both("RUNTIME_ID", inputs.runtimeId);
+  both("RUNTIME_TOKEN_FILE", tokenFilePath(opts.hermesHome));
+  if (opts.allowedUsers !== undefined) both("ALLOWED_USERS", opts.allowedUsers);
+  else both("ALLOW_ALL_USERS", "true");
+  return out;
+}
+
+function readTextOrNull(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/** A digest of one path, for telling what changed. Never reads a token file's content (its stat only). */
+function pathDigest(path: string, statOnly = false): string {
+  let st;
+  try {
+    st = lstatSync(path);
+  } catch {
+    return "absent";
+  }
+  if (statOnly) return `${st.ino}:${st.size}:${st.mtimeMs}:${st.mode}`;
+  if (st.isDirectory()) {
+    const parts: string[] = [];
+    for (const name of readdirSync(path).sort()) parts.push(`${name}=${pathDigest(join(path, name))}`);
+    return sha(`dir\0${parts.join("\0")}`);
+  }
+  if (st.isFile()) return sha(`file\0${readFileSync(path, "utf8")}`);
+  return `other:${st.mode}`;
+}
+
+/**
+ * The digest of what one receipt entry covers: a file or tree, the listed
+ * config.yaml keys, or the listed .env names (non-secret values only). Never a
+ * token's content.
+ */
+function receiptDigest(entry: JoinReceiptEntry, home: string): string {
+  if (entry.kind === "token_file") return pathDigest(entry.path, true);
+  if (entry.keys !== undefined && entry.path === join(home, ".env")) {
+    const { names, values } = envNonSecretValues(readTextOrNull(entry.path));
+    return sha(canonicalJson(entry.keys.map((k) => [names.includes(k), values[k] ?? null])));
+  }
+  if (entry.keys !== undefined && entry.path === join(home, "config.yaml")) {
+    let config: Record<string, unknown> | null = null;
+    try {
+      config = readHermesConfig(home);
+    } catch {
+      return "unparseable";
+    }
+    return sha(canonicalJson(entry.keys.map((k) => lookupKey(config, k) ?? null)));
+  }
+  return pathDigest(entry.path);
+}
+
+/**
+ * What the join guard compares: the parsed `model` value plus the comment
+ * texts inside the model block (never the bytes: Hermes's round-trip writer
+ * normalises spacing on every write, MEASURED at fdec926e and 0d114654:
+ * `default:   'x'   #   c` comes back `default: 'x'     #   c`), and the
+ * parsed whole-Hermes values.
+ */
+export function guardReading(home: string): { model: string; whole: string } {
+  const text = readTextOrNull(join(home, "config.yaml"));
+  let data: Record<string, unknown> | null;
+  try {
+    const parsed = text === null ? null : (parseYaml(text) as unknown);
+    data = parsed !== null && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return { model: "unparseable", whole: "unparseable" };
+  }
+  const model = canonicalJson([lookupKey(data, "model") ?? null, modelBlockComments(text)]);
+  const whole = canonicalJson(WHOLE_HERMES_KEYS.map((k) => lookupKey(data, k) ?? null));
+  return { model, whole };
+}
+
+/**
+ * The join guard. Hermes's writer is a round-trip (ruamel at fdec926e,
+ * hermes_cli/config.py:2049) and `plugins enable` rewrites the whole file, so
+ * skipping OUR model writes proves nothing about the person's settings. The
+ * guard snapshots config.yaml before anything is written; after the installer
+ * and after every `config set` it compares the model settings (parsed values)
+ * and their comments' texts, and the whole-Hermes values. Spacing is not
+ * compared: Hermes may normalise it on any write, the person's own included.
+ * On a mismatch it writes the snapshot bytes back and fails.
+ */
+export interface JoinGuard {
+  check(): void;
+}
+
+export function joinGuard(home: string, fail: (code: string, message: string) => StampFailure, onRestore: () => void = () => {}): JoinGuard {
+  const path = join(home, "config.yaml");
+  let bytes: Buffer | null = null;
+  let mode = 0o600;
+  try {
+    bytes = readFileSync(path);
+    mode = statSync(path).mode & 0o777;
+  } catch {
+    bytes = null;
+  }
+  const before = guardReading(home);
+  const restore = (): void => {
+    if (bytes === null) rmSync(path, { force: true });
+    else {
+      writeFileSync(path, bytes);
+      chmodSync(path, mode);
+    }
+    onRestore();
+  };
+  return {
+    check() {
+      const now = guardReading(home);
+      if (now.model !== before.model) {
+        restore();
+        throw fail("model_block_changed", `something changed the model settings in ${path} while Burrow was being added; config.yaml was put back as it was, and nothing about your model changed`);
+      }
+      if (now.whole !== before.whole) {
+        restore();
+        throw fail(
+          "whole_hermes_setting_changed",
+          `something changed ${WHOLE_HERMES_KEYS.join(" or ")} in ${path} while Burrow was being added; config.yaml was put back as it was`,
+        );
+      }
+    },
+  };
 }
 
 /* ------------------------------------------------------------------------- */
@@ -881,6 +1201,12 @@ interface WriterState {
   /** Each warning's stable code, by its message: the detach document reports `{code, message}`. */
   warningCodes: Map<string, string>;
   secrets: string[];
+  /** `--join`: the planned receipt (no `restart`; the runner adds it), and each entry's digest before apply. */
+  receipt: JoinReceiptEntry[];
+  receiptBefore: string[] | null;
+  /** `--join`: the .env names a join would change, and those of them whose existing value it replaces. */
+  joinEnvChanges: string[];
+  joinEnvReplaced: string[];
 }
 
 function childEnvFor(deps: HermesDeps, home: string): Record<string, string> {
@@ -973,7 +1299,7 @@ function assertEnvValue(name: string, value: string): void {
   }
 }
 
-function envFileWithKey(text: string | null, key: string, value: string): string {
+export function envFileWithKey(text: string | null, key: string, value: string): string {
   const re = new RegExp(`^\\s*(export\\s+)?${key}\\s*=`);
   const lines = text === null || text === "" ? [] : text.replace(/\n$/, "").split("\n");
   let found = false;
@@ -1003,7 +1329,15 @@ export function shellJoin(argv: string[]): string {
   return argv.map((a) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`)).join(" ");
 }
 
-export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDeps): HarnessWriter & { state: WriterState } {
+export type HermesWriter = HarnessWriter & {
+  state: WriterState;
+  /** The shared channel checkout at the pinned ref (clone, fetch, refuse a dirty one). For `--join --remove`. */
+  ensureChannelCheckout(): Promise<string>;
+  /** `--join`: the planned receipt (a dry run), or what this run changed (`applied`). Never a `restart` entry. */
+  joinReceipt(applied: boolean): JoinReceiptEntry[];
+};
+
+export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDeps): HermesWriter {
   const state: WriterState = {
     opts: null,
     bin: null,
@@ -1019,6 +1353,10 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     warnings: [],
     warningCodes: new Map(),
     secrets: [],
+    receipt: [],
+    receiptBefore: null,
+    joinEnvChanges: [],
+    joinEnvReplaced: [],
   };
   /** One warning, with the stable code the detach document carries for it. */
   const warn = (code: string, message: string): void => {
@@ -1033,7 +1371,17 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
   const channelRepo = deps.channelRepo ?? hermesChannelRepo(deps.env);
   const checkout = (): string => channelCheckoutDir(deps.env);
   const fail = (code: string, message: string): StampFailure =>
-    new StampFailure(EXIT_FAILED, code, redact(message, state.secrets));
+    new StampFailure(EXIT_FAILED, code, redact(scrubText(message, scrubContext(state.secrets, ctx.opts?.hermesHome)), state.secrets));
+  /**
+   * A failure that came from a child tool: the message, plus `last_lines`
+   * (its last 8 non-empty stderr+stdout lines, ANSI stripped and scrubbed).
+   */
+  const failChild = (code: string, message: string, r: { stdout: string; stderr: string }): StampFailure => {
+    const sc = scrubContext(state.secrets, ctx.opts?.hermesHome);
+    return new StampFailure(EXIT_FAILED, code, redact(scrubText(message, sc), state.secrets), [], {
+      last_lines: childLastLines(r.stderr, r.stdout, sc).map((l) => redact(l, state.secrets)),
+    });
+  };
 
   const spawn = async (argv: string[], extra: { cwd?: string; stdinSecret?: string; env?: Record<string, string> } = {}) =>
     await spawnHarness(argv, {
@@ -1044,6 +1392,20 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     });
 
   async function installHermes(): Promise<void> {
+    // NO-CLOBBER, before anything is fetched or written: the upstream installer publishes
+    // ~/.local/bin/{hermes,hermes-agent,hermes-acp}, and a person's own launcher there is never
+    // replaced, moved or renamed to make room (see existingLaunchers).
+    const blocking = existingLaunchers(deps.env);
+    if (blocking.length > 0) {
+      throw new StampFailure(
+        EXIT_REFUSED,
+        LAUNCHER_EXISTS_CODE,
+        `a separate Hermes copy would publish its own launchers, and these already exist: ${blocking.join(", ")}. ` +
+          `Nothing was fetched or written. Use your existing Hermes instead (--join), or remove those launchers yourself first.`,
+        [],
+        { paths: blocking },
+      );
+    }
     const home = opts().hermesHome;
     const source = deps.hermesInstaller ?? HERMES_INSTALLER_URL;
     const dir = dataEntry("hermes-agent", deps.env);
@@ -1071,7 +1433,7 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     if (r.stderr !== "") deps.stderr(r.stderr.endsWith("\n") ? r.stderr : `${r.stderr}\n`);
     if (r.stdout !== "") deps.stderr(r.stdout.endsWith("\n") ? r.stdout : `${r.stdout}\n`);
     if (r.exitCode !== 0) {
-      throw fail("hermes_install_failed", `the upstream Hermes installer exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`);
+      throw failChild("hermes_install_failed", `the upstream Hermes installer exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`, r);
     }
     state.installedNow = true;
     warn("installer_wrote_outside_home", `the upstream Hermes installer wrote outside HERMES_HOME: ${OUTSIDE_HOME_WRITES}`);
@@ -1125,21 +1487,22 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     if (!existsSync(join(dir, ".git"))) {
       mkdirSync(dirname(dir), { recursive: true });
       const r = await spawn(["git", "clone", "--quiet", channelRepo, dir], { env });
-      if (r.exitCode !== 0) throw fail("plugin_clone_failed", `git clone ${channelRepo} failed: ${(r.stderr || r.stdout).trim()}`);
+      if (r.exitCode !== 0) throw failChild("plugin_clone_failed", `git clone ${channelRepo} failed: ${lastLine(r.stderr || r.stdout)}`, r);
     }
     const has = await spawn(["git", "-C", dir, "cat-file", "-e", `${channelRef}^{commit}`], { env });
     if (has.exitCode !== 0) {
       const f = await spawn(["git", "-C", dir, "fetch", "--quiet", "origin"], { env });
       if (f.exitCode !== 0) {
         const detail = f.stderr || f.stdout;
-        throw fail(
+        throw failChild(
           "plugin_fetch_failed",
           [`the plugin checkout at ${dir} could not fetch ${channelRef}:`, detail.trim(), ...pullRemedyLines(classifyPullFailure(detail), dir, HERMES_CHANNEL_REPO_NAME, deps.env)].join("\n"),
+          f,
         );
       }
     }
     const co = await spawn(["git", "-C", dir, "checkout", "--quiet", "--detach", channelRef], { env });
-    if (co.exitCode !== 0) throw fail("plugin_checkout_failed", `git checkout ${channelRef} in ${dir} failed: ${co.stderr.trim()}`);
+    if (co.exitCode !== 0) throw failChild("plugin_checkout_failed", `git checkout ${channelRef} in ${dir} failed: ${lastLine(co.stderr)}`, co);
   }
 
   async function runInstaller(inputs: StampInputs): Promise<void> {
@@ -1173,16 +1536,20 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     for (const line of redact(r.stderr, state.secrets).split("\n")) {
       if (line.trim() === "") continue;
       if (/gateway restart/.test(line)) {
-        deps.stderr(`${CLI_NAME}: (the gateway is started by \`${CLI_NAME} hermes\` with \`hermes gateway run\`; never \`gateway restart\`)\n`);
+        deps.stderr(
+          o.join
+            ? `${CLI_NAME}: (your own Hermes gateway loads the Burrow channel when it next starts; ${CLI_NAME} never starts or restarts it here)\n`
+            : `${CLI_NAME}: (the gateway is started by \`${CLI_NAME} hermes\` with \`hermes gateway run\`; never \`gateway restart\`)\n`,
+        );
         continue;
       }
       deps.stderr(`${line}\n`);
     }
     if (r.exitCode !== 0) {
-      throw fail("channel_install_failed", `the burrow-channel-hermes installer exited ${r.exitCode}: ${lastLine(r.stderr)}`);
+      throw failChild("channel_install_failed", `the burrow-channel-hermes installer exited ${r.exitCode}: ${lastLine(r.stderr)}`, r);
     }
     if (lastLine(r.stdout) !== INSTALLER_RESULT_LINE) {
-      throw fail("channel_install_unparseable", `the burrow-channel-hermes installer did not end with "${INSTALLER_RESULT_LINE}": ${lastLine(r.stdout)}`);
+      throw failChild("channel_install_unparseable", `the burrow-channel-hermes installer did not end with "${INSTALLER_RESULT_LINE}": ${lastLine(r.stdout)}`, r);
     }
   }
 
@@ -1252,10 +1619,11 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
       }
     }
     if (r.exitCode !== 0 || !(await importsMcp(py))) {
-      throw fail(
+      throw failChild(
         "mcp_sdk_install_failed",
         `could not install ${MCP_SDK_PIN} into ${py} (tried ${how}): ${lastLine(r.stderr || r.stdout)}. ` +
           `The venv may lack pip; install uv, or run: uv pip install --python ${py} ${MCP_SDK_PIN}`,
+        r,
       );
     }
   }
@@ -1275,8 +1643,16 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     for (const a of state.renameActions) a.applied = true;
   }
 
-  const writer: HarnessWriter & { state: WriterState } = {
+  let appliedActions: StampAction[] | null = null;
+  const writer: HermesWriter = {
     state,
+    joinReceipt(applied) {
+      return applied ? appliedReceipt(appliedActions) : [...state.receipt];
+    },
+    async ensureChannelCheckout() {
+      await ensureCheckout();
+      return checkout();
+    },
     harness: "hermes",
     writerVersion: WRITER_VERSION,
     measuredHarnessVersions: MEASURED_HERMES_VERSIONS,
@@ -1295,7 +1671,7 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
       if (bin === null) return null;
       state.bin = bin;
       const r = await spawn([bin, "--version"]);
-      if (r.exitCode !== 0) throw fail("harness_broken", `${bin} --version exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`);
+      if (r.exitCode !== 0) throw failChild("harness_broken", `${bin} --version exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`, r);
       // The install's own commit, from git, when it is a git checkout; the
       // --version line's local token otherwise (never its `upstream` token).
       const dir = parseHermesInstallDir(r.stdout);
@@ -1365,7 +1741,8 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
       actions.push(planned("mcp_sdk", `${py} ${MCP_SDK_PIN}`, (await importsMcp(py)) ? "unchanged" : absent));
 
       const config = readHermesConfig(home);
-      for (const [key, value] of desiredModelKeys(o)) {
+      // JOIN: the person's model block is theirs. Not one model key is planned.
+      for (const [key, value] of o.join ? [] : desiredModelKeys(o)) {
         const current = lookupKey(config, key);
         actions.push(
           planned("config_set", key, current === undefined || current === null ? absent : sameConfigValue(current, value) ? "unchanged" : "repaired"),
@@ -1383,7 +1760,8 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
         );
       }
 
-      for (const [key, value] of HEADLESS_CONFIG_DEFAULTS) {
+      // JOIN: approvals and hook consent are the person's whole-Hermes choices; never written, not even when unset.
+      for (const [key, value] of o.join ? [] : HEADLESS_CONFIG_DEFAULTS) {
         const current = lookupKey(config, key);
         const unset = current === undefined || current === null;
         actions.push(planned("config_set", key, unset ? absent : "unchanged"));
@@ -1402,6 +1780,7 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
         const current = envKeyValue(existsSync(envPath) ? readFileSync(envPath, "utf8") : null, MODEL_KEY_ENV);
         actions.push(planned("env_key", `${envPath}:${MODEL_KEY_ENV}`, current === undefined ? absent : current === value ? "unchanged" : "repaired"));
       }
+      if (o.join) planJoin(inputs, actions, config);
       return actions;
     },
 
@@ -1419,8 +1798,15 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
         co.applied = true;
       }
 
+      // JOIN: snapshot config.yaml for the guard, and what the receipt covers, before the first write.
+      appliedActions = actions;
+      const guard = o.join ? joinGuard(home, fail, remeasureAfterRestore) : null;
+      const priorBefore = o.join ? joinPriorValues(home) : {};
+      if (o.join) state.receiptBefore = state.receipt.map((e) => receiptDigest(e, home));
+
       if (state.renames.length === 0) {
-        await installAndConfigure(inputs, actions);
+        await installAndConfigure(inputs, actions, guard);
+        if (guard !== null) finishJoin(guard, priorBefore, actions);
         return;
       }
 
@@ -1442,11 +1828,13 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
       }
       try {
         await renameLegacyNames(home, bin);
-        await installAndConfigure(inputs, actions);
+        guard?.check();
+        await installAndConfigure(inputs, actions, guard);
         // LAST: the session state is not in the snapshot. Moved only once
         // everything above held, so a restore never pairs moved sessions
         // with the old plugin it puts back.
         if (state.renames.some((r) => r.place === "session_routes")) await migrateSessionRoutes(home);
+        if (guard !== null) finishJoin(guard, priorBefore, actions);
       } catch (e) {
         const failed = snapshot.restore();
         for (const a of state.renameActions) a.applied = false;
@@ -1461,7 +1849,7 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
           `AND restoring ${home} failed, so these paths are NOT as they were before this start:\n` +
           failed.map((l) => `  ${l}`).join("\n") +
           `\nThe snapshot is kept at ${snapshot.dir}.`;
-        if (e instanceof StampFailure) throw new StampFailure(e.exitCode, e.code, redact(both, state.secrets), e.humanSteps);
+        if (e instanceof StampFailure) throw new StampFailure(e.exitCode, e.code, redact(both, state.secrets), e.humanSteps, e.extra);
         throw fail("rename_restore_failed", both);
       }
       snapshot.discard();
@@ -1488,6 +1876,8 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     },
 
     humanSteps(): HumanStep[] {
+      // A joined agent has no session to start: it rides the person's own gateway.
+      if (opts().join) return [];
       return [{ kind: "start_agent_session", text: shellJoin([CLI_NAME, "hermes", ...opts().sessionArgs]) }];
     },
 
@@ -1495,6 +1885,107 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
       return state.warnings;
     },
   };
+
+  /**
+   * `--join`: which .env values the installer will replace, the prior-values
+   * file, and the receipt. Reads only: the token file by its path, never its
+   * content (a `file:` ref's value never enters this process, so whether the
+   * installer rewrites it cannot be predicted and the receipt always lists it).
+   */
+  function planJoin(inputs: StampInputs, actions: StampAction[], config: Record<string, unknown> | null): void {
+    const o = opts();
+    const home = o.hermesHome;
+    const envPath = join(home, ".env");
+    const configPath = join(home, "config.yaml");
+    const { names, values: current } = envNonSecretValues(readTextOrNull(envPath));
+    const expected = joinExpectedEnv(inputs, o);
+    state.joinEnvChanges = Object.keys(expected).filter((k) => current[k] !== expected[k]);
+    // The installer also removes a token line an older install left in .env (by name; its value is never read here).
+    state.joinEnvChanges.push(...names.filter((n) => /^(?:BURROW|SUITE)_RUNTIME_TOKEN$/.test(n)));
+    state.joinEnvReplaced = state.joinEnvChanges.filter((k) => JOIN_PRIOR_ENV.test(k) && current[k] !== undefined);
+    const toolsetPlanned = actions.some((a) => a.kind === "config_set" && a.target === TOOLSET_KEY && a.outcome !== "unchanged");
+    if (state.joinEnvReplaced.length > 0 || toolsetPlanned) {
+      const prior = join(o.root, JOIN_PRIOR_FILE);
+      actions.push(planned("join_prior_env", prior, existsSync(prior) ? "repaired" : "written"));
+    }
+
+    const changes = (kind: ChannelPart | "toolset" | "mcp_sdk"): boolean => {
+      if (kind === "toolset") return actions.some((a) => a.kind === "config_set" && a.target === TOOLSET_KEY && a.outcome !== "unchanged");
+      if (kind === "mcp_sdk") return actions.some((a) => a.kind === "mcp_sdk" && a.outcome !== "unchanged");
+      return state.channelActions.get(kind)?.outcome !== "unchanged";
+    };
+    const receipt: JoinReceiptEntry[] = [];
+    if (changes("channel_plugin")) {
+      receipt.push({ kind: "channel_plugin", path: join(home, "plugins", PLUGIN_NAME) });
+      receipt.push({ kind: "channel_plugin", path: join(home, "plugins", ".install-metadata.json") });
+      const enabled = lookupKey(config, "plugins.enabled");
+      if (!(Array.isArray(enabled) && enabled.includes(PLUGIN_NAME))) receipt.push({ kind: "channel_plugin", path: configPath, keys: ["plugins.enabled"] });
+    }
+    receipt.push({ kind: "token_file", path: tokenFilePath(home), mode: "0600" });
+    if (state.joinEnvChanges.length > 0) receipt.push({ kind: "env_keys", path: envPath, keys: [...state.joinEnvChanges] });
+    if (changes("mcp_server")) receipt.push({ kind: "mcp_server", path: configPath, keys: [`mcp_servers.${MCP_SERVER_NAME}`] });
+    if (changes("toolset")) receipt.push({ kind: "toolset", path: configPath, keys: [TOOLSET_KEY] });
+    if (changes("mcp_sdk")) receipt.push({ kind: "mcp_package", path: state.python as string, package: MCP_SDK_PIN });
+    if (state.joinEnvReplaced.length > 0) receipt.push({ kind: "replaces_env_key", path: envPath, keys: [...state.joinEnvReplaced] });
+    // The installer's record of the home as it was (uninstall.sh restores config.yaml from it), written on the first install.
+    if (!existsSync(join(home, ".suite-channel"))) receipt.push({ kind: "install_record", path: join(home, ".suite-channel") });
+    // Hermes itself keeps a copy of config.yaml each time a changed file loads (hermes_cli/config_backups.py at fdec926e).
+    if (receipt.some((r) => r.path === configPath)) receipt.push({ kind: "hermes_backups", path: join(home, "backups", "config") });
+    state.receipt = receipt;
+  }
+
+  /** The prior-value names' current values in a home's .env. */
+  function joinPriorValues(home: string): Record<string, string> {
+    const { values } = envNonSecretValues(readTextOrNull(join(home, ".env")));
+    return Object.fromEntries(Object.entries(values).filter(([k]) => JOIN_PRIOR_ENV.test(k)));
+  }
+
+  /**
+   * The end of a join's apply: the guard once more, then the .env values the
+   * installer replaced (MEASURED, before and after), saved for Remove. The
+   * earliest saved value of a name is kept: it is the person's own.
+   */
+  function finishJoin(guard: JoinGuard, before: Record<string, string>, actions: StampAction[]): void {
+    guard.check();
+    const o = opts();
+    const after = joinPriorValues(o.hermesHome);
+    const replaced = Object.keys(before).filter((k) => after[k] !== before[k]);
+    // The toolset value THIS join wrote: Remove unsets the key only while it still holds exactly this.
+    const ts = actions.find((x) => x.kind === "config_set" && x.target === TOOLSET_KEY && x.applied && x.outcome !== "unchanged");
+    const toolsetWritten = ts === undefined ? undefined : lookupKey(readHermesConfig(o.hermesHome), TOOLSET_KEY);
+    const path = join(o.root, JOIN_PRIOR_FILE);
+    const existing = readJoinRecord(o.root);
+    if (replaced.length === 0 && toolsetWritten === undefined) return;
+    const prior: Record<string, string> = { ...(existing?.prior ?? {}) };
+    for (const k of replaced) if (!(k in prior)) prior[k] = before[k] as string;
+    const toolset = toolsetWritten ?? existing?.toolset;
+    const body = `${JSON.stringify({ hermes_home: o.hermesHome, prior, ...(toolset === undefined ? {} : { toolset }) }, null, 2)}\n`;
+    mkdirSync(o.root, { recursive: true });
+    const tmp = `${path}.tmp-${process.pid}`;
+    writeFileSync(tmp, body, { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, path);
+    let a = actions.find((x) => x.kind === "join_prior_env");
+    if (a === undefined) {
+      // Measured, not planned (the installer replaced a value the plan did not predict).
+      a = planned("join_prior_env", path, "written");
+      actions.push(a);
+    }
+    a.applied = true;
+    if (replaced.length > 0) deps.stderr(`${CLI_NAME}: saved the earlier values of ${replaced.join(", ")} to ${path} (mode 0600)\n`);
+  }
+
+  /** `--join`: the receipt of what this run changed: each planned entry whose digest moved, plus the SDK when it was installed. */
+  function appliedReceipt(actions: StampAction[] | null): JoinReceiptEntry[] {
+    const home = opts().hermesHome;
+    const before = state.receiptBefore;
+    if (before === null) return [];
+    return state.receipt.filter((entry, i) => {
+      if (entry.kind === "mcp_package") return actions?.some((a) => a.kind === "mcp_sdk" && a.applied && a.outcome !== "unchanged") ?? false;
+      if (entry.kind === "replaces_env_key") return actions?.some((a) => a.kind === "join_prior_env" && a.applied) ?? false;
+      return receiptDigest(entry, home) !== before[i];
+    });
+  }
 
   /** After a restore: a channel part back at its planned-from fingerprint was not, in the end, applied. */
   function remeasureAfterRestore(): void {
@@ -1508,7 +1999,7 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
   }
 
   /** The installer, the SDK and the managed config.yaml keys: everything apply does after the checkout and the rename. */
-  async function installAndConfigure(inputs: StampInputs, actions: StampAction[]): Promise<void> {
+  async function installAndConfigure(inputs: StampInputs, actions: StampAction[], guard: JoinGuard | null = null): Promise<void> {
     const o = opts();
     const home = o.hermesHome;
     const bin = state.bin as string;
@@ -1535,6 +2026,7 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
       await runInstaller(inputs);
     } finally {
       measureParts();
+      guard?.check();
     }
     // Installing a plugin with Python dependencies makes Hermes commit a NEW
     // dependency venv (MEASURED on a fresh fdec926e install: the generation
@@ -1559,6 +2051,7 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
         await runInstaller(inputs);
       } finally {
         measureParts();
+        guard?.check();
       }
     }
     const tokenPath = tokenFilePath(home);
@@ -1588,12 +2081,14 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
       sdk.applied = true;
     }
 
-    const wanted = new Map(desiredModelKeys(o));
+    // JOIN: no model key is wanted, so none is set or checked.
+    const wanted = new Map(o.join ? [] : desiredModelKeys(o));
     for (const a of actions) {
       if (a.kind !== "config_set" || a.outcome === "unchanged" || a.target === TOOLSET_KEY || !wanted.has(a.target)) continue;
       const value = wanted.get(a.target) as string;
       const r = await spawn([bin, "config", "set", a.target, value]);
-      if (r.exitCode !== 0) throw fail("config_set_failed", `hermes config set ${a.target} exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`);
+      guard?.check();
+      if (r.exitCode !== 0) throw failChild("config_set_failed", `hermes config set ${a.target} exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`, r);
     }
     const config = readHermesConfig(home);
     for (const [key, value] of wanted) {
@@ -1609,7 +2104,8 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
       const value = headlessDefaults.get(a.target);
       if (a.kind !== "config_set" || value === undefined || a.outcome === "unchanged") continue;
       const r = await spawn([bin, "config", "set", a.target, value]);
-      if (r.exitCode !== 0) throw fail("config_set_failed", `hermes config set ${a.target} exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`);
+      guard?.check();
+      if (r.exitCode !== 0) throw failChild("config_set_failed", `hermes config set ${a.target} exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`, r);
       const now = lookupKey(readHermesConfig(home), a.target);
       if (!sameConfigValue(now, value)) throw fail("config_set_ineffective", `hermes config set ${a.target} exited 0 but config.yaml does not hold the value`);
       a.applied = true;
@@ -1621,7 +2117,8 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     if (ts !== undefined && ts.outcome !== "unchanged") {
       const argv = o.fullToolset ? [bin, "config", "unset", TOOLSET_KEY] : [bin, "config", "set", TOOLSET_KEY, JSON.stringify(HEADLESS_TOOLSET)];
       const r = await spawn(argv);
-      if (r.exitCode !== 0) throw fail("config_set_failed", `hermes config ${argv[2]} ${TOOLSET_KEY} exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`);
+      guard?.check();
+      if (r.exitCode !== 0) throw failChild("config_set_failed", `hermes config ${argv[2]} ${TOOLSET_KEY} exited ${r.exitCode}: ${lastLine(r.stderr || r.stdout)}`, r);
       const now = lookupKey(readHermesConfig(home), TOOLSET_KEY);
       const held = o.fullToolset ? now === undefined || now === null : isHeadlessToolset(now);
       if (!held) throw fail("config_set_ineffective", `hermes config ${argv[2]} ${TOOLSET_KEY} exited 0 but config.yaml does not reflect it`);
@@ -1655,6 +2152,18 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
 /* ------------------------------------------------------------------------- */
 
 function stampRequest(opts: HermesOptions): StampRequest {
+  // JOIN: the person's own Hermes already runs on their model; no model flag is asked for (or accepted).
+  if (opts.join) {
+    return {
+      root: opts.root,
+      name: agentNameForRoot(opts.root),
+      suiteUrl: opts.suiteUrl,
+      runtimeId: opts.runtimeId,
+      tokenRef: opts.tokenRef,
+      keychainService: opts.keychainService,
+      nonSecret: { join: true, hermesHome: opts.hermesHome, allowedUsers: opts.allowedUsers, hermes: opts.hermes },
+    };
+  }
   if (opts.modelBaseUrl === undefined) throw refused("model_base_url_required", "--model-base-url URL is required");
   if (opts.model === undefined) throw refused("model_required", "--model ID is required");
   return {
@@ -1715,10 +2224,16 @@ export function recordHostFolder(opts: HermesOptions, deps: Pick<HermesDeps, "en
       if (opts.remoteTerminal === true) say(`remote terminal: ${join(opts.root, IDENTITY_FILE)} names no Burrow URL, runtime id and token ref; not recorded`);
       return;
     }
-    writeAgentRecord(deps.env, opts.root, identity);
+    // A joined folder is recorded as joined, with the home it rides: restore never starts it.
+    writeAgentRecord(deps.env, opts.root, identity, opts.join ? { joined: { hermesHome: opts.hermesHome } } : {});
   } catch (e) {
     say(`${CLI_NAME} hermes: could not record ${opts.root} for \`${CLI_NAME} watch\`: ${(e as Error).message}`);
     if (opts.remoteTerminal !== true) return;
+  }
+  if (opts.join) {
+    // No session exists for a remote terminal to serve: the agent runs in the person's own gateway.
+    if (opts.remoteTerminal === true) say("remote terminal: refused: a joined agent runs in your own Hermes gateway, with no session for it to serve");
+    return;
   }
   const note = launchRemoteTerminal(deps.env, opts.root, session, opts.remoteTerminal);
   if (note !== null) say(note);
@@ -1804,6 +2319,11 @@ async function attachWithoutStamp(
  */
 async function runGateway(opts: HermesOptions, deps: HermesDeps): Promise<number> {
   if (!migrateAgentRootOrSay(opts.root, deps.stderr, CLI_NAME)) return EXIT_REFUSED;
+  // A joined agent rides the person's own gateway: Burrow never runs one for it (a stale roster entry included).
+  if (readAgentRecordExact(deps.env, opts.root)?.record.mode === "joined") {
+    deps.stderr(`${CLI_NAME}: ${opts.root} is added to your own Hermes (--join); its gateway is yours, and ${CLI_NAME} never starts one for it\n`);
+    return EXIT_REFUSED;
+  }
   const record = await readStampRecord(opts.root);
   if (record === null || record.harness !== "hermes" || record.verdict !== "pass") {
     deps.stderr(`${CLI_NAME}: ${join(opts.root, STAMP_FILE)} records no passing hermes stamp; run ${CLI_NAME} hermes without --gateway-only first\n`);
@@ -1828,15 +2348,15 @@ async function runGateway(opts: HermesOptions, deps: HermesDeps): Promise<number
  * `burrow-<name>` session — or, with `--no-session`, run the gateway in the
  * foreground.
  */
-function stampParts(args: string[], deps: HermesDeps) {
+function stampParts(args: string[], deps: HermesDeps, planOnly = false) {
   const ctx: { opts: HermesOptions | null } = { opts: null };
   const writer = hermesWriter(ctx, deps);
   const build = (): StampRequest => {
     ctx.opts = parseHermesOptions(args);
     return stampRequest(ctx.opts);
   };
-  const stampDeps: StampDeps = { resolve: deps.resolve, stdin: deps.stdin };
-  return { writer, build, stampDeps };
+  const stampDeps: StampDeps = { resolve: deps.resolve, stdin: deps.stdin, ...(planOnly ? { planOnly: true } : {}) };
+  return { writer, build, stampDeps, ctx };
 }
 
 /** One stamp, in process, with the human lines going to `io.stderr`. Writes nothing to stdout. */
@@ -1850,8 +2370,21 @@ export async function stampHermes(args: string[], deps: HermesDeps, io: StampIO)
 /* --detach --json: the desktop app's contract (0.28.0)                       */
 /* ------------------------------------------------------------------------- */
 
-/** What a detached start did with the `burrow-<name>` session. */
-export type DetachOutcome = "created" | "attached" | "restarted";
+/** What a detached start did with the `burrow-<name>` session; `joined` (0.29.0) when it added the agent to the person's own Hermes and ran no session. */
+export type DetachOutcome = "created" | "attached" | "restarted" | "joined";
+
+/**
+ * `join` in the detach document (0.29.0, `outcome: joined`): the home, its
+ * gateway as read after the join, whether that gateway must restart to load
+ * the channel, and the receipt of what this run changed.
+ */
+export interface JoinDocumentPart {
+  hermes_home: string;
+  gateway: GatewayInfo;
+  /** True when the gateway is running and any channel part changed: it loads the channel only at start. */
+  restart_needed: boolean;
+  receipt: JoinReceiptEntry[];
+}
 
 /** One stamp warning, with a stable code the app can key its copy on. */
 export interface DetachWarning {
@@ -1893,10 +2426,81 @@ export interface HermesDetachDocument extends DetachBase {
   outcome: DetachOutcome | null;
   stamp: { verdict: Verdict; changed: boolean } | null;
   warnings: DetachWarning[];
-  error: { code: string; message: string } | null;
+  /** `last_lines` and `paths` (0.29.0, additive) as the stamp reports them (StampError). */
+  error: StampError | null;
   human_steps: HumanStep[];
   /** Present only when a live session was restarted, and why. */
   restarted?: "token_changed";
+  /** Present only for `--join` (0.29.0). */
+  join?: JoinDocumentPart;
+}
+
+/**
+ * `burrow hermes --join --dry-run --json` (0.29.0): what a join WOULD change,
+ * with nothing written. `receipt` lists paths and names only; `wont_change`
+ * names what a join never touches. contract_version 1, additive-only.
+ */
+export interface JoinDryRunDocument {
+  contract_version: 1;
+  ok: boolean;
+  hermes_home: string | null;
+  gateway: GatewayInfo | null;
+  restart_needed: boolean;
+  receipt: JoinReceiptEntry[];
+  wont_change: string[];
+  warnings: DetachWarning[];
+  /** `last_lines` and `paths` (0.29.0, additive) as the stamp reports them (StampError). */
+  error: StampError | null;
+}
+
+/** Whether a receipt changes the channel itself (a running gateway must restart to load it). */
+export function receiptChangesChannel(receipt: readonly JoinReceiptEntry[]): boolean {
+  return receipt.some((r) => CHANNEL_RECEIPT_KINDS.includes(r.kind));
+}
+
+/** The human step a joined agent leaves when the person's gateway must restart. Never a command. */
+export function restartStep(home: string): HumanStep {
+  return { kind: "restart_gateway", text: `Restart your Hermes gateway (${home}) so it loads the Burrow channel` };
+}
+
+/** `--join --dry-run`: plan only, write nothing, print the receipt. */
+async function runJoinDryRun(args: string[], deps: HermesDeps): Promise<number> {
+  const json = hasFlag(args, "--json");
+  const doc: JoinDryRunDocument = {
+    contract_version: 1,
+    ok: false,
+    hermes_home: null,
+    gateway: null,
+    restart_needed: false,
+    receipt: [],
+    wont_change: [...JOIN_WONT_CHANGE],
+    warnings: [],
+    error: null,
+  };
+  const { writer, build, stampDeps, ctx } = stampParts(args, deps, true);
+  const { result, exitCode } = await runStamp(writer, build, { stdout: () => {}, stderr: deps.stderr }, stampDeps);
+  doc.warnings = result.warnings.map((message) => ({ code: warningCode(message, writer.state.warningCodes), message }));
+  if (result.error !== null) {
+    doc.error = { code: DETACH_ERROR_CODES[result.error.code] ?? result.error.code, message: result.error.message };
+  } else if (ctx.opts !== null) {
+    const home = ctx.opts.hermesHome;
+    doc.ok = true;
+    doc.hermes_home = home;
+    doc.gateway = await probeGateway(home, deps.gatewayProbe ?? liveGatewayProbeDeps(deps.env));
+    doc.receipt = writer.joinReceipt(false);
+    doc.restart_needed = doc.gateway.state === "running" && receiptChangesChannel(doc.receipt);
+    if (doc.gateway.state === "running") doc.receipt.push({ kind: "restart", path: home });
+  }
+  if (json) {
+    const text = `${JSON.stringify(doc, null, 2)}\n`;
+    if (deps.stdout !== undefined) deps.stdout(text);
+    else process.stdout.write(text);
+  } else if (doc.error === null) {
+    deps.stderr(`${CLI_NAME}: adding Burrow to ${doc.hermes_home} would change:\n`);
+    for (const r of doc.receipt) deps.stderr(`  ${r.kind} ${r.path}${r.keys !== undefined ? ` (${r.keys.join(", ")})` : ""}\n`);
+    deps.stderr(`${CLI_NAME}: and would not change: ${doc.wont_change.join(", ")}\n`);
+  }
+  return doc.error === null ? 0 : exitCode;
 }
 
 /** Error codes the detach document renames from the stamp's, and to what. */
@@ -1938,6 +2542,9 @@ export async function runHermes(args: string[], deps: HermesDeps): Promise<numbe
     const { writer, build, stampDeps } = stampParts(args, deps);
     return await stampCommand(writer, build, stampDeps);
   }
+  if (wantsDryRun(args)) return await runJoinDryRun(args, deps);
+  if (hasFlag(args, "--remove") && !wantsStampOnly(args)) return await runJoinRemove(args, deps);
+  if (hasFlag(args, "--restart-gateway") && !wantsStampOnly(args)) return await runJoinRestart(args, deps);
   if (!wantsDetach(args)) return await runHermesInner(args, deps, () => {});
 
   let doc = emptyDetachDocument();
@@ -1979,7 +2586,7 @@ async function runHermesInner(args: string[], deps: HermesDeps, report: (d: Part
   const sessionEnv = harnessChildEnv(deps.env, { HERMES_HOME: opts.hermesHome, TMUX: deps.env.TMUX });
   // Detached with no tmux, runInSession would run the gateway in the
   // foreground: refuse before anything is written instead.
-  if (opts.detach && (deps.tmux ?? liveTmuxDeps(sessionEnv)).which("tmux") === null) {
+  if (opts.detach && !opts.join && (deps.tmux ?? liveTmuxDeps(sessionEnv)).which("tmux") === null) {
     const message = "--detach needs tmux, which is not on PATH";
     deps.stderr(`${CLI_NAME} hermes: ${message}\n`);
     report({ error: { code: "tmux_missing", message } });
@@ -1991,7 +2598,8 @@ async function runHermesInner(args: string[], deps: HermesDeps, report: (d: Part
   // names, so while this agent's session is live and the root still holds
   // any of them, neither runs: this run only attaches, and the rename waits
   // for the next start. A root already renamed is stamped as before.
-  if (!opts.noSession) {
+  // A join runs no session, so there is no live agent to rename under.
+  if (!opts.noSession && !opts.join) {
     const names = oldNamesIn(opts);
     if (names.length > 0) {
       const attach = await attachWithoutStamp(opts, deps, names, report);
@@ -2008,6 +2616,7 @@ async function runHermesInner(args: string[], deps: HermesDeps, report: (d: Part
   // A name beside its new one is the rename refusal every adapter shares (claude.ts); --stamp-only keeps the contract's 2.
   if (result.error?.code === LEGACY_CONFLICT_CODE) return RENAME_REFUSED_EXIT;
   if (exitCode !== 0) return exitCode;
+  if (opts.join) return await finishJoinRun(opts, deps, writer, session, report);
   const bin = writer.state.bin as string;
 
   if (opts.noSession) {
@@ -2069,6 +2678,44 @@ async function runHermesInner(args: string[], deps: HermesDeps, report: (d: Part
   if (!reached && code !== 0) report({ session, error: { code: "session_create_failed", message: `tmux could not create ${session}` } });
   if (opts.detach && reached) report({ state: await settledState(attachedTo ?? session, tmux, deps.sleep), created: attachedTo === null });
   return code;
+}
+
+/**
+ * After a join's stamp: record the folder as joined, read the person's
+ * gateway, and report. NO GATEWAY: no session, no relaunch, no `gateway run`,
+ * no token-change kill, and no restore-roster entry (restore must never start
+ * a joined agent).
+ */
+async function finishJoinRun(
+  opts: HermesOptions,
+  deps: HermesDeps,
+  writer: HermesWriter,
+  session: string,
+  report: (d: Partial<HermesDetachDocument>) => void,
+): Promise<number> {
+  recordHostFolder(opts, deps, session);
+  const home = opts.hermesHome;
+  const gateway = await probeGateway(home, deps.gatewayProbe ?? liveGatewayProbeDeps(deps.env));
+  const receipt = writer.joinReceipt(true);
+  const restartNeeded = gateway.state === "running" && receiptChangesChannel(receipt);
+  if (restartNeeded) receipt.push({ kind: "restart", path: home });
+  report({
+    session: null,
+    state: "none",
+    created: false,
+    outcome: "joined",
+    join: { hermes_home: home, gateway, restart_needed: restartNeeded, receipt },
+    human_steps: restartNeeded ? [restartStep(home)] : [],
+  });
+  deps.stderr(
+    `${CLI_NAME}: added this agent to your Hermes at ${home}; its model and settings are unchanged, and no gateway was started\n` +
+      (restartNeeded
+        ? `${CLI_NAME}: your Hermes gateway (pid ${gateway.pid}) is running; restart it so it loads the Burrow channel\n`
+        : gateway.state === "running"
+          ? ""
+          : `${CLI_NAME}: the channel goes live when your Hermes gateway next starts\n`),
+  );
+  return 0;
 }
 
 /** How long a detached start waits for the gateway to appear in its new session. */

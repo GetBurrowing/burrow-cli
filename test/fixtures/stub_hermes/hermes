@@ -17,6 +17,20 @@
  *   mcp      ok | zero | fail | garbage | timeout | auth
  *   mcpSeq   a list of `mcp` modes, one per `mcp test` call in order (the last
  *            repeats); wins over `mcp`. The call count is $HOME/mcp-test-calls.
+ *   roundtrip  "document": config.yaml is rewritten as a round-trip (yaml's
+ *            Document API: comments, quoting and untouched blocks kept, as
+ *            Hermes's ruamel writer keeps them) instead of a fresh dump.
+ *            Only top-level keys whose value changed are replaced.
+ *   backups  "on": before each config.yaml write, copy the file to
+ *            $HERMES_HOME/backups/config/config.yaml.good.<n>, as Hermes's own
+ *            config_backups.py keeps a copy of a changed file.
+ *   configSetAlsoSets  {key: value}: every `config set` ALSO sets these (a
+ *            writer that touches what it was not asked to; the join guard tests).
+ *   unsetNoop  "on": `config unset` exits 0 and changes nothing (a writer that
+ *            silently drops the unset; the Remove leftover tests).
+ *   textRegex  [[pattern, flags, replacement], ...]: applied to config.yaml's
+ *            text after every write (a writer that reflows spacing, or
+ *            rewrites a comment; the join guard tests).
  *   activation  ok (default) | none | garbage | switch — `--run-module pm.environments`,
  *            which at fdec926e prints Hermes's activation environment as JSON
  *            with PYTHONPATH `<repo>:<venv>/lib/python3.14/site-packages` of
@@ -40,9 +54,9 @@
  * digits-only value to an integer and a JSON list/object to structure, as the
  * real CLI does (measured: `context_length: 65536` lands unquoted).
  */
-import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, readdirSync as listDir, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { parse, stringify } from "yaml";
+import { parse, parseDocument, stringify } from "yaml";
 
 const HOME = process.env.HOME ?? "";
 const HH = process.env.HERMES_HOME ?? join(HOME, ".hermes");
@@ -50,13 +64,33 @@ const argv = process.argv.slice(2);
 appendFileSync(join(HOME, "hermes-stub.jsonl"), `${JSON.stringify({ argv, env: process.env, cwd: process.cwd() })}\n`);
 
 const knobsPath = join(HOME, "hermes-stub-knobs.json");
-const knobs: Record<string, string> = existsSync(knobsPath) ? JSON.parse(readFileSync(knobsPath, "utf8")) : {};
+// Values are strings, lists (mcpSeq) or maps (configSetAlsoSets).
+const knobs: Record<string, any> = existsSync(knobsPath) ? JSON.parse(readFileSync(knobsPath, "utf8")) : {};
 
 const cfgPath = join(HH, "config.yaml");
 const read = (): Record<string, unknown> => (existsSync(cfgPath) ? ((parse(readFileSync(cfgPath, "utf8")) as Record<string, unknown>) ?? {}) : {});
+const postEdit = (text: string): string => {
+  let out = text;
+  for (const [pattern, flags, replacement] of Array.isArray(knobs.textRegex) ? knobs.textRegex : []) out = out.replace(new RegExp(pattern, flags), replacement);
+  return out;
+};
 const write = (d: Record<string, unknown>): void => {
   mkdirSync(HH, { recursive: true });
-  writeFileSync(cfgPath, stringify(d));
+  const old = existsSync(cfgPath) ? readFileSync(cfgPath, "utf8") : null;
+  if (knobs.backups === "on" && old !== null) {
+    const dir = join(HH, "backups", "config");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `config.yaml.good.${listDir(dir).length + 1}`), old);
+  }
+  if (knobs.roundtrip === "document" && old !== null) {
+    const doc = parseDocument(old);
+    const before = (parse(old) as Record<string, unknown>) ?? {};
+    for (const k of Object.keys(before)) if (!(k in d)) doc.delete(k);
+    for (const [k, v] of Object.entries(d)) if (JSON.stringify(before[k]) !== JSON.stringify(v)) doc.set(k, doc.createNode(v));
+    writeFileSync(cfgPath, postEdit(doc.toString()));
+    return;
+  }
+  writeFileSync(cfgPath, postEdit(stringify(d)));
 };
 const lookup = (d: unknown, key: string): unknown => {
   let n: unknown = d;
@@ -128,17 +162,31 @@ if (a0 === "--run-module" && a1 === "pm.environments") {
   if (a2 === undefined || a3 === undefined) die("usage: hermes config set KEY VALUE", 2);
   const d = read();
   assign(d, a2 as string, coerce(a3 as string));
+  const also = knobs.configSetAlsoSets;
+  if (also !== null && typeof also === "object") for (const [k, v] of Object.entries(also)) assign(d, k, coerce(String(v)));
   write(d);
   console.log(`✓ Set ${a2} = ${a3} in ${cfgPath}`);
 } else if (a0 === "config" && a1 === "unset") {
   // The real CLI's shape: exit 1 "Config key not set" when absent.
   if (a2 === undefined) die("Usage: hermes config unset <key>", 1);
+  if (knobs.unsetNoop === "on") {
+    console.log(`✓ Unset ${a2} from ${cfgPath}`);
+    process.exit(0);
+  }
   const d = read();
   const parts = (a2 as string).split(".");
   const parent = lookup(d, parts.slice(0, -1).join("."));
   const leaf = parts[parts.length - 1] as string;
   if (parent === null || typeof parent !== "object" || !(leaf in (parent as object))) die(`Config key not set: ${a2}`);
   delete (parent as Record<string, unknown>)[leaf];
+  // As the real _unset_nested at fdec926e: every dict container left empty is dropped.
+  for (let i = parts.length - 1; i > 0; i--) {
+    const up = parts.slice(0, i);
+    const node = lookup(d, up.join("."));
+    if (node === null || typeof node !== "object" || Array.isArray(node) || Object.keys(node as object).length > 0) break;
+    const holder = (up.length === 1 ? d : lookup(d, up.slice(0, -1).join("."))) as Record<string, unknown>;
+    delete holder[up[up.length - 1] as string];
+  }
   write(d);
   console.log(`✓ Unset ${a2} from ${cfgPath}`);
 } else if (a0 === "config" && a1 === "check") {
@@ -239,6 +287,46 @@ if (a0 === "--run-module" && a1 === "pm.environments") {
       write(d);
     }
     console.log(`\n✗ Plugin ${name} removed from ${pluginsDir}\n`);
+  }
+} else if (a0 === "__stub-uninstall-config") {
+  // FIXTURE ONLY (stub_channel/uninstall.sh): the real uninstall.sh's config.yaml step at the
+  // pinned channel ref. Parsed config.yaml minus the empty `plugins:` bookkeeping the install
+  // added equals the parsed pre-install copy: the copy's bytes go back. Otherwise: kept.
+  const recordDir = a1 as string;
+  const rec = Object.fromEntries(readFileSync(join(recordDir, "record"), "utf8").split("\n").filter((l) => l.includes("=")).map((l) => l.split("=", 2)));
+  const existed = rec.config_existed === "1";
+  const preText = existed ? readFileSync(join(recordDir, "config.yaml.pre-install"), "utf8") : "";
+  if (!existsSync(cfgPath)) process.exit(0);
+  const curText = readFileSync(cfgPath, "utf8");
+  const pre = (parse(preText) as Record<string, unknown>) ?? {};
+  const cur = { ...((parse(curText) as Record<string, unknown>) ?? {}) };
+  const emptyPlugins = (v: unknown) =>
+    v !== null && typeof v === "object" && !Array.isArray(v) && Object.entries(v as object).every(([k, x]) => ["enabled", "disabled"].includes(k) && (x === null || (Array.isArray(x) && x.length === 0)));
+  let removable = false;
+  if (!("plugins" in pre) && "plugins" in cur && emptyPlugins(cur.plugins)) {
+    delete cur.plugins;
+    removable = true;
+  }
+  if (JSON.stringify(cur) === JSON.stringify(pre)) {
+    if (curText !== preText) {
+      if (existed) writeFileSync(cfgPath, preText);
+      else rmSync(cfgPath);
+      console.log("burrow-channel-hermes: config.yaml restored byte for byte from the pre-install copy");
+    }
+  } else {
+    if (removable) {
+      const lines = curText.split(/(?<=\n)/);
+      const out: string[] = [];
+      for (let i = 0; i < lines.length; i++) {
+        if (/^plugins\s*:/.test(lines[i] ?? "")) {
+          while (i + 1 < lines.length && /^[ \t]/.test(lines[i + 1] ?? "")) i++;
+          continue;
+        }
+        out.push(lines[i] as string);
+      }
+      writeFileSync(cfgPath, out.join(""));
+    }
+    console.log("burrow-channel-hermes: config.yaml was edited after the install, so it was not restored from the pre-install copy");
   }
 } else if (a0 === "gateway" && a1 === "run") {
   setInterval(() => {}, 1 << 30);

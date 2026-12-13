@@ -95,7 +95,18 @@ export interface HumanStep {
 export interface StampError {
   code: string;
   message: string;
+  /**
+   * 0.29.0, additive: for a failure that came from a child tool, the last 8
+   * non-empty lines of its combined stderr+stdout, ANSI stripped and SCRUBBED
+   * (src/scrub.ts). Absent otherwise.
+   */
+  last_lines?: string[];
+  /** 0.29.0, additive: the paths a refusal names (`launcher_exists`). */
+  paths?: string[];
 }
+
+/** What a {@link StampFailure} adds to its error, beyond code and message. */
+export type StampErrorExtra = Pick<StampError, "last_lines" | "paths">;
 
 export interface StampResult {
   contract_version: typeof CONTRACT_VERSION;
@@ -141,18 +152,31 @@ export class StampFailure extends Error {
   readonly exitCode: typeof EXIT_FAILED | typeof EXIT_REFUSED | typeof EXIT_BLOCKED;
   readonly code: string;
   readonly humanSteps: HumanStep[];
+  readonly extra: StampErrorExtra;
 
   constructor(
     exitCode: typeof EXIT_FAILED | typeof EXIT_REFUSED | typeof EXIT_BLOCKED,
     code: string,
     message: string,
     humanSteps: HumanStep[] = [],
+    extra: StampErrorExtra = {},
   ) {
     super(message);
     this.name = "StampFailure";
     this.exitCode = exitCode;
     this.code = code;
     this.humanSteps = humanSteps;
+    this.extra = extra;
+  }
+
+  /** The `error` object this failure reports: code, message, and any additive extras. */
+  toError(message: string = this.message): StampError {
+    return {
+      code: this.code,
+      message,
+      ...(this.extra.last_lines !== undefined ? { last_lines: this.extra.last_lines } : {}),
+      ...(this.extra.paths !== undefined ? { paths: this.extra.paths } : {}),
+    };
   }
 }
 

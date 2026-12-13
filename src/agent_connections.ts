@@ -69,6 +69,14 @@ export interface AgentRecord {
    * secret.
    */
   remoteTerminal?: string;
+  /**
+   * `joined` (0.29.0, `burrow hermes --join`): this folder's agent rides the
+   * person's OWN Hermes gateway at {@link hermesHome}; Burrow runs no session
+   * for it and restore never starts it. Absent: an agent Burrow runs. Not a secret.
+   */
+  mode?: "joined";
+  /** The Hermes home a `joined` agent is added to. */
+  hermesHome?: string;
 }
 
 export interface AgentSecrets {
@@ -178,6 +186,10 @@ export function serializeAgentRecord(record: AgentRecord): string {
   if (record.keychainService !== undefined && record.keychainService !== "") out.keychainService = record.keychainService;
   if (record.configAccess === "owner_only" || record.configAccess === "admins") out.configAccess = record.configAccess;
   if (typeof record.remoteTerminal === "string" && record.remoteTerminal !== "") out.remoteTerminal = record.remoteTerminal;
+  if (record.mode === "joined") {
+    out.mode = "joined";
+    if (typeof record.hermesHome === "string" && record.hermesHome !== "") out.hermes_home = record.hermesHome;
+  }
   return `${JSON.stringify(out, null, 2)}\n`;
 }
 
@@ -218,6 +230,8 @@ export function parseAgentRecord(text: string): AgentRecord | null {
       : {}),
     ...(raw.configAccess === "owner_only" || raw.configAccess === "admins" ? { configAccess: raw.configAccess } : {}),
     ...(typeof raw.remoteTerminal === "string" && raw.remoteTerminal !== "" ? { remoteTerminal: raw.remoteTerminal } : {}),
+    ...(raw.mode === "joined" ? { mode: "joined" as const } : {}),
+    ...(raw.mode === "joined" && typeof raw.hermes_home === "string" && raw.hermes_home !== "" ? { hermesHome: raw.hermes_home } : {}),
   };
 }
 
@@ -308,7 +322,7 @@ export function writeAgentRecord(
   env: Env,
   dir: string,
   config: Pick<SuiteConfig, "suiteUrl" | "runtimeId" | "headerNames" | "tokenRef" | "keychainService">,
-  options: AgentWriteOptions = {},
+  options: AgentWriteOptions & { joined?: { hermesHome: string } } = {},
 ): { configPath: string; changed: boolean } {
   const canon = canonicalDir(dir);
   const recordPath = agentConfigPath(env, canon);
@@ -322,6 +336,8 @@ export function writeAgentRecord(
     ...(config.keychainService !== undefined ? { keychainService: config.keychainService } : {}),
     ...(previous?.record.configAccess !== undefined ? { configAccess: previous.record.configAccess } : {}),
     ...(previous?.record.remoteTerminal !== undefined ? { remoteTerminal: previous.record.remoteTerminal } : {}),
+    // A launch that is not a join turns a joined folder back into one Burrow runs.
+    ...(options.joined !== undefined ? { mode: "joined" as const, hermesHome: options.joined.hermesHome } : {}),
   };
   const body = serializeAgentRecord(record);
   if (previous !== null && previous.path === recordPath && serializeAgentRecord(previous.record) === body) {

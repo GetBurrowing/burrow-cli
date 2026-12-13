@@ -136,6 +136,8 @@ export class HostManager {
     const seen = new Set<string>();
     const wanted = new Map<string, { session: string; runtimeId: string }>();
     for (const conn of listAgentConnections(this.deps.env)) {
+      // A JOINED agent (`burrow hermes --join`) rides the person's own Hermes: no host connection is served for it.
+      if (conn.record.mode === "joined") continue;
       const dir = conn.record.dir;
       const access = accessOf(conn.record);
       this.access.set(dir, access);

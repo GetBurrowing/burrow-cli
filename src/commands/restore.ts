@@ -40,6 +40,7 @@ import { CLI_NAME } from "../version.ts";
 import { isLegacyContinueWrapper, renamedLaunchArgv } from "../legacy_names.ts";
 import { CHANNEL_SERVER } from "./init.ts";
 import { launchRemoteTerminal } from "../terminal/host.ts";
+import { readAgentRecordExact } from "../agent_connections.ts";
 
 export interface RestoreDeps {
   tmux: TmuxDeps;
@@ -67,6 +68,13 @@ export interface RestoreDeps {
    * Optional: a caller that supplies nothing leaves the opt-in alone.
    */
   remoteTerminal?(entry: RosterEntry): string | null;
+  /**
+   * 0.29.0: whether a folder's agent is JOINED to the person's own Hermes
+   * (`burrow hermes --join`). Its gateway is theirs: restore never starts it,
+   * even from a roster entry left over from before the join. Default: the
+   * folder's agent record says `mode: joined`.
+   */
+  joined?(cwd: string): boolean;
 }
 
 export function liveRestoreDeps(env = process.env): RestoreDeps {
@@ -293,14 +301,22 @@ export async function runRestore(
     return { started: [], skipped: [], failed: [] };
   }
 
-  const entries = loadRoster(deps, home);
-  if (entries.length === 0) {
+  const all = loadRoster(deps, home);
+  if (all.length === 0) {
     deps.log("no agents recorded — nothing to restore");
     return { started: [], skipped: [], failed: [] };
   }
+  // A JOINED agent rides the person's own Hermes gateway: never started here.
+  const isJoined = deps.joined ?? ((cwd: string) => readAgentRecordExact({ ...deps.tmux.env, HOME: home }, cwd)?.record.mode === "joined");
+  const joinedSkips = all.filter((e) => isJoined(e.cwd));
+  const entries = all.filter((e) => !joinedSkips.includes(e));
 
   const live = await liveSessions(deps);
   const result: RestoreResult = { started: [], skipped: [], failed: [] };
+  for (const e of joinedSkips) {
+    result.skipped.push(e.session);
+    deps.log(`${e.session}: skipped — joined to your own Hermes; its gateway is yours, and ${CLI_NAME} never starts it`);
+  }
   const plan = restorePlan(entries, live);
 
   // A DEAD `suite-` entry comes back as `burrow-` (relaunchRename), and a dead
@@ -326,7 +342,8 @@ export async function runRestore(
   }
   if (opts.apply && renamed.size > 0) {
     const rewritten: RosterEntry[] = [];
-    for (const e of entries) {
+    // Every entry, the skipped joined ones included: a rename pass never drops one.
+    for (const e of all) {
       const r = renamed.get(e);
       if (r === "superseded") continue;
       rewritten.push(r ?? e);

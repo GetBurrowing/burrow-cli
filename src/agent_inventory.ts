@@ -27,6 +27,7 @@
  * a stdio server by STARTING it, and starting the channel joins Burrow as that
  * runtime a second time.
  */
+import type { GatewayInfo } from "./hermes_existing.ts";
 import { join } from "node:path";
 import type { AgentConnection } from "./agent_connections.ts";
 import { parseConfig } from "./config.ts";
@@ -286,6 +287,14 @@ export interface InventorySource {
   hermesChannelRecord?(hermesHome: string): ChannelRecord | null;
   /** Whether a pid is running. Default: no. */
   pidAlive?(pid: number): boolean;
+  /**
+   * 0.29.0: the person's OWN gateway for a joined agent's home
+   * (hermes_existing.ts probeGateway: gateway.pid plus the process's args,
+   * never a lock). Default: unknown.
+   */
+  joinedGateway?(hermesHome: string): Promise<GatewayInfo>;
+  /** 0.29.0: whether a channel part changed after that gateway started (hermes_existing.ts channelNewerThanGateway). Default: no. */
+  joinedRestartNeeded?(hermesHome: string): boolean;
 }
 
 export interface InventoryRow {
@@ -335,6 +344,20 @@ export interface InventoryRow {
   token_source: TokenAtRest;
   /** Not emitted in the contract: what doctor names when it reports cross-wiring. */
   claims: WiringClaim[];
+  /**
+   * 0.29.0, additive, joined agents only (`burrow hermes --join`): the agent
+   * rides the person's OWN Hermes gateway. `state` is that gateway's (live
+   * when it runs, never stale or none for a missing Burrow session),
+   * `channel` is folded from its home's gateway.log since its start, and
+   * `actions` is `[remove]`: joined mode has no Stop.
+   */
+  mode?: "joined";
+  hermes_home?: string;
+  gateway_state?: GatewayInfo["state"];
+  gateway_pid?: number | null;
+  gateway_supervisor?: GatewayInfo["supervisor"];
+  restart_needed?: boolean;
+  actions?: "remove"[];
 }
 
 /** How a row's session state is found. Injected: tmux is I/O. */
@@ -533,6 +556,31 @@ export async function inventoryRows(src: InventorySource, detect: DetectState): 
       channelOf(src, session, kind, runtimeId, state, hermesHome);
     const saved = record !== null && (src.tokenSaved?.(dir) ?? false);
     const tokens = (kind: RosterEntry["kind"] | null) => tokenFields(kind, record, saved, entry, own);
+
+    // A JOINED agent: one row, from the person's own gateway, whatever the roster says.
+    if (record !== null && record.mode === "joined" && record.hermesHome !== undefined) {
+      const home = record.hermesHome;
+      const gw: GatewayInfo = (await src.joinedGateway?.(home)) ?? { state: "unknown", pid: null, supervisor: "unknown", label: null };
+      const state: SessionState = gw.state === "running" ? "live" : "none";
+      const session = neverLaunchedCandidates(src, dir, runtimeId)[0] as string;
+      rows.push({
+        ...base,
+        ...channel(session, "hermes", state, home),
+        ...tokens("hermes"),
+        session,
+        kind: "hermes",
+        state,
+        verdict: lastVerdict(src.readFile(join(dir, STAMP_FILE))),
+        mode: "joined",
+        hermes_home: home,
+        gateway_state: gw.state,
+        gateway_pid: gw.pid,
+        gateway_supervisor: gw.supervisor,
+        restart_needed: gw.state === "running" && (src.joinedRestartNeeded?.(home) ?? false),
+        actions: ["remove"],
+      });
+      continue;
+    }
 
     const launched = rosterByDir.get(dir) ?? [];
     if (launched.length === 0) {

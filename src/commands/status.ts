@@ -454,6 +454,17 @@ export interface StatusAgentRow {
   token_in_child_env: boolean;
   /** 0.28.0: where the token the agent starts from is sourced (see InventoryRow.token_source). Never the value. */
   token_source: TokenAtRest;
+  /**
+   * 0.29.0, additive, present ONLY on a joined agent's row (`burrow hermes
+   * --join`): {@link JOINED_AGENT_FIELDS}, emitted after the fixed fields.
+   */
+  mode?: "joined";
+  hermes_home?: string;
+  gateway_state?: InventoryRow["gateway_state"];
+  gateway_pid?: number | null;
+  gateway_supervisor?: InventoryRow["gateway_supervisor"];
+  restart_needed?: boolean;
+  actions?: "remove"[];
 }
 
 /** The watchdog (`burrow watch`) as the service manager has it. */
@@ -513,6 +524,17 @@ export const AGENT_FIELDS = [
   "token_source",
 ] as const satisfies readonly (keyof StatusAgentRow)[];
 
+/** 0.29.0: the fields only a joined agent's row carries, in order, after {@link AGENT_FIELDS}. */
+export const JOINED_AGENT_FIELDS = [
+  "mode",
+  "hermes_home",
+  "gateway_state",
+  "gateway_pid",
+  "gateway_supervisor",
+  "restart_needed",
+  "actions",
+] as const satisfies readonly (keyof StatusAgentRow)[];
+
 export interface StatusJsonInput {
   source: InventorySource;
   /** The record `--dir` (or cwd) resolves to, or null. */
@@ -558,6 +580,17 @@ export async function statusDocument(input: StatusJsonInput): Promise<StatusDocu
       token_at_rest: r.token_at_rest,
       token_in_child_env: r.token_in_child_env,
       token_source: r.token_source,
+      ...(r.mode === "joined"
+        ? {
+            mode: r.mode,
+            hermes_home: r.hermes_home,
+            gateway_state: r.gateway_state,
+            gateway_pid: r.gateway_pid ?? null,
+            gateway_supervisor: r.gateway_supervisor,
+            restart_needed: r.restart_needed ?? false,
+            actions: r.actions ?? ["remove"],
+          }
+        : {}),
     })),
   };
 }
@@ -575,6 +608,7 @@ export function renderStatusDocument(doc: StatusDocument): string {
   ordered.agents = doc.agents.map((a) => {
     const o: Record<string, unknown> = {};
     for (const k of AGENT_FIELDS) o[k] = a[k];
+    if (a.mode === "joined") for (const k of JOINED_AGENT_FIELDS) o[k] = a[k];
     return o;
   });
   return `${JSON.stringify(ordered, null, 2)}\n`;

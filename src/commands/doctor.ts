@@ -40,6 +40,7 @@
  * runnable, and `suite claude` is now the non-interactive repair it wanted.)
  */
 import { channelRecordPath, pidAlive, readChannelRecord, readHermesChannelRecord } from "../channel_state.ts";
+import { channelNewerThanGateway, liveGatewayProbeDeps, probeGateway } from "../hermes_existing.ts";
 import { legacyLeftovers, type Leftover } from "../migrate.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
@@ -1051,6 +1052,9 @@ export function liveInventorySource(env: Record<string, string | undefined>): In
     // Reads Hermes's own gateway log; writes nothing (doctor and status are read-only).
     hermesChannelRecord: (hermesHome) => readHermesChannelRecord(hermesHome),
     pidAlive,
+    // A joined agent's state is the person's own gateway: gateway.pid and ps, never a lock.
+    joinedGateway: (hermesHome) => probeGateway(hermesHome, liveGatewayProbeDeps(env)),
+    joinedRestartNeeded: channelNewerThanGateway,
   };
 }
 
