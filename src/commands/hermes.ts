@@ -168,10 +168,10 @@ type Env = Record<string, string | undefined>;
 /**
  * DEPLOYER: BUMP THIS BEFORE burrow-cli MERGES.
  *
- * burrow-channel-hermes v0.6.0 (01fc729d, #15, on its main): the trusted
- * owner (`--join` writes it, 0.30.0) runs /new, /reset, /model. install.sh,
- * uninstall.sh, burrow_client.py and folded log lines as v0.5.2.
- * Before: d0ab0b0b (v0.5.2). Hermes 1.0.x needs v0.5.2+: 1.0's native
+ * burrow-channel-hermes v0.6.1 (6b7a2f1f, #16, on its main): owner
+ * /approve (once), /deny. Install scripts, burrow_client.py, folded log
+ * lines as v0.5.2. Before: 01fc729d (v0.6.0, owner /new /reset /model),
+ * d0ab0b0b (v0.5.2). Hermes 1.0.x needs v0.5.2+: 1.0's native
  * admission refused every message v0.5.1 delivered (its `burrow_*` metadata
  * keys); 0.5.2 sends none. Before: 71a14f11 (v0.5.1, PR #12), which dropped
  * the import Hermes removed on 2026-09-14 (`gateway.status.
@@ -185,7 +185,7 @@ type Env = Record<string, string | undefined>;
  * always passes, so the pin cannot move older). Pin a commit on main,
  * never a branch tip: a squash merge deletes the branch.
  */
-export const HERMES_CHANNEL_REF = "01fc729d0f57c30daec8cdb139f1789e8cb51ddd";
+export const HERMES_CHANNEL_REF = "6b7a2f1fb43213c7e74d55492050d278ac862a7d";
 /** The channel repo's name. Its owner comes from repo_source.ts (SUITE_GITHUB_OWNER). */
 // The repo's own name since Burrow rename C. Its old name, hermes-suite-channel, redirects; nothing relies on that.
 export const HERMES_CHANNEL_REPO_NAME = "burrow-channel-hermes";
