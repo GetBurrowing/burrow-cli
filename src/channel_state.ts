@@ -334,7 +334,7 @@ export type HermesChannelEvent = ChannelEvent | "refused";
  * One gateway.log line → its time and the event it reports, or null. Pure.
  * Matched on the plugin's own wording at 71a14f11 (burrow_client.py and
  * adapter.py; the fixtures in test/channel_state.test.ts quote them),
- * unchanged at the current pin d0ab0b0b (v0.5.2: no log line differs):
+ * unchanged at d0ab0b0b (v0.5.2) and the current pin 01fc729d (v0.6.0: no folded line differs):
  *
  *   connecting to <url> (attempt N)        connecting
  *   socket open                            open
