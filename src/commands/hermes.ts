@@ -143,6 +143,7 @@ import {
   type DeepseekDeps,
 } from "./deepseek.ts";
 import { CLI_NAME } from "../version.ts";
+import { SUITE_PREFIX } from "../env_names.ts";
 import { legacyNamesIn, migrateAgentRootOrSay } from "../agent_root_names.ts";
 import {
   HERMES_PLUGIN_RENAME,
@@ -1026,7 +1027,7 @@ export const JOIN_PRIOR_ENV = /^(?:BURROW|SUITE)_(?:URL|RUNTIME_ID|ALLOW_ALL_USE
  * join writes only this BURROW_ name, never the legacy SUITE_ one.
  */
 export const TRUSTED_USER_IDS_ENV = "BURROW_TRUSTED_USER_IDS";
-const LEGACY_TRUSTED_USER_IDS_ENV = "SUITE_TRUSTED_USER_IDS";
+const LEGACY_TRUSTED_USER_IDS_ENV = `${SUITE_PREFIX}TRUSTED_USER_IDS`;
 
 /** Core's answer to "whose runtime is this", keyed on the runtime token (core task 01a27a49 stage 1). */
 export const RUNTIME_SELF_PATH = "/api/runtime/self";
