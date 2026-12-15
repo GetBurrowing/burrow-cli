@@ -10,6 +10,28 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.30.0
+
+**`burrow hermes --join` trusts the runtime's owner.** A new capability, so a
+minor bump.
+
+- The join asks core `GET /api/runtime/self` with the runtime token as the
+  bearer (5 s, no redirects) and unions the owner's Burrow user id into
+  `BURROW_TRUSTED_USER_IDS` in `$HERMES_HOME/.env` (0600), keeping every id
+  already there, or the legacy `SUITE_TRUSTED_USER_IDS` ids when only that is
+  set. Only the BURROW_ name is written. The receipt lists the name, never
+  the value.
+- When the owner cannot be read the join still succeeds, writes no line,
+  prints one stderr line, and the json carries `owner_trusted: false` and
+  `owner_trust_reason` (`not_deployed` on a 404 from a core without the
+  route, `no_owner`, `unauthorized`, `unreachable`, `bad_shape`,
+  `token_unavailable`, `env_value_unwritable`). Success carries
+  `owner_trusted: true`. `--dry-run` plans the key by name and asks once.
+- `.burrow-hermes-join.json` gains `added_env`. `--remove` deletes a name the
+  join added and writes back a value it replaced, after the uninstaller
+  (which does not know this key). A list the person set themselves and the
+  join left alone is not removed.
+
 ## 0.29.0
 
 **`burrow hermes --join`: add a Burrow agent to a person's OWN Hermes, through

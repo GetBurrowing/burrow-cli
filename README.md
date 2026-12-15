@@ -1029,12 +1029,25 @@ A SEPARATE copy (`--install-hermes`) is refused `launcher_exists` while any
 failure from a child tool carries `error.last_lines` (its last 8 output
 lines, scrubbed by `src/scrub.ts`: `•••• hidden`).
 `--detach --json` reports `outcome: joined` and
-`join: {hermes_home, gateway: {state, pid, supervisor, label}, restart_needed, receipt}`.
+`join: {hermes_home, gateway: {state, pid, supervisor, label}, restart_needed, receipt, owner_trusted, owner_trust_reason}`.
 `--dry-run --json` writes nothing and prints
-`{contract_version, ok, hermes_home, gateway, restart_needed, receipt, wont_change, warnings, error}`;
+`{contract_version, ok, hermes_home, gateway, restart_needed, receipt, wont_change, owner_trusted, owner_trust_reason, warnings, error}`;
 each receipt entry is `{kind, path, keys?, mode?, package?}`, paths and
 names only. Replaced `.env` values are saved to
-`<root>/.burrow-hermes-join.json` (0600). `burrow harness --json --for-app`
+`<root>/.burrow-hermes-join.json` (0600), with `added_env`, the names the
+join created.
+**The owner is trusted (0.30.0).** A join asks core whose runtime this is
+(`GET /api/runtime/self`, the runtime token as the bearer, 5 s, no
+redirects) and adds that Burrow user id to `BURROW_TRUSTED_USER_IDS` in
+`.env`, keeping every id already listed there (or in the legacy
+`SUITE_TRUSTED_USER_IDS`), so the owner's messages reach Hermes as owner
+instructions rather than untrusted text. When core cannot say, the join
+still succeeds, writes no line and reports `owner_trusted: false` with
+`owner_trust_reason` (`not_deployed`, `no_owner`, `unauthorized`,
+`unreachable`, `bad_shape`, `token_unavailable`, `env_value_unwritable`).
+Remove deletes the name when the join created it and otherwise writes the
+earlier value back. Trust is read at join time: if the runtime later
+changes owner, join again (or Remove) to update it. `burrow harness --json --for-app`
 lists the person's own homes as `existing` on the hermes row, with
 `launchers_present`.
 

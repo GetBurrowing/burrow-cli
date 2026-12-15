@@ -41,7 +41,9 @@ import {
   MCP_SERVER_NAME,
   PLUGIN_NAME,
   TOOLSET_KEY,
+  TRUSTED_USER_IDS_ENV,
   envFileWithKey,
+  envFileWithoutKey,
   findHermesPython,
   hasFlag,
   hermesWriter,
@@ -59,8 +61,20 @@ import {
 /** The channel uninstaller's last stdout line on success (burrow-channel-hermes uninstall.sh). */
 export const UNINSTALLER_RESULT_LINE = "burrow-channel-hermes: uninstalled";
 
-/** The .env names the channel uninstaller removes (its ENV_KEYS): BURROW_ and legacy SUITE_. */
-export const CHANNEL_ENV_NAMES = /^(?:BURROW|SUITE)_(?:URL|RUNTIME_ID|RUNTIME_TOKEN_FILE|RUNTIME_TOKEN|ALLOW_ALL_USERS|ALLOWED_USERS)$/;
+/**
+ * The .env names that are Burrow's: the channel uninstaller's ENV_KEYS (BURROW_ and legacy SUITE_),
+ * plus BURROW_TRUSTED_USER_IDS, which a join writes (task 01a27a49) and Remove itself takes back out,
+ * because the uninstaller at the pinned ref does not.
+ */
+export const CHANNEL_ENV_NAMES = /^(?:(?:BURROW|SUITE)_(?:URL|RUNTIME_ID|RUNTIME_TOKEN_FILE|RUNTIME_TOKEN|ALLOW_ALL_USERS|ALLOWED_USERS)|BURROW_TRUSTED_USER_IDS)$/;
+
+/**
+ * Whether a channel .env name is Burrow's to remove for this join. The trusted list is the person's
+ * own unless this join added it or saved its prior value: one they set themselves is not Burrow's.
+ */
+function burrowsEnvName(name: string, touched: ReadonlySet<string>): boolean {
+  return CHANNEL_ENV_NAMES.test(name) && (name !== TRUSTED_USER_IDS_ENV || touched.has(name));
+}
 
 /** How long a restart waits for each of: a new gateway pid, then the channel's join line. */
 export const RESTART_WAIT_MS = 60_000;
@@ -348,7 +362,9 @@ export async function runJoinRemove(args: string[], deps: HermesDeps): Promise<n
     const tokenPath = tokenFilePath(home);
     const pluginDir = join(home, "plugins", PLUGIN_NAME);
     const configBefore = readHermesConfig(home);
-    const envBefore = envNonSecretValues(readText(envPath)).names.filter((n) => CHANNEL_ENV_NAMES.test(n));
+    const added = joinRec?.added_env ?? [];
+    const touched = new Set([...added, ...Object.keys(joinRec?.prior ?? {})]);
+    const envBefore = envNonSecretValues(readText(envPath)).names.filter((n) => burrowsEnvName(n, touched));
     if (existsSync(tokenPath)) doc.removed.push({ kind: "token_file", path: tokenPath });
     if (existsSync(pluginDir)) doc.removed.push({ kind: "channel_plugin", path: pluginDir });
     if (lookupKey(configBefore, `mcp_servers.${MCP_SERVER_NAME}`) !== undefined) {
@@ -381,17 +397,23 @@ export async function runJoinRemove(args: string[], deps: HermesDeps): Promise<n
       return fail("channel_uninstall_unparseable", `the burrow-channel-hermes uninstaller did not end with "${UNINSTALLER_RESULT_LINE}": ${lastLine(u.stdout)}`, 1, u);
     }
 
-    // (c) The .env values the join replaced, written back.
+    // (c) The .env names the join added, deleted (the uninstaller does not know BURROW_TRUSTED_USER_IDS),
+    // and the values it replaced, written back.
     const prior = Object.entries(joinRec?.prior ?? {});
-    if (prior.length > 0) {
-      let text = readText(envPath);
-      for (const [k, v] of prior) text = envFileWithKey(text, k, v);
-      const tmp = `${envPath}.burrow-${process.pid}`;
-      writeFileSync(tmp, text ?? "", { mode: 0o600 });
-      chmodSync(tmp, 0o600);
-      renameSync(tmp, envPath);
-      doc.restored_env_keys = prior.map(([k]) => k);
+    const before = readText(envPath);
+    let text = before;
+    for (const k of added) text = envFileWithoutKey(text, k);
+    for (const [k, v] of prior) text = envFileWithKey(text, k, v);
+    if (text !== before && text !== null) {
+      if (text === "" && record.env_existed === "0") rmSync(envPath, { force: true });
+      else {
+        const tmp = `${envPath}.burrow-${process.pid}`;
+        writeFileSync(tmp, text, { mode: 0o600 });
+        chmodSync(tmp, 0o600);
+        renameSync(tmp, envPath);
+      }
     }
+    doc.restored_env_keys = prior.map(([k]) => k);
 
     // (d) Verify. Untouched, config.yaml must be the pre-install copy, byte for byte (`restored`).
     // An edit made while joined is the person's: the uninstaller kept it (it never overwrites
@@ -427,7 +449,7 @@ export async function runJoinRemove(args: string[], deps: HermesDeps): Promise<n
       problems.push(`${configPath} still has the ${TOOLSET_KEY} value the join wrote`);
     }
     const restored = new Set(doc.restored_env_keys);
-    const leftover = envNonSecretValues(readText(envPath)).names.filter((n) => CHANNEL_ENV_NAMES.test(n) && !restored.has(n));
+    const leftover = envNonSecretValues(readText(envPath)).names.filter((n) => burrowsEnvName(n, new Set(added)) && !restored.has(n));
     if (leftover.length > 0) problems.push(`${envPath} still names ${leftover.join(", ")}`);
     if (problems.length > 0) {
       return fail("remove_incomplete", `Remove did not fully reverse the join (the joined record is kept, so it can be run again): ${problems.join("; ")}`, 1, u);
