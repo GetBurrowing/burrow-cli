@@ -52,6 +52,9 @@ import {
   runHermes,
   stampHermes,
   tokenFilePath,
+  fetchRuntimeOwner,
+  trustedUserIdsUnion,
+  TRUSTED_USER_IDS_ENV,
   appHumanSteps,
   MODEL_KEY_IN_ENV_WARNING,
   type HermesDeps,
@@ -236,6 +239,8 @@ function makeDeps(overrides: Partial<HermesDeps> = {}, env: Record<string, strin
     },
     tmux: fakeTmux().deps,
     self: ["/opt/suite/bun", "/opt/suite/src/cli.ts"],
+    // No test talks to a network: core answers 404 for /api/runtime/self (the route not deployed) unless a test says otherwise.
+    fetch: (async () => new Response("not found", { status: 404 })) as unknown as typeof fetch,
     execs,
     ...overrides,
   };
@@ -3235,6 +3240,318 @@ describe("--join stage 2: restart only under launchd, Remove reverses the join, 
     for (const secret of [planted, token]) {
       expect(scanTexts({ outs: outs.join(""), stderr: stderr.join(""), argv: argvs }, secret)).toEqual([]);
     }
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* --join trusts the runtime's owner (task 01a27a49 stage 2)                  */
+/* ------------------------------------------------------------------------- */
+
+describe("--join writes the owner's id into BURROW_TRUSTED_USER_IDS, and Remove takes it back out", () => {
+  const THEIR_CONFIG = [
+    "# my own Hermes",
+    "model:",
+    "  # the provider I pay for",
+    '  provider: "openrouter"',
+    "  default: 'anthropic/claude-x' # pinned",
+    "",
+    "terminal:",
+    "  backend: local",
+    "",
+  ].join("\n");
+  const RT = "hermes-01a27a49-rt";
+  /** Core emits lower case; served upper case here so the lower-casing is exercised. */
+  const OWNER = "0f5e2a8c-1b3d-4e6f-8a9b-0c1d2e3f4a5b";
+  const OTHER = "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d";
+  let theirs: string;
+
+  beforeAll(() => {
+    if (!existsSync(join(channelRepo, "uninstall.sh"))) {
+      copyFileSync(join(STUB_CHANNEL, "uninstall.sh"), join(channelRepo, "uninstall.sh"));
+      chmodSync(join(channelRepo, "uninstall.sh"), 0o755);
+      sh(["git", "add", "uninstall.sh"], channelRepo);
+      sh(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "stub uninstall"], channelRepo);
+      channelRef = sh(["git", "rev-parse", "HEAD"], channelRepo);
+    }
+  });
+
+  beforeEach(() => {
+    theirs = join(dir, "their-hermes");
+    hermesHome = theirs;
+    mkdirSync(theirs, { recursive: true });
+    writeFileSync(join(theirs, "config.yaml"), THEIR_CONFIG);
+    writeFileSync(join(home, "hermes-stub-knobs.json"), JSON.stringify({ roundtrip: "document", backups: "on" }));
+    writeFileSync(join(home, "installer-real-layout"), "");
+  });
+
+  const base = (): string[] => ["--root", root, "--hermes", STUB_HERMES, "--hermes-home", theirs, "--join"];
+  const joinArgs = (extra: string[] = []): string[] => [
+    ...base(),
+    "--burrow-url",
+    "https://suite.example.invalid",
+    "--runtime-id",
+    RT,
+    "--token-ref",
+    `file:${tokenPath}`,
+    ...extra,
+  ];
+
+  interface FakeCore {
+    fetch: typeof fetch;
+    calls: { url: string; authorization: string | null; redirect: string | undefined; hasSignal: boolean }[];
+  }
+
+  /** core's /api/runtime/self: `answer` builds the response (or throws, as a network failure does). */
+  function core(answer: () => Response | Promise<Response>): FakeCore {
+    const calls: FakeCore["calls"] = [];
+    const f = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const headers = new Headers(init?.headers);
+      calls.push({ url: String(input), authorization: headers.get("authorization"), redirect: init?.redirect, hasSignal: init?.signal !== undefined });
+      return await answer();
+    };
+    return { fetch: f as unknown as typeof fetch, calls };
+  }
+  const owned = (owner: unknown = OWNER.toUpperCase()) => core(() => Response.json({ runtime_id: RT, agent_id: "a", owner_user_id: owner }));
+
+  const noProbe: GatewayProbeDeps = {
+    userHome: "/nonexistent",
+    launchAgentsDir: "/nonexistent",
+    uid: 501,
+    psArgs: async () => null,
+    launchctlPrint: async () => ({ exitCode: 113, stdout: "" }),
+  };
+
+  function collect() {
+    const lines: string[] = [];
+    return { lines, stdout: (t: string) => void lines.push(t), doc: <T = HermesDetachDocument>() => JSON.parse(lines.join("")) as T };
+  }
+
+  async function joinWith(c: FakeCore, extraEnv: string | null = null): Promise<{ code: number; doc: HermesDetachDocument; text: string }> {
+    makeManagedPython({ mcpPresent: true });
+    if (extraEnv !== null) {
+      writeFileSync(join(theirs, ".env"), extraEnv);
+      chmodSync(join(theirs, ".env"), 0o600);
+    }
+    const o = collect();
+    const code = await runHermes(joinArgs(["--detach", "--json"]), makeDeps({ stdout: o.stdout, sleep: async () => {}, gatewayProbe: noProbe, fetch: c.fetch }));
+    return { code, doc: o.doc(), text: o.lines.join("") };
+  }
+
+  async function removeNow(): Promise<{ code: number; doc: JoinRemoveDocument; text: string }> {
+    const o = collect();
+    const code = await runHermes([...base(), "--remove", "--json"], makeDeps({ stdout: o.stdout, gatewayProbe: noProbe }));
+    return { code, doc: o.doc<JoinRemoveDocument>(), text: o.lines.join("") };
+  }
+
+  const envText = (): string | null => (existsSync(join(theirs, ".env")) ? readFileSync(join(theirs, ".env"), "utf8") : null);
+  const envValue = (name: string): string | undefined => {
+    for (const line of (envText() ?? "").split("\n")) {
+      const m = /^([A-Z_]+)=(.*)$/.exec(line);
+      if (m?.[1] === name) return m[2];
+    }
+    return undefined;
+  };
+  const sha256 = (b: Buffer | string): string => createHash("sha256").update(b).digest("hex");
+  const savedRecord = () => JSON.parse(readFileSync(join(root, ".burrow-hermes-join.json"), "utf8")) as { prior: Record<string, string>; added_env?: string[] };
+
+  test("OWNER TRUSTED: the owner's id (lower case) is written, asked once with the runtime token as the bearer, listed by NAME only", async () => {
+    const c = owned();
+    const { code, doc, text } = await joinWith(c);
+    expect(code).toBe(0);
+    expect(doc.outcome).toBe("joined");
+    expect(doc.join).toMatchObject({ owner_trusted: true, owner_trust_reason: null });
+    expect(envValue(TRUSTED_USER_IDS_ENV)).toBe(OWNER);
+    // Only the BURROW_ name is written.
+    expect(envValue("SUITE_TRUSTED_USER_IDS")).toBeUndefined();
+    expect(statSync(join(theirs, ".env")).mode & 0o777).toBe(0o600);
+    // One request, to the suite origin, bearer = the runtime token, no redirects followed, bounded.
+    expect(c.calls).toHaveLength(1);
+    expect(c.calls[0]).toEqual({ url: "https://suite.example.invalid/api/runtime/self", authorization: `Bearer ${token}`, redirect: "manual", hasSignal: true });
+    // The receipt names the key; the owner id (the value) is in no document.
+    expect(doc.join?.receipt.find((r) => r.kind === "env_keys")?.keys).toContain(TRUSTED_USER_IDS_ENV);
+    expect(text).not.toContain(OWNER);
+    // Recorded for Remove as a name this join ADDED.
+    expect(savedRecord().added_env).toEqual([TRUSTED_USER_IDS_ENV]);
+    expect(stderr.join("")).not.toContain("was not added to");
+  });
+
+  test("UNION: a pre-existing trusted id is kept and the owner is appended (the person's list is never narrowed)", async () => {
+    const { code, doc } = await joinWith(owned(), `${TRUSTED_USER_IDS_ENV}=${OTHER}\nOTHER=kept\n`);
+    expect(code).toBe(0);
+    expect(doc.join?.owner_trusted).toBe(true);
+    expect(envValue(TRUSTED_USER_IDS_ENV)).toBe(`${OTHER},${OWNER}`);
+    // The person's own value is saved for Remove, as a prior value (not an added name).
+    expect(savedRecord().prior[TRUSTED_USER_IDS_ENV]).toBe(OTHER);
+    expect(savedRecord().added_env).toBeUndefined();
+    expect(doc.join?.receipt.find((r) => r.kind === "replaces_env_key")?.keys).toContain(TRUSTED_USER_IDS_ENV);
+  });
+
+  test("an owner already in the list: nothing is written, owner_trusted true", async () => {
+    const env = `${TRUSTED_USER_IDS_ENV}=${OTHER},${OWNER}\n`;
+    const { code, doc } = await joinWith(owned(), env);
+    expect(code).toBe(0);
+    expect(doc.join).toMatchObject({ owner_trusted: true, owner_trust_reason: null });
+    expect(envValue(TRUSTED_USER_IDS_ENV)).toBe(`${OTHER},${OWNER}`);
+    expect(doc.join?.receipt.find((r) => r.kind === "env_keys")?.keys ?? []).not.toContain(TRUSTED_USER_IDS_ENV);
+  });
+
+  test("LEGACY: only SUITE_TRUSTED_USER_IDS set: its ids and the owner go to the BURROW_ name; the SUITE_ line is untouched", async () => {
+    const { code } = await joinWith(owned(), `SUITE_TRUSTED_USER_IDS=${OTHER}\n`);
+    expect(code).toBe(0);
+    expect(envValue(TRUSTED_USER_IDS_ENV)).toBe(`${OTHER},${OWNER}`);
+    expect(envValue("SUITE_TRUSTED_USER_IDS")).toBe(OTHER);
+  });
+
+  test("OWNER UNKNOWN: 404 / null / 401 / not a UUID / timeout each join fine, write no line, and say why on one stderr line", async () => {
+    const timeout = () => {
+      throw new DOMException("The operation timed out.", "TimeoutError");
+    };
+    const cases: [string, FakeCore][] = [
+      ["not_deployed", core(() => new Response("not found", { status: 404 }))],
+      ["no_owner", owned(null)],
+      ["unauthorized", core(() => Response.json({ error: "unauthorized" }, { status: 401 }))],
+      ["bad_shape", owned("Owner Display Name")],
+      ["unreachable", core(timeout)],
+    ];
+    for (const [reason, c] of cases) {
+      stderr.length = 0;
+      const { code, doc, text } = await joinWith(c);
+      expect(`${reason} ${code}`).toBe(`${reason} 0`);
+      expect(doc.join).toMatchObject({ owner_trusted: false, owner_trust_reason: reason });
+      expect(envValue(TRUSTED_USER_IDS_ENV)).toBeUndefined();
+      expect(c.calls).toHaveLength(1);
+      const lines = stderr.join("").split("\n").filter((l) => l.includes(TRUSTED_USER_IDS_ENV));
+      expect(lines).toEqual([expect.stringContaining(`(${reason})`)]);
+      expect(text).not.toContain("Owner Display Name");
+    }
+  });
+
+  test("fetchRuntimeOwner: a hung core times out (unreachable), a redirect is not followed, a ws URL maps to its https origin", async () => {
+    const hung = (async (_u: unknown, init?: RequestInit) =>
+      await new Promise<Response>((_res, rej) => init?.signal?.addEventListener("abort", () => rej(new DOMException("timed out", "TimeoutError"))))) as unknown as typeof fetch;
+    expect(await fetchRuntimeOwner("https://suite.example.invalid", "t", hung, 50)).toEqual({ ok: false, reason: "unreachable" });
+    const redirect = core(() => new Response(null, { status: 302, headers: { location: "https://elsewhere.example.invalid/" } }));
+    expect(await fetchRuntimeOwner("https://suite.example.invalid", "t", redirect.fetch)).toEqual({ ok: false, reason: "unreachable" });
+    expect(redirect.calls[0]?.redirect).toBe("manual");
+    const ws = owned();
+    expect(await fetchRuntimeOwner("wss://suite.example.invalid/runtime/ws", "t", ws.fetch)).toEqual({ ok: true, owner: OWNER });
+    expect(ws.calls[0]?.url).toBe("https://suite.example.invalid/api/runtime/self");
+    expect(await fetchRuntimeOwner("https://suite.example.invalid", "t", core(() => new Response("<html>", { status: 200 })).fetch)).toEqual({ ok: false, reason: "bad_shape" });
+    expect(await fetchRuntimeOwner("https://suite.example.invalid", "t", core(() => Response.json({}, { status: 500 })).fetch)).toEqual({ ok: false, reason: "unreachable" });
+  });
+
+  test("trustedUserIdsUnion keeps order, drops duplicates (any case), and refuses an unwritable entry", () => {
+    expect(trustedUserIdsUnion(undefined, undefined, OWNER)).toBe(OWNER);
+    expect(trustedUserIdsUnion(` ${OTHER} ,,${OTHER.toUpperCase()}`, undefined, OWNER)).toBe(`${OTHER},${OWNER}`);
+    expect(trustedUserIdsUnion("", OTHER, OWNER)).toBe(`${OTHER},${OWNER}`);
+    expect(trustedUserIdsUnion(OWNER.toUpperCase(), undefined, OWNER)).toBe(OWNER.toUpperCase());
+    expect(trustedUserIdsUnion("a b", undefined, OWNER)).toBeNull();
+  });
+
+  test("DRY RUN plans the key by NAME, asks core exactly once, and writes nothing", async () => {
+    makeManagedPython({ mcpPresent: true });
+    const c = owned();
+    const o = collect();
+    expect(await runHermes(joinArgs(["--dry-run", "--json"]), makeDeps({ stdout: o.stdout, gatewayProbe: noProbe, fetch: c.fetch }))).toBe(0);
+    const d = o.doc<JoinDryRunDocument>();
+    expect(d).toMatchObject({ ok: true, owner_trusted: true, owner_trust_reason: null });
+    expect(d.receipt.find((r) => r.kind === "env_keys")?.keys).toContain(TRUSTED_USER_IDS_ENV);
+    expect(c.calls).toHaveLength(1);
+    expect(existsSync(join(theirs, ".env"))).toBe(false);
+    expect(o.lines.join("")).not.toContain(OWNER);
+    // And a dry run against a core without the route plans no key and says why.
+    const c404 = core(() => new Response("", { status: 404 }));
+    const o2 = collect();
+    expect(await runHermes(joinArgs(["--dry-run", "--json"]), makeDeps({ stdout: o2.stdout, gatewayProbe: noProbe, fetch: c404.fetch }))).toBe(0);
+    const d2 = o2.doc<JoinDryRunDocument>();
+    expect(d2).toMatchObject({ ok: true, owner_trusted: false, owner_trust_reason: "not_deployed" });
+    expect(d2.receipt.find((r) => r.kind === "env_keys")?.keys ?? []).not.toContain(TRUSTED_USER_IDS_ENV);
+    expect(c404.calls).toHaveLength(1);
+  });
+
+  test("NO TOKEN IN OUTPUT: the runtime token is in no stdout, stderr or json document of a join, a dry run, a failed lookup or Remove", async () => {
+    const outs: string[] = [];
+    const deps = (c: FakeCore) => makeDeps({ stdout: (t) => void outs.push(t), sleep: async () => {}, gatewayProbe: noProbe, fetch: c.fetch });
+    makeManagedPython({ mcpPresent: true });
+    const ok = owned();
+    expect(await runHermes(joinArgs(["--dry-run", "--json"]), deps(ok))).toBe(0);
+    expect(await runHermes(joinArgs(["--detach", "--json"]), deps(ok))).toBe(0);
+    const denied = core(() => new Response(`no runtime for Bearer ${token}`, { status: 401 }));
+    expect(await runHermes(joinArgs(["--detach", "--json"]), deps(denied))).toBe(0);
+    expect(await runHermes([...base(), "--remove", "--json"], deps(ok))).toBe(0);
+    // Positive control: the token WAS used, as the bearer of each request.
+    expect([...ok.calls, ...denied.calls].map((c) => c.authorization)).toEqual([`Bearer ${token}`, `Bearer ${token}`, `Bearer ${token}`]);
+    expect(scanTexts({ outs: outs.join(""), stderr: stderr.join("") }, token)).toEqual([]);
+  });
+
+  test("REMOVE, key absent before the join: the trusted line is gone and .env is byte-equal to its pre-join state", async () => {
+    const pre = "OTHER=kept\n";
+    const { code } = await joinWith(owned(), pre);
+    expect(code).toBe(0);
+    expect(envValue(TRUSTED_USER_IDS_ENV)).toBe(OWNER);
+    const r = await removeNow();
+    expect(r.doc.error).toBeNull();
+    expect(r.code).toBe(0);
+    expect(envValue(TRUSTED_USER_IDS_ENV)).toBeUndefined();
+    expect(envText()).toBe(pre);
+    expect(r.doc.removed.find((e) => e.kind === "env_keys")?.keys).toContain(TRUSTED_USER_IDS_ENV);
+    expect(r.text).not.toContain(OWNER);
+  });
+
+  test("REMOVE, no .env before the join: the .env the join created is gone again", async () => {
+    const { code } = await joinWith(owned());
+    expect(code).toBe(0);
+    expect(envValue(TRUSTED_USER_IDS_ENV)).toBe(OWNER);
+    const r = await removeNow();
+    expect(r.doc.error).toBeNull();
+    expect(r.code).toBe(0);
+    expect(existsSync(join(theirs, ".env"))).toBe(false);
+  });
+
+  test("REMOVE RESTORES THE PRIOR TRUSTED VALUE byte for byte", async () => {
+    const pre = `OTHER=kept\n${TRUSTED_USER_IDS_ENV}=${OTHER}\nLAST=1\n`;
+    const { code } = await joinWith(owned(), pre);
+    expect(code).toBe(0);
+    expect(envValue(TRUSTED_USER_IDS_ENV)).toBe(`${OTHER},${OWNER}`);
+    const r = await removeNow();
+    expect(r.doc.error).toBeNull();
+    expect(r.code).toBe(0);
+    expect(r.doc.restored_env_keys).toContain(TRUSTED_USER_IDS_ENV);
+    expect(sha256(envText() ?? "")).toBe(sha256(pre));
+  });
+
+  test("a trusted list the person set themselves, untouched by the join (owner unknown), survives Remove", async () => {
+    const pre = `${TRUSTED_USER_IDS_ENV}=${OTHER}\n`;
+    const { code } = await joinWith(core(() => new Response("", { status: 404 })), pre);
+    expect(code).toBe(0);
+    const r = await removeNow();
+    expect(r.doc.error).toBeNull();
+    expect(r.code).toBe(0);
+    expect(envText()).toBe(pre);
+    expect(r.doc.removed.find((e) => e.kind === "env_keys")?.keys ?? []).not.toContain(TRUSTED_USER_IDS_ENV);
+  });
+
+  test("config.yaml: the model block is unchanged by the join, and the whole file is back after Remove", async () => {
+    const before = readFileSync(join(theirs, "config.yaml"));
+    const { code } = await joinWith(owned());
+    expect(code).toBe(0);
+    const joined = readFileSync(join(theirs, "config.yaml"), "utf8");
+    expect(joined).not.toBe(before.toString());
+    expect(modelBlockSha(joined)).toBe(modelBlockSha(before.toString()));
+    const r = await removeNow();
+    expect(r.code).toBe(0);
+    expect(r.doc.config).toBe("restored");
+    expect(sha256(readFileSync(join(theirs, "config.yaml")))).toBe(sha256(before));
+  });
+
+  test("the JOIN GUARD still restores with the owner known, and no trust line is written", async () => {
+    const before = readFileSync(join(theirs, "config.yaml"));
+    writeFileSync(join(home, "hermes-stub-knobs.json"), JSON.stringify({ roundtrip: "document", backups: "on", textRegex: [["'anthropic/claude-x'", "", "'someone-elses-model'"]] }));
+    const { code, doc } = await joinWith(owned());
+    expect(code).toBe(1);
+    expect(doc.error?.code).toBe("model_block_changed");
+    expect(readFileSync(join(theirs, "config.yaml")).equals(before)).toBe(true);
+    expect(envValue(TRUSTED_USER_IDS_ENV)).toBeUndefined();
   });
 });
 

@@ -971,6 +971,8 @@ export interface HermesDeps {
   sleep?(ms: number): Promise<void>;
   /** How `--join` reads the person's gateway (src/hermes_existing.ts). Absent: real `ps` and `launchctl`. */
   gatewayProbe?: GatewayProbeDeps;
+  /** How `--join` asks core whose runtime this is ({@link fetchRuntimeOwner}). Absent: the global fetch. */
+  fetch?: typeof fetch;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1011,12 +1013,114 @@ export const WHOLE_HERMES_KEYS: readonly string[] = HEADLESS_CONFIG_DEFAULTS.map
 export const JOIN_PRIOR_FILE = ".burrow-hermes-join.json";
 
 /** The .env names whose prior values a join saves. Never a *TOKEN* name. */
-export const JOIN_PRIOR_ENV = /^(?:BURROW|SUITE)_(?:URL|RUNTIME_ID|ALLOW_ALL_USERS|ALLOWED_USERS)$/;
+export const JOIN_PRIOR_ENV = /^(?:BURROW|SUITE)_(?:URL|RUNTIME_ID|ALLOW_ALL_USERS|ALLOWED_USERS|TRUSTED_USER_IDS)$/;
 
-/** `<root>/.burrow-hermes-join.json`: the .env values a join replaced, and the toolset value it wrote. Never a token. */
+/* ------------------------------------------------------------------------- */
+/* --join: trust the runtime's owner (task 01a27a49)                          */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The .env name the channel reads its trusted Burrow user ids from (a comma
+ * list; burrow-channel-hermes config.py, env first). Messages from those ids
+ * arrive as owner instructions instead of inside the untrusted envelope. A
+ * join writes only this BURROW_ name, never the legacy SUITE_ one.
+ */
+export const TRUSTED_USER_IDS_ENV = "BURROW_TRUSTED_USER_IDS";
+const LEGACY_TRUSTED_USER_IDS_ENV = "SUITE_TRUSTED_USER_IDS";
+
+/** Core's answer to "whose runtime is this", keyed on the runtime token (core task 01a27a49 stage 1). */
+export const RUNTIME_SELF_PATH = "/api/runtime/self";
+export const RUNTIME_SELF_TIMEOUT_MS = 5_000;
+
+/**
+ * Why the owner was not trusted: `not_deployed` (404: core predates the
+ * route), `no_owner` (the runtime has none), `unauthorized` (401/403),
+ * `unreachable` (network, timeout, any other status), `bad_shape` (the
+ * answer is not a UUID), `token_unavailable` (the runtime token could not be
+ * read for the request), `env_value_unwritable` (the existing trusted list
+ * holds a value .env cannot carry unquoted, so it is left alone).
+ */
+export type OwnerTrustReason = "not_deployed" | "no_owner" | "unreachable" | "unauthorized" | "bad_shape" | "token_unavailable" | "env_value_unwritable";
+
+export type RuntimeOwner = { ok: true; owner: string } | { ok: false; reason: OwnerTrustReason };
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * `GET <suite origin>/api/runtime/self` with the runtime token as the bearer:
+ * the owner's Burrow user id (lower case), or a typed reason. Core is the
+ * authority on who owns the runtime; nothing here trusts a display name.
+ * Bounded (5 s), follows no redirect, and never puts the token in a returned
+ * value: every failure is a reason code, not an error string.
+ */
+export async function fetchRuntimeOwner(
+  suiteUrl: string,
+  token: string,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs: number = RUNTIME_SELF_TIMEOUT_MS,
+): Promise<RuntimeOwner> {
+  let url: string;
+  try {
+    const origin = new URL(suiteUrl.replace(/^ws(s?):/i, "http$1:")).origin;
+    if (!/^https?:/.test(origin)) return { ok: false, reason: "unreachable" };
+    url = `${origin}${RUNTIME_SELF_PATH}`;
+  } catch {
+    return { ok: false, reason: "unreachable" };
+  }
+  let res: Response;
+  try {
+    res = await fetchImpl(url, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch {
+    return { ok: false, reason: "unreachable" };
+  }
+  if (res.status === 404) return { ok: false, reason: "not_deployed" };
+  if (res.status === 401 || res.status === 403) return { ok: false, reason: "unauthorized" };
+  if (res.status !== 200) return { ok: false, reason: "unreachable" };
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    return { ok: false, reason: "bad_shape" };
+  }
+  if (body === null || typeof body !== "object" || !("owner_user_id" in body)) return { ok: false, reason: "bad_shape" };
+  const owner = (body as Record<string, unknown>).owner_user_id;
+  if (owner === null) return { ok: false, reason: "no_owner" };
+  if (typeof owner !== "string") return { ok: false, reason: "bad_shape" };
+  const lower = owner.trim().toLowerCase();
+  if (!UUID_RE.test(lower)) return { ok: false, reason: "bad_shape" };
+  return { ok: true, owner: lower };
+}
+
+/**
+ * The trusted list after a join: the ids already in BURROW_TRUSTED_USER_IDS
+ * (or, when only the legacy SUITE_ name is set, its ids), in their order, plus
+ * the owner when not already there. Never narrows a person's own list. Null
+ * when an existing entry cannot be written back unquoted (left alone).
+ */
+export function trustedUserIdsUnion(burrow: string | undefined, legacy: string | undefined, owner: string): string | null {
+  const base = burrow !== undefined && burrow.trim() !== "" ? burrow : (legacy ?? "");
+  const items: string[] = [];
+  for (const raw of base.split(",")) {
+    const item = raw.trim();
+    if (item === "" || items.some((i) => i.toLowerCase() === item.toLowerCase())) continue;
+    if (/[\s#"'\\]/.test(item)) return null;
+    items.push(item);
+  }
+  if (!items.some((i) => i.toLowerCase() === owner)) items.push(owner);
+  return items.join(",");
+}
+
+/** `<root>/.burrow-hermes-join.json`: the .env values a join replaced, the names it added, and the toolset value it wrote. Never a token. */
 export interface JoinRecord {
   hermes_home: string;
   prior: Record<string, string>;
+  /** .env names that did not exist before the join and that the join itself wrote (Remove deletes them). */
+  added_env: string[];
   toolset?: unknown;
 }
 
@@ -1027,9 +1131,11 @@ export function readJoinRecord(root: string): JoinRecord | null {
     const prior: Record<string, string> = {};
     const raw = doc.prior !== null && typeof doc.prior === "object" ? (doc.prior as Record<string, unknown>) : {};
     for (const [k, v] of Object.entries(raw)) if (typeof v === "string" && JOIN_PRIOR_ENV.test(k)) prior[k] = v;
+    const added = Array.isArray(doc.added_env) ? doc.added_env.filter((k): k is string => typeof k === "string" && JOIN_PRIOR_ENV.test(k) && !(k in prior)) : [];
     return {
       hermes_home: typeof doc.hermes_home === "string" ? doc.hermes_home : "",
       prior,
+      added_env: [...new Set(added)],
       ...("toolset" in doc ? { toolset: doc.toolset } : {}),
     };
   } catch {
@@ -1207,6 +1313,8 @@ interface WriterState {
   /** `--join`: the .env names a join would change, and those of them whose existing value it replaces. */
   joinEnvChanges: string[];
   joinEnvReplaced: string[];
+  /** `--join`: core's answer for the runtime's owner, asked once per run (null until asked). */
+  owner: RuntimeOwner | null;
 }
 
 function childEnvFor(deps: HermesDeps, home: string): Record<string, string> {
@@ -1299,6 +1407,15 @@ function assertEnvValue(name: string, value: string): void {
   }
 }
 
+/** `text` without any line setting `key` (the inverse of {@link envFileWithKey}); unchanged when no line names it. */
+export function envFileWithoutKey(text: string | null, key: string): string | null {
+  if (text === null) return null;
+  const re = new RegExp(`^\\s*(export\\s+)?${key}\\s*=`);
+  const lines = text.split("\n");
+  const kept = lines.filter((line) => !re.test(line));
+  return kept.length === lines.length ? text : kept.join("\n");
+}
+
 export function envFileWithKey(text: string | null, key: string, value: string): string {
   const re = new RegExp(`^\\s*(export\\s+)?${key}\\s*=`);
   const lines = text === null || text === "" ? [] : text.replace(/\n$/, "").split("\n");
@@ -1357,6 +1474,7 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     receiptBefore: null,
     joinEnvChanges: [],
     joinEnvReplaced: [],
+    owner: null,
   };
   /** One warning, with the stable code the detach document carries for it. */
   const warn = (code: string, message: string): void => {
@@ -1780,7 +1898,10 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
         const current = envKeyValue(existsSync(envPath) ? readFileSync(envPath, "utf8") : null, MODEL_KEY_ENV);
         actions.push(planned("env_key", `${envPath}:${MODEL_KEY_ENV}`, current === undefined ? absent : current === value ? "unchanged" : "repaired"));
       }
-      if (o.join) planJoin(inputs, actions, config);
+      if (o.join) {
+        await askOwner(inputs);
+        planJoin(inputs, actions, config);
+      }
       return actions;
     },
 
@@ -1902,6 +2023,9 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     state.joinEnvChanges = Object.keys(expected).filter((k) => current[k] !== expected[k]);
     // The installer also removes a token line an older install left in .env (by name; its value is never read here).
     state.joinEnvChanges.push(...names.filter((n) => /^(?:BURROW|SUITE)_RUNTIME_TOKEN$/.test(n)));
+    // The owner's id, unioned into the trusted list (by NAME in every receipt; the value is never listed).
+    const trusted = trustedNext(current);
+    if (trusted !== null && trusted !== current[TRUSTED_USER_IDS_ENV]) state.joinEnvChanges.push(TRUSTED_USER_IDS_ENV);
     state.joinEnvReplaced = state.joinEnvChanges.filter((k) => JOIN_PRIOR_ENV.test(k) && current[k] !== undefined);
     const toolsetPlanned = actions.some((a) => a.kind === "config_set" && a.target === TOOLSET_KEY && a.outcome !== "unchanged");
     if (state.joinEnvReplaced.length > 0 || toolsetPlanned) {
@@ -1934,6 +2058,61 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
     state.receipt = receipt;
   }
 
+  /**
+   * `--join`: ask core, once per run, whose runtime this is. The token is the
+   * one the stamp resolved (a keychain value already in memory), or read here
+   * from its ref; it goes only into the request's Authorization header and is
+   * added to the redaction list first.
+   */
+  async function askOwner(inputs: StampInputs): Promise<void> {
+    if (state.owner !== null) return;
+    let token = inputs.tokenValue;
+    if (token === undefined) {
+      try {
+        token = await resolveTokenRef(inputs.tokenRef, deps.resolve);
+      } catch {
+        state.owner = { ok: false, reason: "token_unavailable" };
+        return;
+      }
+    }
+    if (token === "") {
+      state.owner = { ok: false, reason: "token_unavailable" };
+      return;
+    }
+    if (!state.secrets.includes(token)) state.secrets.push(token);
+    state.owner = await fetchRuntimeOwner(inputs.suiteUrl, token, deps.fetch ?? fetch);
+  }
+
+  /** The trusted list a join writes for these current .env values, or null when the owner is unknown (or the list is unwritable). */
+  function trustedNext(current: Record<string, string>): string | null {
+    const owner = state.owner;
+    if (owner === null || !owner.ok) return null;
+    const next = trustedUserIdsUnion(current[TRUSTED_USER_IDS_ENV], current[LEGACY_TRUSTED_USER_IDS_ENV], owner.owner);
+    if (next === null) state.owner = { ok: false, reason: "env_value_unwritable" };
+    return next;
+  }
+
+  /**
+   * `--join` apply, after the installer and before the guard's last check:
+   * union the owner's id into BURROW_TRUSTED_USER_IDS in .env (0600, tmp +
+   * rename). Re-read at write time, so the union is over what .env holds now.
+   * Returns whether the name existed before this write.
+   */
+  function writeOwnerTrust(): { wrote: boolean; existed: boolean } {
+    const envPath = join(opts().hermesHome, ".env");
+    const text = readTextOrNull(envPath);
+    const { names, values } = envNonSecretValues(text);
+    const next = trustedNext(values);
+    const existed = names.includes(TRUSTED_USER_IDS_ENV);
+    if (next === null || next === values[TRUSTED_USER_IDS_ENV]) return { wrote: false, existed };
+    assertEnvValue(TRUSTED_USER_IDS_ENV, next);
+    const tmp = `${envPath}.burrow-${process.pid}`;
+    writeFileSync(tmp, envFileWithKey(text, TRUSTED_USER_IDS_ENV, next), { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, envPath);
+    return { wrote: true, existed };
+  }
+
   /** The prior-value names' current values in a home's .env. */
   function joinPriorValues(home: string): Record<string, string> {
     const { values } = envNonSecretValues(readTextOrNull(join(home, ".env")));
@@ -1946,20 +2125,24 @@ export function hermesWriter(ctx: { opts: HermesOptions | null }, deps: HermesDe
    * earliest saved value of a name is kept: it is the person's own.
    */
   function finishJoin(guard: JoinGuard, before: Record<string, string>, actions: StampAction[]): void {
+    const trust = writeOwnerTrust();
     guard.check();
     const o = opts();
     const after = joinPriorValues(o.hermesHome);
-    const replaced = Object.keys(before).filter((k) => after[k] !== before[k]);
+    const existing = readJoinRecord(o.root);
+    // A name an earlier join ADDED is not the person's: its value is never saved as a prior one.
+    const replaced = Object.keys(before).filter((k) => after[k] !== before[k] && !(existing?.added_env ?? []).includes(k));
+    const addedNow = trust.wrote && !trust.existed ? [TRUSTED_USER_IDS_ENV] : [];
     // The toolset value THIS join wrote: Remove unsets the key only while it still holds exactly this.
     const ts = actions.find((x) => x.kind === "config_set" && x.target === TOOLSET_KEY && x.applied && x.outcome !== "unchanged");
     const toolsetWritten = ts === undefined ? undefined : lookupKey(readHermesConfig(o.hermesHome), TOOLSET_KEY);
     const path = join(o.root, JOIN_PRIOR_FILE);
-    const existing = readJoinRecord(o.root);
-    if (replaced.length === 0 && toolsetWritten === undefined) return;
+    if (replaced.length === 0 && addedNow.length === 0 && toolsetWritten === undefined) return;
     const prior: Record<string, string> = { ...(existing?.prior ?? {}) };
     for (const k of replaced) if (!(k in prior)) prior[k] = before[k] as string;
+    const added = [...new Set([...(existing?.added_env ?? []), ...addedNow])].filter((k) => !(k in prior));
     const toolset = toolsetWritten ?? existing?.toolset;
-    const body = `${JSON.stringify({ hermes_home: o.hermesHome, prior, ...(toolset === undefined ? {} : { toolset }) }, null, 2)}\n`;
+    const body = `${JSON.stringify({ hermes_home: o.hermesHome, prior, ...(added.length > 0 ? { added_env: added } : {}), ...(toolset === undefined ? {} : { toolset }) }, null, 2)}\n`;
     mkdirSync(o.root, { recursive: true });
     const tmp = `${path}.tmp-${process.pid}`;
     writeFileSync(tmp, body, { mode: 0o600 });
@@ -2384,6 +2567,14 @@ export interface JoinDocumentPart {
   /** True when the gateway is running and any channel part changed: it loads the channel only at start. */
   restart_needed: boolean;
   receipt: JoinReceiptEntry[];
+  /**
+   * (task 01a27a49, additive) Whether the runtime's owner, as core names it,
+   * is in BURROW_TRUSTED_USER_IDS after this join, so their messages arrive
+   * as owner instructions. False is not a failure: the join still succeeded.
+   */
+  owner_trusted: boolean;
+  /** Why not, when `owner_trusted` is false; null when it is true. */
+  owner_trust_reason: OwnerTrustReason | null;
 }
 
 /** One stamp warning, with a stable code the app can key its copy on. */
@@ -2448,6 +2639,9 @@ export interface JoinDryRunDocument {
   restart_needed: boolean;
   receipt: JoinReceiptEntry[];
   wont_change: string[];
+  /** (task 01a27a49, additive) Whether the join WOULD trust the runtime's owner; see {@link JoinDocumentPart}. */
+  owner_trusted: boolean;
+  owner_trust_reason: OwnerTrustReason | null;
   warnings: DetachWarning[];
   /** `last_lines` and `paths` (0.29.0, additive) as the stamp reports them (StampError). */
   error: StampError | null;
@@ -2456,6 +2650,20 @@ export interface JoinDryRunDocument {
 /** Whether a receipt changes the channel itself (a running gateway must restart to load it). */
 export function receiptChangesChannel(receipt: readonly JoinReceiptEntry[]): boolean {
   return receipt.some((r) => CHANNEL_RECEIPT_KINDS.includes(r.kind));
+}
+
+/** `owner_trusted` / `owner_trust_reason` from what the writer learned (a run that never asked is `unreachable`). */
+export function ownerTrust(owner: RuntimeOwner | null): { owner_trusted: boolean; owner_trust_reason: OwnerTrustReason | null } {
+  if (owner === null) return { owner_trusted: false, owner_trust_reason: "unreachable" };
+  return owner.ok ? { owner_trusted: true, owner_trust_reason: null } : { owner_trusted: false, owner_trust_reason: owner.reason };
+}
+
+/** The one stderr line for an owner left untrusted, naming the reason. Never a value. */
+export function ownerUntrustedLine(reason: OwnerTrustReason): string {
+  return (
+    `${CLI_NAME}: the runtime's owner was not added to ${TRUSTED_USER_IDS_ENV} (${reason}); ` +
+    `their messages arrive as untrusted text until a later join can read the owner\n`
+  );
 }
 
 /** The human step a joined agent leaves when the person's gateway must restart. Never a command. */
@@ -2474,6 +2682,8 @@ async function runJoinDryRun(args: string[], deps: HermesDeps): Promise<number> 
     restart_needed: false,
     receipt: [],
     wont_change: [...JOIN_WONT_CHANGE],
+    owner_trusted: false,
+    owner_trust_reason: null,
     warnings: [],
     error: null,
   };
@@ -2488,6 +2698,8 @@ async function runJoinDryRun(args: string[], deps: HermesDeps): Promise<number> 
     doc.hermes_home = home;
     doc.gateway = await probeGateway(home, deps.gatewayProbe ?? liveGatewayProbeDeps(deps.env));
     doc.receipt = writer.joinReceipt(false);
+    Object.assign(doc, ownerTrust(writer.state.owner));
+    if (doc.owner_trust_reason !== null) deps.stderr(ownerUntrustedLine(doc.owner_trust_reason));
     doc.restart_needed = doc.gateway.state === "running" && receiptChangesChannel(doc.receipt);
     if (doc.gateway.state === "running") doc.receipt.push({ kind: "restart", path: home });
   }
@@ -2699,12 +2911,14 @@ async function finishJoinRun(
   const receipt = writer.joinReceipt(true);
   const restartNeeded = gateway.state === "running" && receiptChangesChannel(receipt);
   if (restartNeeded) receipt.push({ kind: "restart", path: home });
+  const trust = ownerTrust(writer.state.owner);
+  if (trust.owner_trust_reason !== null) deps.stderr(ownerUntrustedLine(trust.owner_trust_reason));
   report({
     session: null,
     state: "none",
     created: false,
     outcome: "joined",
-    join: { hermes_home: home, gateway, restart_needed: restartNeeded, receipt },
+    join: { hermes_home: home, gateway, restart_needed: restartNeeded, receipt, ...trust },
     human_steps: restartNeeded ? [restartStep(home)] : [],
   });
   deps.stderr(
