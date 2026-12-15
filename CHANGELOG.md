@@ -10,6 +10,18 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.30.1
+
+**The channel is pinned to burrow-channel-hermes 0.6.0** (`HERMES_CHANNEL_REF`
+01fc729d, PR #15). A patch: no CLI behaviour changes.
+
+- With 0.6.0 a trusted owner can run `/new`, `/reset` and `/model` from Burrow
+  in a joined Hermes (`/new` asks to confirm in chat). 0.30.0's `--join` already
+  writes the owner into `BURROW_TRUSTED_USER_IDS`; until this pin, the installed
+  channel (0.5.2) ignored those commands.
+- Its install.sh, uninstall.sh and burrow_client.py are byte-identical to
+  0.5.2's, and no gateway.log line `burrow status` folds changed.
+
 ## 0.30.0
 
 **`burrow hermes --join` trusts the runtime's owner.** A new capability, so a

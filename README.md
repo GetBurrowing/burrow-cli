@@ -1047,7 +1047,9 @@ still succeeds, writes no line and reports `owner_trusted: false` with
 `unreachable`, `bad_shape`, `token_unavailable`, `env_value_unwritable`).
 Remove deletes the name when the join created it and otherwise writes the
 earlier value back. Trust is read at join time: if the runtime later
-changes owner, join again (or Remove) to update it. `burrow harness --json --for-app`
+changes owner, join again (or Remove) to update it. With the pinned channel (burrow-channel-hermes 0.6.0, since CLI 0.30.1) the
+trusted owner can run `/new`, `/reset` and `/model` from Burrow; `/new` asks
+to confirm in chat. `burrow harness --json --for-app`
 lists the person's own homes as `existing` on the hermes row, with
 `launchers_present`.
 
