@@ -10,6 +10,19 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.30.2
+
+**The channel is pinned to burrow-channel-hermes 0.6.1** (`HERMES_CHANNEL_REF`
+6b7a2f1f, PR #16). A patch: no CLI behaviour changes.
+
+- With 0.6.1 the trusted owner can answer a dangerous-command approval prompt
+  from Burrow in a joined Hermes: `/approve` approves once, `/deny` refuses.
+  Session-wide and permanent approvals are refused.
+- If you turned approvals off while waiting for this, restore them:
+  `hermes config set approvals.mode smart`, then `hermes gateway restart`.
+- Its install.sh, uninstall.sh and burrow_client.py are byte-identical to
+  0.6.0's, and no gateway.log line `burrow status` folds changed.
+
 ## 0.30.1
 
 **The channel is pinned to burrow-channel-hermes 0.6.0** (`HERMES_CHANNEL_REF`
