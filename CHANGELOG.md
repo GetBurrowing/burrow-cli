@@ -10,6 +10,28 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.30.3
+
+**The channel is pinned to burrow-channel-hermes 0.7.0** (`HERMES_CHANNEL_REF`
+96d37dcf, PR #17). A patch: no CLI behaviour changes.
+
+- Tool progress ("📖 Reading notes.txt", "💻 terminal: npm test") shows as one
+  temporary step line in the turn's bubble, each step replacing the last,
+  instead of a permanent message per step. Hermes's config is not changed.
+- A half-answer from a turn that stopped is posted once, with
+  "_Stopped before finishing._" after it.
+- A finished or still-running background-task notice is a temporary step. A
+  failed one is one persisted two-line message without the output tail or
+  traceback. If a job outlives its turn, the agent's own reply can still quote
+  its output.
+- With streaming on, each part of an answer split by a tool call is persisted
+  as its own message, in order, not only the last part.
+- The channel tells steps from answers by reading private Hermes internals
+  (listed in its 0.7.0 CHANGELOG), so every Hermes pin bump must re-run its
+  drift guards.
+- Its install.sh, uninstall.sh and burrow_client.py are byte-identical to
+  0.6.1's, and no gateway.log line `burrow status` folds changed.
+
 ## 0.30.2
 
 **The channel is pinned to burrow-channel-hermes 0.6.1** (`HERMES_CHANNEL_REF`
