@@ -168,14 +168,14 @@ type Env = Record<string, string | undefined>;
 /**
  * DEPLOYER: BUMP THIS BEFORE burrow-cli MERGES.
  *
- * burrow-channel-hermes v0.6.1 (6b7a2f1f, #16, on its main): owner
- * /approve (once), /deny. Install scripts, burrow_client.py, folded log
- * lines as v0.5.2. Before: 01fc729d (v0.6.0, owner /new /reset /model),
- * d0ab0b0b (v0.5.2). Hermes 1.0.x needs v0.5.2+: 1.0's native
- * admission refused every message v0.5.1 delivered (its `burrow_*` metadata
- * keys); 0.5.2 sends none. Before: 71a14f11 (v0.5.1, PR #12), which dropped
- * the import Hermes removed on 2026-09-14 (`gateway.status.
- * is_gateway_running`), for which Hermes refused to load v0.5.0 at all.
+ * burrow-channel-hermes v0.7.0 (96d37dcf, #17, on its main): tool progress
+ * as temporary steps. It reads private Hermes internals: every Hermes pin
+ * bump re-runs its drift guards. Install scripts, burrow_client.py, folded
+ * log lines as v0.5.2. Before: 6b7a2f1f (v0.6.1, owner /approve, /deny),
+ * 01fc729d (v0.6.0, owner /new /reset /model), d0ab0b0b (v0.5.2; Hermes
+ * 1.0.x needs it: 1.0 refused v0.5.1's `burrow_*` metadata keys), 71a14f11
+ * (v0.5.1, #12: dropped `gateway.status.is_gateway_running`, removed by
+ * Hermes 2026-09-14, for which Hermes refused to load v0.5.0 at all).
  * v0.5.0 (1df1199f, #11) registered the platform as `burrow` (legacy:
  * `startup_suite`) and ships the `platform_rename` module this verb runs on
  * start (legacy_names.ts "0.20.0"). Before:
@@ -185,7 +185,7 @@ type Env = Record<string, string | undefined>;
  * always passes, so the pin cannot move older). Pin a commit on main,
  * never a branch tip: a squash merge deletes the branch.
  */
-export const HERMES_CHANNEL_REF = "6b7a2f1fb43213c7e74d55492050d278ac862a7d";
+export const HERMES_CHANNEL_REF = "96d37dcf7871c284960b7baae83c7d20aefe7628";
 /** The channel repo's name. Its owner comes from repo_source.ts (SUITE_GITHUB_OWNER). */
 // The repo's own name since Burrow rename C. Its old name, hermes-suite-channel, redirects; nothing relies on that.
 export const HERMES_CHANNEL_REPO_NAME = "burrow-channel-hermes";
