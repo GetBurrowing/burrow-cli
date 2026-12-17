@@ -10,6 +10,18 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.30.5
+
+**The channel is pinned to burrow-channel-hermes 0.7.2** (`HERMES_CHANNEL_REF`
+db58ba80, PR #19). A patch: no CLI behaviour changes.
+
+- **The task router's second copy of a dispatch is no longer refused.** Core
+  delivers a task dispatch directly and also posts it in the task's own space;
+  0.7.1 still marked the posted copy as untrusted. It is now a work
+  instruction too, and the agent gets one turn per dispatch, not two.
+- To pick it up: update the CLI, run `burrow hermes` in the agent's folder
+  again, and start a new session (`/new`) in each open conversation.
+
 ## 0.30.4
 
 **The channel is pinned to burrow-channel-hermes 0.7.1** (`HERMES_CHANNEL_REF`
