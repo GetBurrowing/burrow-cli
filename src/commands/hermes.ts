@@ -168,12 +168,11 @@ type Env = Record<string, string | undefined>;
 /**
  * DEPLOYER: BUMP THIS BEFORE burrow-cli MERGES.
  *
- * burrow-channel-hermes v0.7.1 (b4ce52dc, #18, on its main): task-router,
- * role and scheduled dispatches reach the model as work instructions, not
- * as untrusted content. Before: v0.7.0 (96d37dcf, #17): tool progress
- * as temporary steps. It reads private Hermes internals: every Hermes pin
- * bump re-runs its drift guards. Install scripts, burrow_client.py, folded
- * log lines as v0.5.2. Before: 6b7a2f1f (v0.6.1, owner /approve, /deny),
+ * burrow-channel-hermes v0.7.1 (b4ce52dc, #18, on its main): system
+ * dispatches as work instructions. It reads private Hermes internals: every
+ * Hermes pin bump re-runs its drift guards. Install scripts, burrow_client.py,
+ * folded log lines as v0.5.2. Before: 96d37dcf (v0.7.0, temporary tool
+ * steps), 6b7a2f1f (v0.6.1, owner /approve, /deny),
  * 01fc729d (v0.6.0, owner /new /reset /model), d0ab0b0b (v0.5.2; Hermes
  * 1.0.x needs it: 1.0 refused v0.5.1's `burrow_*` metadata keys), 71a14f11
  * (v0.5.1, #12: dropped `gateway.status.is_gateway_running`, removed by
