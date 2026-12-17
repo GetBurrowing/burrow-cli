@@ -208,7 +208,8 @@ describe("channelStatus", () => {
  * only adds the owner-command lane and one new warning, removing no log
  * template; 6b7a2f1f v0.6.1 keeps that burrow_client.py blob and its
  * adapter.py only adds the owner approval lane and one new warning, removing
- * no log template; the current pin, 96d37dcf v0.7.0, keeps that
+ * no log template; b4ce52dc v0.7.1 (the current pin) changes neither file's
+ * log lines (it adds no logging at all); 96d37dcf v0.7.0 keeps that
  * burrow_client.py blob again and its adapter.py only adds the step, stop and
  * notice lanes and new "Burrow: ..." warnings, none matching a folded line,
  * removing no log template): burrow_client.py (blob

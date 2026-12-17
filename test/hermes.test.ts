@@ -1984,8 +1984,8 @@ describe("0.20.0: a home on the startup_suite platform key moves to burrow on st
 });
 
 describe("pins", () => {
-  test("the channel is pinned to burrow-channel-hermes v0.7.0 (96d37dcf): temporary tool steps, owner /approve (once), /deny, /new, /reset, /model, and Hermes 1.0.x", () => {
-    expect(HERMES_CHANNEL_REF).toBe("96d37dcf7871c284960b7baae83c7d20aefe7628");
+  test("the channel is pinned to burrow-channel-hermes v0.7.1 (b4ce52dc): system dispatches as work instructions, temporary tool steps, owner /approve (once), /deny, /new, /reset, /model, and Hermes 1.0.x", () => {
+    expect(HERMES_CHANNEL_REF).toBe("b4ce52dcb671f4d17a7c0fe77ed2fb23c1b80418");
   });
 
   test("the pin's DEPLOYER comment is present, so the bump is not forgotten at merge", () => {

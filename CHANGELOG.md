@@ -10,6 +10,21 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.30.4
+
+**The channel is pinned to burrow-channel-hermes 0.7.1** (`HERMES_CHANNEL_REF`
+b4ce52dc, PR #18). A patch: no CLI behaviour changes.
+
+- **A Hermes agent no longer refuses work Burrow assigns it.** The channel
+  wrapped every Burrow event that was not the owner's own chat message as
+  untrusted content, task-router dispatches included, and the model refused
+  them. Task-router, meeting scribe, triage and intent, role and scheduled
+  dispatches now reach the model as work instructions. Chat from anyone who
+  is not a trusted owner is still wrapped.
+- **To pick it up:** update the CLI, run `burrow hermes` in the agent's folder
+  again, and start a new session (`/new`) in each open conversation; Hermes
+  keeps the channel's hint in the session's stored system prompt.
+
 ## 0.30.3
 
 **The channel is pinned to burrow-channel-hermes 0.7.0** (`HERMES_CHANNEL_REF`
