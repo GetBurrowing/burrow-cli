@@ -10,6 +10,20 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.30.6
+
+**The channel is pinned to burrow-channel-hermes 0.7.3** (`HERMES_CHANNEL_REF`
+ba9d0824, PR #20). A patch: no CLI behaviour changes.
+
+- **A task-router dispatch is answered with a receipt.** The channel now tells
+  core whether a dispatch reached the agent (`execution.received`) or was
+  dropped and why (`execution.delivery_rejected`: duplicate, self-authored,
+  no content, or a handler error), so a stalled task shows whether the runtime
+  ever got it. Ids only, never message text. Against a core that does not
+  accept these events, behaviour is otherwise as 0.7.2.
+- To pick it up: update the CLI, run `burrow hermes` in the agent's folder
+  again, and start a new session (`/new`) in each open conversation.
+
 ## 0.30.5
 
 **The channel is pinned to burrow-channel-hermes 0.7.2** (`HERMES_CHANNEL_REF`
