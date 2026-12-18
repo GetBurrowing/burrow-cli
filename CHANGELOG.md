@@ -10,6 +10,24 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.30.7
+
+**The channel is pinned to burrow-channel-hermes 0.7.4** (`HERMES_CHANNEL_REF`
+e2564254, PR #21). A patch: no CLI behaviour changes.
+
+- **Three recoverable refusals in a row no longer pause every Burrow tool.**
+  Hermes counts every tool result flagged as an error as a strike on its
+  circuit breaker and pauses every Burrow tool for 60 seconds after three in a
+  row. Burrow's recoverable refusals were counted that way: an agent polling
+  `stage_list` while its plan waited for review got `no_current_plan` three
+  times and lost all of Burrow for a minute. The channel's bridge now relays a
+  recoverable refusal as an ordinary result, its text unchanged, so the model
+  still reads the code and suggestion. Non-recoverable refusals and real
+  failures are still errors. Trade-off: Hermes's own error accounting no
+  longer sees recoverable refusals.
+- To pick it up: update the CLI, run `burrow hermes` in the agent's folder
+  again, and start a new session (`/new`) in each open conversation.
+
 ## 0.30.6
 
 **The channel is pinned to burrow-channel-hermes 0.7.3** (`HERMES_CHANNEL_REF`
