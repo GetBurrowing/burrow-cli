@@ -12,7 +12,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { classifyPane, dialogKeysArgv, type DialogIo } from "../src/claude_dialogs.ts";
+import { classifyPane, dialogKeysArgv, maskedApiKey, type DialogIo } from "../src/claude_dialogs.ts";
 import {
   classifyLogin,
   paneStatus,
@@ -229,8 +229,40 @@ describe("api-key-confirm: answered only for the agent's own key", () => {
     expect(classifyPane(fixture("api-key-confirm.120"), CTX).kind).toBe("hold");
   });
 
-  test("a key that is not an Anthropic key is never matched", () => {
-    expect(classifyPane(fixture("api-key-confirm.120"), { ...CTX, apiKey: `sk-proj-${"A".repeat(40)}` }).kind).toBe("hold");
+  // Claude Code 2.1.295 masks ANY key as `sk-ant-...` + its last 20 chars, so
+  // the prefix decides nothing; only the suffix match does (core 01a290c5).
+  const BRK_OWN = `brk_${"x".repeat(60)}${"A".repeat(20)}`;
+  const BRK_OTHER = `brk_${"x".repeat(60)}${"B".repeat(20)}`;
+
+  test("(a) a brk_ key whose last 20 match the mask is answered: cursor on No → Up", () => {
+    expect(classifyPane(fixture("api-key-confirm.120"), { ...CTX, apiKey: BRK_OWN })).toEqual({
+      kind: "answer",
+      dialog: "api-key-confirm",
+      keys: ["Up"],
+    });
+  });
+
+  test("(a) a brk_ key whose last 20 match the mask is answered: cursor on Yes → Enter", () => {
+    expect(classifyPane(onYes(), { ...CTX, apiKey: BRK_OWN })).toEqual({ kind: "answer", dialog: "api-key-confirm", keys: ["Enter"] });
+  });
+
+  test("(b) a brk_ key whose last 20 differ from the mask is held", () => {
+    expect(classifyPane(fixture("api-key-confirm.120"), { ...CTX, apiKey: BRK_OTHER }).kind).toBe("hold");
+  });
+
+  test("a non-sk-ant key is held when its last 20 differ from the mask", () => {
+    expect(classifyPane(fixture("api-key-confirm.120"), { ...CTX, apiKey: `sk-proj-${"B".repeat(40)}` }).kind).toBe("hold");
+  });
+
+  test("(c) maskedApiKey: under 28 chars → null; exactly 28 → the mask", () => {
+    const k27 = `brk_${"C".repeat(23)}`;
+    const k28 = `brk_${"C".repeat(24)}`;
+    expect(k27.length).toBe(27);
+    expect(k28.length).toBe(28);
+    expect(maskedApiKey(k27)).toBeNull();
+    expect(maskedApiKey(k28)).toBe(`sk-ant-...${"C".repeat(20)}`);
+    expect(maskedApiKey(undefined)).toBeNull();
+    expect(maskedApiKey(`brk_${"C".repeat(20)} ${"C".repeat(10)}`)).toBeNull();
   });
 
   test("status: own key reads as a dialog; without it, needs_login", () => {
