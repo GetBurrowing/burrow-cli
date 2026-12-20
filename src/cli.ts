@@ -548,7 +548,7 @@ export async function run(
     // ONE document on stdout; every other write is diverted to stderr.
     return divertStdout(async (io) => {
       const dir = resolvePath(process.cwd(), statusArgs.dir ?? ".");
-      const input = liveStatusJsonInput(process.env, dir, liveTmuxDeps(process.env));
+      const input = liveStatusJsonInput(process.env, dir, liveTmuxDeps(process.env), liveWatcherDeps());
       const doc = await statusDocument(input);
       io.stdout(renderStatusDocument(doc));
       io.stderr(`${CLI_NAME} status: ${doc.agents.length} agents\n`);
@@ -556,7 +556,7 @@ export async function run(
       return 0;
     });
   }
-  return runStatus(await liveStatusDeps());
+  return runStatus(await liveStatusDeps(process.env, liveWatcherDeps()));
 }
 
 if (import.meta.main) {

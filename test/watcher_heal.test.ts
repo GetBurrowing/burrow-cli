@@ -92,8 +92,10 @@ describe("parsing", () => {
       stderrPath: STALE_LOG,
       state: "not running",
       lastExitCode: 78,
+      pid: null,
     });
     expect(parseLaunchctlPrint(printedJob({})).lastExitCode).toBeNull();
+    expect(parseLaunchctlPrint(printedJob({ pid: 4242 })).pid).toBe(4242);
   });
 
   test("launchctl print with no `program` field takes the first argument", () => {

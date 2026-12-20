@@ -769,6 +769,8 @@ export interface LoadedLaunchdJob {
   state: string | null;
   /** Null when it never exited or the field is absent. */
   lastExitCode: number | null;
+  /** The running process's pid (`pid = N`), or null when none is running. */
+  pid: number | null;
 }
 
 /**
@@ -796,12 +798,14 @@ export function parseLaunchctlPrint(text: string): LoadedLaunchdJob {
     if (!fields.has(m[1]!)) fields.set(m[1]!, m[2]!.trim());
   }
   const code = /^(-?\d+)/.exec(fields.get("last exit code") ?? "");
+  const pid = /^(\d+)$/.exec(fields.get("pid") ?? "");
   return {
     program: fields.get("program") ?? firstArgument,
     stdoutPath: fields.get("stdout path") ?? null,
     stderrPath: fields.get("stderr path") ?? null,
     state: fields.get("state") ?? null,
     lastExitCode: code ? Number(code[1]) : null,
+    pid: pid ? Number(pid[1]) : null,
   };
 }
 
@@ -853,6 +857,51 @@ export type WatcherCheck =
    */
   | { kind: "drift"; unitPath: string; reason: string; fix: string[][]; line: string };
 
+/**
+ * THE read-only query of what the service manager has loaded for the
+ * watchdog, or null where there is none. The one definition: the loaded-job
+ * check below and `burrow status` ({@link probeWatcher}) both ask through it.
+ * `launchctl print` exits 0 for any LOADED job, running or not (rock, 15 Dec
+ * 2026: `state = spawn scheduled`, `last exit code = 78`, exit 0), so its
+ * output is parsed, never just its exit code.
+ */
+export function watcherProbeArgv(platform: NodeJS.Platform, uid: number): string[] | null {
+  if (platform === "darwin") return ["launchctl", "print", `gui/${uid}/${LAUNCHD_LABEL}`];
+  if (platform === "linux") {
+    return ["systemctl", "--user", "show", "-p", "FragmentPath", "-p", "NeedDaemonReload", "-p", "ActiveState", `${SERVICE_NAME}.service`];
+  }
+  return null;
+}
+
+/**
+ * Is the watchdog loaded, and is it RUNNING? From {@link watcherProbeArgv}'s
+ * output: on darwin `state = running` or a `pid = N` line
+ * ({@link parseLaunchctlPrint}); on linux `ActiveState=active` (what
+ * `systemctl --user is-active` reports) with loaded = a FragmentPath.
+ * READ-ONLY, never heals. Null when nothing was (or could be) asked: an
+ * unsupported platform, a HOME {@link activationRefusal} refuses (the
+ * `gui/<uid>` domain is not that HOME's), an io without `capture`, or a
+ * query that threw.
+ */
+export async function probeWatcher(input: WatcherInput): Promise<{ loaded: boolean; running: boolean } | null> {
+  const argv = watcherProbeArgv(input.platform, input.uid);
+  if (argv === null || activationRefusal(input) !== null || input.io.capture === undefined) return null;
+  let out: { stdout: string; exitCode: number };
+  try {
+    out = await input.io.capture(argv);
+  } catch {
+    return null;
+  }
+  if (input.platform === "darwin") {
+    if (out.exitCode !== 0) return { loaded: false, running: false };
+    const job = parseLaunchctlPrint(out.stdout);
+    return { loaded: true, running: job.state === "running" || job.pid !== null };
+  }
+  if (out.exitCode !== 0) return { loaded: false, running: false };
+  const props = parseSystemctlShow(out.stdout);
+  return { loaded: (props.FragmentPath ?? "") !== "", running: props.ActiveState === "active" };
+}
+
 /** A shell-ready rendering of `fix`, for doctor's remedy. */
 export function fixCommand(fix: string[][]): string {
   return fix.map((argv) => argv.map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, "'\\''")}'`)).join(" ")).join(" && ");
@@ -889,7 +938,7 @@ export async function checkLoadedWatcher(input: WatcherInput): Promise<WatcherCh
     ];
     let printed: { stdout: string; exitCode: number };
     try {
-      printed = await io.capture(["launchctl", "print", `${domain}/${LAUNCHD_LABEL}`]);
+      printed = await io.capture(watcherProbeArgv("darwin", input.uid)!);
     } catch (err) {
       return { kind: "unknown", unitPath, reason: `launchctl print failed: ${(err as Error).message}` };
     }
@@ -926,7 +975,7 @@ export async function checkLoadedWatcher(input: WatcherInput): Promise<WatcherCh
   const unit = `${SERVICE_NAME}.service`;
   let shown: { stdout: string; exitCode: number };
   try {
-    shown = await io.capture(["systemctl", "--user", "show", "-p", "FragmentPath", "-p", "NeedDaemonReload", "-p", "ActiveState", unit]);
+    shown = await io.capture(watcherProbeArgv("linux", input.uid)!);
   } catch (err) {
     return { kind: "unknown", unitPath, reason: `systemctl show failed: ${(err as Error).message}` };
   }

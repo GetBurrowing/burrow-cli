@@ -24,14 +24,14 @@ import {
   liveWatchdogState,
   renderStatusDocument,
   statusDocument,
-  watchdogLoadedArgv,
   watchdogUnitPath,
 } from "../src/commands/status.ts";
+import { watcherProbeArgv } from "../src/supervisor.ts";
 import { canary, scanTexts } from "./leak-scan.ts";
 
 describe("the status contract carries the desktop fields", () => {
   test("STATUS CONTRACT: field lists, in order, with the four 0.24.0 additions", () => {
-    expect([...STATUS_FIELDS]).toEqual(["contract_version", "suite_version", "connection", "legacy_connection", "watchdog", "agents"]);
+    expect([...STATUS_FIELDS]).toEqual(["contract_version", "suite_version", "connection", "legacy_connection", "watchdog", "remote_terminal", "agents"]);
     expect([...CONNECTION_FIELDS]).toEqual(["dir", "suite_url", "runtime_id", "token_ref", "token_at_rest"]);
     // 0.24.0's two, then 0.28.0's token_source, appended (additive).
     expect(AGENT_FIELDS.slice(-3)).toEqual(["token_at_rest", "token_in_child_env", "token_source"]);
@@ -64,7 +64,7 @@ describe("the status contract carries the desktop fields", () => {
       token_at_rest: "keychain",
     });
     expect(Object.keys(parsed.connection)).toEqual([...CONNECTION_FIELDS]);
-    expect(parsed.watchdog).toEqual({ installed: true, loaded: false });
+    expect(parsed.watchdog).toEqual({ installed: true, loaded: false, running: false });
     const row = (parsed.agents as Array<Record<string, unknown>>)[0] ?? {};
     expect(Object.keys(row)).toEqual([...AGENT_FIELDS]);
     expect(row.token_at_rest).toBe("keychain");
@@ -80,7 +80,7 @@ describe("the status contract carries the desktop fields", () => {
     });
     const parsed = JSON.parse(renderStatusDocument(doc)) as Record<string, any>;
     expect(parsed.connection).toBeNull();
-    expect(parsed.watchdog).toEqual({ installed: false, loaded: false });
+    expect(parsed.watchdog).toEqual({ installed: false, loaded: false, running: false });
   });
 });
 
@@ -217,9 +217,21 @@ describe("the watchdog fields", () => {
     expect(watchdogUnitPath("darwin", "/h")).toBe("/h/Library/LaunchAgents/technology.milvenan.burrow-watch.plist");
     expect(watchdogUnitPath("linux", "/h")).toBe("/h/.config/systemd/user/burrow-watch.service");
     expect(watchdogUnitPath("darwin", "")).toBeNull();
-    expect(watchdogLoadedArgv("darwin", 501)).toEqual(["launchctl", "print", "gui/501/technology.milvenan.burrow-watch"]);
-    expect(watchdogLoadedArgv("linux", 1000)).toEqual(["systemctl", "--user", "is-active", "--quiet", "burrow-watch.service"]);
-    expect(watchdogLoadedArgv("freebsd", 1)).toBeNull();
+    // ONE probe definition (supervisor.ts), shared with doctor and restore.
+    expect(watcherProbeArgv("darwin", 501)).toEqual(["launchctl", "print", "gui/501/technology.milvenan.burrow-watch"]);
+    expect(watcherProbeArgv("linux", 1000)).toEqual([
+      "systemctl",
+      "--user",
+      "show",
+      "-p",
+      "FragmentPath",
+      "-p",
+      "NeedDaemonReload",
+      "-p",
+      "ActiveState",
+      "burrow-watch.service",
+    ]);
+    expect(watcherProbeArgv("freebsd", 1)).toBeNull();
   });
 
   test("installed follows the unit file; with no service manager, loaded follows the tmux fallback session", async () => {
@@ -227,8 +239,8 @@ describe("the watchdog fields", () => {
     const tmuxNo = { run: async () => ({ exitCode: 1, stdout: "", stderr: "" }) };
     const unit = "/h/.config/systemd/user/burrow-watch.service";
     // freebsd: no unit path and no service manager, so only tmux can say loaded.
-    expect(await liveWatchdogState("/h", "freebsd", tmuxYes, () => "x")).toEqual({ installed: false, loaded: true });
-    expect(await liveWatchdogState("/h", "freebsd", tmuxNo, () => "x")).toEqual({ installed: false, loaded: false });
+    expect(await liveWatchdogState("/h", "freebsd", tmuxYes, () => "x")).toEqual({ installed: false, loaded: true, running: true });
+    expect(await liveWatchdogState("/h", "freebsd", tmuxNo, () => "x")).toEqual({ installed: false, loaded: false, running: false });
     const seen: string[] = [];
     const reads = (p: string) => {
       seen.push(p);

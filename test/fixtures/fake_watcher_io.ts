@@ -86,6 +86,8 @@ export function printedJob(o: {
   state?: string;
   lastExitCode?: string;
   home?: string;
+  /** A `pid = N` line, as launchd prints for a job with a live process. */
+  pid?: number;
 }): string {
   const home = o.home ?? "/Users/fake-account";
   const program = o.program ?? `${home}/.local/bin/burrow`;
@@ -96,6 +98,7 @@ export function printedJob(o: {
     `\tpath = ${plistPath(home)}`,
     "\ttype = LaunchAgent",
     `\tstate = ${o.state ?? "running"}`,
+    ...(o.pid === undefined ? [] : [`\tpid = ${o.pid}`]),
     "",
     `\tprogram = ${program}`,
     "\targuments = {",

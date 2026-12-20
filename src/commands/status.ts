@@ -54,7 +54,8 @@ import {
   type InventorySource,
   type TokenAtRest,
 } from "../agent_inventory.ts";
-import { LAUNCHD_LABEL, SERVICE_NAME, supervisorPlan } from "../supervisor.ts";
+import { SERVICE_NAME, probeWatcher, supervisorPlan, type WatcherDeps } from "../supervisor.ts";
+import { readMachineDefault, type MachineDefault } from "../terminal/default.ts";
 import type { TmuxDeps } from "../tmux.ts";
 import { VERSION, CLI_NAME } from "../version.ts";
 import { parseRoster, rosterPath, type RosterEntry } from "../roster.ts";
@@ -84,6 +85,13 @@ export interface StatusDeps extends DoctorDeps {
    * injected, those records and this roster with no Claude entries.
    */
   inventorySource?(): InventorySource;
+  /**
+   * The watchdog's state and the machine remote-terminal default, for the
+   * `remote terminal off: watcher not running` line. Both optional: absent,
+   * no such line is printed (every pre-existing caller).
+   */
+  watchdog?(): Promise<WatchdogState>;
+  machineDefault?(): MachineDefault;
 }
 
 export interface StatusConnections {
@@ -329,6 +337,7 @@ export async function runStatus(deps: StatusDeps, now: number = Math.floor(Date.
   say(row("agents", String(agents.length), stampedCount === 0 ? "" : `${stampedCount} stamped, listed under stamped`));
   for (const a of agents) if (!isStamped(a)) say(agentIdentityLine(a));
   if (legacy !== null) say(legacyLine(legacy));
+  await sayRemoteTerminal(deps);
   if (records.length === 0 && legacy === null) {
     // Agents, but none with a saved connection: unfederated as before. A
     // stamped agent carries its own identity in its root, so it is listed
@@ -388,6 +397,26 @@ export async function runStatus(deps: StatusDeps, now: number = Math.floor(Date.
   // 4. Stamped agents.
   if (!(await sayAgents(deps, roster, options))) ok = false;
   return ok ? 0 : 1;
+}
+
+/** The line `burrow status` prints when the machine default is on and no watcher runs. Exact. */
+export const WATCHER_NOT_RUNNING_LINE = "remote terminal off: watcher not running";
+
+/**
+ * Machine default on, watcher not running: say that remote terminals are off
+ * and how to bring them back. Anything else prints nothing. Never throws.
+ */
+async function sayRemoteTerminal(deps: StatusDeps): Promise<void> {
+  if (deps.watchdog === undefined || deps.machineDefault === undefined) return;
+  let state: RemoteTerminalState;
+  try {
+    state = remoteTerminalState(deps.machineDefault(), await deps.watchdog());
+  } catch {
+    return;
+  }
+  if (state.reason !== WATCHER_NOT_RUNNING) return;
+  deps.out(WATCHER_NOT_RUNNING_LINE);
+  deps.out(`run: ${CLI_NAME} restore`);
 }
 
 /** Print the stamped-agents section, if any. False when any of them is not live. */
@@ -473,6 +502,33 @@ export interface WatchdogState {
   installed: boolean;
   /** The service manager has it loaded, or its tmux fallback session exists. */
   loaded: boolean;
+  /**
+   * A watcher process is actually RUNNING: launchd says `state = running` or
+   * gives a pid, systemd says active, or the tmux fallback session exists.
+   * Loaded is not running: a loaded job can sit at `spawn scheduled` exiting
+   * 78 forever. Optional on input (an older fake); absent reads as false.
+   */
+  running?: boolean;
+}
+
+export const WATCHER_NOT_RUNNING = "watcher not running";
+
+/**
+ * Whether the machine's remote terminals can come up. `available` needs both
+ * the machine default on and a running watcher (it hosts the terminals).
+ */
+export interface RemoteTerminalState {
+  machine_default: MachineDefault;
+  available: boolean;
+  /** Why not, or null when available. */
+  reason: typeof WATCHER_NOT_RUNNING | "machine default off" | null;
+}
+
+/** Pure. */
+export function remoteTerminalState(machineDefault: MachineDefault, watchdog: WatchdogState): RemoteTerminalState {
+  if (machineDefault !== "on") return { machine_default: "off", available: false, reason: "machine default off" };
+  if (watchdog.running !== true) return { machine_default: "on", available: false, reason: WATCHER_NOT_RUNNING };
+  return { machine_default: "on", available: true, reason: null };
 }
 
 export interface StatusDocument {
@@ -489,7 +545,9 @@ export interface StatusDocument {
   } | null;
   /** A 0.7.0 machine-level connection, assigned to no folder, or null. */
   legacy_connection: { suite_url: string; runtime_id: string } | null;
-  watchdog: WatchdogState;
+  watchdog: { installed: boolean; loaded: boolean; running: boolean };
+  /** Additive: whether remote terminals can come up on this machine. */
+  remote_terminal: RemoteTerminalState;
   agents: StatusAgentRow[];
 }
 
@@ -499,6 +557,7 @@ export const STATUS_FIELDS = [
   "connection",
   "legacy_connection",
   "watchdog",
+  "remote_terminal",
   "agents",
 ] as const satisfies readonly (keyof StatusDocument)[];
 
@@ -543,13 +602,16 @@ export interface StatusJsonInput {
   detect(session: string, kind: InventoryRow["kind"]): Promise<InventoryRow["state"]>;
   /** The watchdog's state. Optional: absent reads as not installed, not loaded. */
   watchdog?(): Promise<WatchdogState>;
+  /** The machine remote-terminal default. Optional: absent reads as off. */
+  machineDefault?(): MachineDefault;
 }
 
 /** The document. Pure given its input. */
 export async function statusDocument(input: StatusJsonInput): Promise<StatusDocument> {
   const rows = await inventoryRows(input.source, input.detect);
   const c = input.connection?.record ?? null;
-  const watchdog = input.watchdog === undefined ? { installed: false, loaded: false } : await input.watchdog();
+  const watchdog: WatchdogState = input.watchdog === undefined ? { installed: false, loaded: false, running: false } : await input.watchdog();
+  const machineDefault = input.machineDefault?.() ?? "off";
   return {
     contract_version: STATUS_CONTRACT_VERSION,
     suite_version: VERSION,
@@ -564,7 +626,8 @@ export async function statusDocument(input: StatusJsonInput): Promise<StatusDocu
             token_at_rest: recordAtRest(c, input.source.tokenSaved?.(c.dir) ?? false),
           },
     legacy_connection: input.legacy === null ? null : { suite_url: input.legacy.suiteUrl, runtime_id: input.legacy.runtimeId },
-    watchdog: { installed: watchdog.installed, loaded: watchdog.loaded },
+    watchdog: { installed: watchdog.installed, loaded: watchdog.loaded, running: watchdog.running === true },
+    remote_terminal: remoteTerminalState(machineDefault, watchdog),
     agents: rows.map((r) => ({
       session: r.session,
       kind: r.kind,
@@ -604,7 +667,12 @@ export function renderStatusDocument(doc: StatusDocument): string {
     for (const k of CONNECTION_FIELDS) c[k] = doc.connection[k];
     ordered.connection = c;
   }
-  ordered.watchdog = { installed: doc.watchdog.installed, loaded: doc.watchdog.loaded };
+  ordered.watchdog = { installed: doc.watchdog.installed, loaded: doc.watchdog.loaded, running: doc.watchdog.running };
+  ordered.remote_terminal = {
+    machine_default: doc.remote_terminal.machine_default,
+    available: doc.remote_terminal.available,
+    reason: doc.remote_terminal.reason,
+  };
   ordered.agents = doc.agents.map((a) => {
     const o: Record<string, unknown> = {};
     for (const k of AGENT_FIELDS) o[k] = a[k];
@@ -622,11 +690,17 @@ export function parseStatusArgs(args: string[]): { json: boolean; dir?: string }
   return out;
 }
 
-/** The live input for {@link statusDocument}. Reads; never writes; never reads a token. */
+/**
+ * The live input for {@link statusDocument}. Reads; never writes; never reads
+ * a token. `watcher` is the service manager (supervisor.ts liveWatcherDeps,
+ * built in cli.ts only); absent, the service manager is not asked and only the
+ * tmux fallback session can say the watchdog runs.
+ */
 export function liveStatusJsonInput(
   env: Record<string, string | undefined>,
   dir: string,
   tmux: DoctorDeps["tmux"],
+  watcher?: WatcherDeps,
 ): StatusJsonInput {
   const { legacy } = connectionsOf(env);
   return {
@@ -634,7 +708,8 @@ export function liveStatusJsonInput(
     connection: readAgentConnection(env, dir).connection,
     legacy,
     detect: (session, kind) => detectState(session, tmux, agentNameForKind(kind ?? "claude")),
-    watchdog: () => liveWatchdogState(env.HOME ?? "", process.platform, tmux, readFileOrNull),
+    watchdog: () => liveWatchdogState(env.HOME ?? "", watcher?.platform ?? process.platform, tmux, readFileOrNull, watcher),
+    machineDefault: () => readMachineDefault(env),
   };
 }
 
@@ -645,43 +720,39 @@ export function watchdogUnitPath(platform: NodeJS.Platform, home: string): strin
   return plan.kind === "launchd" || plan.kind === "systemd" ? plan.path : null;
 }
 
-/** The argv that asks the service manager whether the watchdog is loaded, or null where there is none. Read-only. */
-export function watchdogLoadedArgv(platform: NodeJS.Platform, uid: number): string[] | null {
-  if (platform === "darwin") return ["launchctl", "print", `gui/${uid}/${LAUNCHD_LABEL}`];
-  if (platform === "linux") return ["systemctl", "--user", "is-active", "--quiet", `${SERVICE_NAME}.service`];
-  return null;
-}
-
 /**
- * The live watchdog state. `installed`: its unit file exists. `loaded`: the
- * service manager has it, or its tmux fallback session exists. Reads only.
+ * The live watchdog state. `installed`: its unit file exists. `loaded` and
+ * `running`: the service manager's answer to the ONE probe (supervisor.ts
+ * watcherProbeArgv / probeWatcher, the same query doctor and restore make),
+ * or its tmux fallback session exists. Reads only; never heals.
+ *
+ * The service manager is asked only through the injected `watcher`, and only
+ * when `home` is this account's home (activationRefusal): nothing here spawns
+ * launchctl or systemctl itself.
  */
 export async function liveWatchdogState(
   home: string,
   platform: NodeJS.Platform,
   tmux: Pick<TmuxDeps, "run">,
   readFile: (path: string) => string | null,
+  watcher?: WatcherDeps,
 ): Promise<WatchdogState> {
   const unit = watchdogUnitPath(platform, home);
   const installed = unit !== null && readFile(unit) !== null;
-  let loaded = false;
-  const argv = watchdogLoadedArgv(platform, process.getuid?.() ?? 501);
-  if (argv !== null) {
+  const probed = watcher === undefined ? null : await probeWatcher({ ...watcher, platform, home });
+  let loaded = probed?.loaded ?? false;
+  let running = probed?.running ?? false;
+  if (!running) {
     try {
-      const p = Bun.spawnSync(argv, { stdout: "ignore", stderr: "ignore", stdin: "ignore" });
-      loaded = p.exitCode === 0;
+      if ((await tmux.run([TMUX, "has-session", "-t", `=${SERVICE_NAME}`])).exitCode === 0) {
+        loaded = true;
+        running = true;
+      }
     } catch {
-      loaded = false;
+      // No tmux: the fallback is not running.
     }
   }
-  if (!loaded) {
-    try {
-      loaded = (await tmux.run([TMUX, "has-session", "-t", `=${SERVICE_NAME}`])).exitCode === 0;
-    } catch {
-      loaded = false;
-    }
-  }
-  return { installed, loaded };
+  return { installed, loaded, running };
 }
 
 /** The live file read: text, or null for anything unreadable. */
@@ -694,8 +765,17 @@ export function readFileOrNull(path: string): string | null {
 }
 
 /** `suite status` shares doctor's live dependencies, plus the roster read. */
-export async function liveStatusDeps(env: Record<string, string | undefined> = process.env): Promise<StatusDeps> {
-  return { ...(await liveDoctorDeps(env)), home: env.HOME ?? "", readFile: readFileOrNull };
+export async function liveStatusDeps(env: Record<string, string | undefined> = process.env, watcher?: WatcherDeps): Promise<StatusDeps> {
+  const deps = await liveDoctorDeps(env);
+  return {
+    ...deps,
+    home: env.HOME ?? "",
+    readFile: readFileOrNull,
+    machineDefault: () => readMachineDefault(env),
+    ...(watcher === undefined
+      ? {}
+      : { watchdog: () => liveWatchdogState(env.HOME ?? "", watcher.platform, deps.tmux, readFileOrNull, watcher) }),
+  };
 }
 
 /** Re-exported so a caller can resolve a binary the same way status does. */
