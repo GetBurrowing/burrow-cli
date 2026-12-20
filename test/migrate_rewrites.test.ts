@@ -269,6 +269,8 @@ function deps(h: Host, w: World, over: Partial<MigrateDeps> = {}): TestDeps {
     probe: () => ({ args: [], cwds: [] }),
     platform: "linux",
     uid: 501,
+    // The account whose home this is: the swaps are allowed to activate (into the recording runner).
+    accountHome: h.home,
     run: runner(h, w),
     cgroupOf: (pid) => w.cgroups.get(pid) ?? null,
     pid: process.pid,
@@ -896,7 +898,7 @@ describe("supervisor.ts leaves the swap to the migration", () => {
       exists: (p) => existing.includes(p),
     };
   }
-  const input = { platform: "linux" as const, home: "/home/q", binary: "/home/q/.local/bin/suite", intervalSeconds: 60 };
+  const input = { platform: "linux" as const, home: "/home/q", accountHome: "/home/q", binary: "/home/q/.local/bin/suite", intervalSeconds: 60 };
 
   test("while suite-watch.service is still installed, nothing is written or started", async () => {
     const i = io(["/home/q/.config/systemd/user/suite-watch.service", "/home/q/.config/systemd/user/suite-agents.service"]);

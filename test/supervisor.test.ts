@@ -23,7 +23,8 @@ import {
   systemdUnit,
 } from "../src/supervisor.ts";
 
-const base = { home: "/home/q", binary: installedBinary("/home/q"), intervalSeconds: 60 };
+// accountHome = home: these fakes model the account whose own home this is (see supervisor_domain_guard.test.ts).
+const base = { home: "/home/q", accountHome: "/home/q", binary: installedBinary("/home/q"), intervalSeconds: 60 };
 
 describe("the PATH clause", () => {
   /**

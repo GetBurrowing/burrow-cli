@@ -56,7 +56,7 @@ import {
 import { claimsPhrase, inventoryRows, parseClaudeJson, type InventoryRow, type InventorySource } from "../agent_inventory.ts";
 import { localEntries, projectKeys } from "../claude_wiring.ts";
 import { registeredId } from "../legacy_names.ts";
-import { isExecutableFile } from "../supervisor.ts";
+import { checkLoadedWatcher, fixCommand, isExecutableFile, type WatcherDeps } from "../supervisor.ts";
 import { parseRoster, rosterPath } from "../roster.ts";
 import { burrowName, suiteName, type FallbackSuffix } from "../env_names.ts";
 import {
@@ -142,6 +142,7 @@ export const CHECK_IDS = [
   "agents",
   "tmux",
   "remote-terminal",
+  "watcher",
   "claude",
   "auth",
   "bun",
@@ -165,7 +166,9 @@ export type CheckId = (typeof CHECK_IDS)[number];
 export type CheckGroup = "install connection" | "claude harness";
 
 export function groupOf(id: string): CheckGroup {
-  return id === "install" || id === "agents" || id === "tmux" || id === "remote-terminal" ? "install connection" : "claude harness";
+  return id === "install" || id === "agents" || id === "tmux" || id === "remote-terminal" || id === "watcher"
+    ? "install connection"
+    : "claude harness";
 }
 
 /* ------------------------------------------------------------------------- */
@@ -718,6 +721,14 @@ export interface DoctorDeps {
    * {@link DoctorDeps.tmux} and are read-only (`has-session`).
    */
   remoteTerminal?(): RemoteTerminalSource;
+  /**
+   * The service manager, for the `watcher` check: is the LOADED burrow-watch
+   * job the unit on disk under env.HOME? READ-ONLY (supervisor.ts
+   * checkLoadedWatcher); the remedy is the reload command, which `burrow
+   * restore` runs. Injected, never built in liveDoctorDeps: only cli.ts passes
+   * the live one. Optional: absent, the check is not listed at all.
+   */
+  watcher?: WatcherDeps;
   tmux: TmuxDeps;
   color: boolean;
   utf8: boolean;
@@ -775,6 +786,9 @@ export async function runChecks(deps: DoctorDeps): Promise<CheckResult[]> {
   // 0c. Per folder: is the remote terminal on, why, and where is its session.
   // Informational only: always pass or skip, never a failure.
   checks.push(await remoteTerminalCheck(deps));
+
+  // 0d. The loaded watchdog is the one on disk ---------------------------
+  if (deps.watcher !== undefined) checks.push(await watcherCheck(deps.watcher, deps.env.HOME ?? ""));
 
   // 1. Claude Code itself, and its version floor ------------------------
   const claudePath = deps.which(CLAUDE);
@@ -961,6 +975,46 @@ async function agentsCheck(deps: DoctorDeps): Promise<CheckResult> {
   // State is not this check's question, and tmux is not needed to answer it.
   const rows = await inventoryRows(source, async () => "none");
   return agentsVerdict(rows, source.claudeJson?.userScope ?? [], source.claudeJson === null);
+}
+
+/**
+ * The `watcher` check: what launchd/systemd has LOADED for burrow-watch
+ * against the unit on disk. On 15 Dec 2026 rock's job pointed into a deleted
+ * temp HOME and exited 78 while its plist was correct; every remote terminal
+ * on the machine went absent and nothing said why. Read-only.
+ */
+export async function watcherCheck(watcher: WatcherDeps, home: string): Promise<CheckResult> {
+  const id = "watcher";
+  const label = "watcher";
+  const check = await checkLoadedWatcher({ ...watcher, home });
+  switch (check.kind) {
+    case "unsupported":
+    case "refused":
+    case "unknown":
+      return { id, label, status: "skip", reason: check.reason };
+    case "no-unit":
+      return {
+        id,
+        label,
+        status: "fail",
+        value: "no unit on disk",
+        consequence: ["nothing restarts agent sessions that die, and remote terminals go absent"],
+        remedy: `${CLI_NAME} init`,
+        detail: check.unitPath,
+      };
+    case "ok":
+      return { id, label, status: "pass", value: "loaded", detail: check.detail };
+    case "drift":
+      return {
+        id,
+        label,
+        status: "fail",
+        value: "not the unit on disk",
+        consequence: [check.reason, "remote terminals on this machine go absent while it is"],
+        remedy: fixCommand(check.fix),
+        detail: check.unitPath,
+      };
+  }
 }
 
 /** The `agents` verdict from inventory rows. Pure; exported for the tests. */
