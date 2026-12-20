@@ -86,28 +86,27 @@ jobs:
       # its manifest covers Ubuntu, macOS and Windows only — but bun ships a
       # static binary, which was verified on this runner before relying on it.
       #
-      # THE DOWNLOAD CAN STALL FOR EVER. On 2026-12-20 this step sat for 45
-      # minutes on the self-hosted runner, four times in one afternoon: it held
-      # an open connection to GitHub's download host that had stopped sending,
-      # and the action has no timeout of its own. The same download from inside
-      # the stuck job's container took under a second, so it is a stalled
-      # connection, not an outage. The job never reached install, typecheck or
-      # test, and a required check that never finishes blocks the merge.
-      # So: two minutes, then one more try. The second try has no
-      # `continue-on-error`, so two stalls in a row still fail the job loudly.
+      # THE VERSION IS PINNED, AND THE STEP HAS A TIMEOUT. Both come from
+      # 2026-12-20:
+      #   - `bun-version: latest` became 1.5.0 between two runs and turned main
+      #     red with no code change (an unsettled top-level await now exits 13).
+      #     A new bun is now a deliberate one-line change here, tested in its
+      #     own PR.
+      #   - With `latest` the action cannot tell that the runner already has the
+      #     right bun, so it downloads on every run ("Downloading a new version
+      #     of Bun"), and on this self-hosted runner that download stalled five
+      #     times in one afternoon, for up to 45 minutes, on a connection that
+      #     had stopped sending. A second try inside the same job stalled too,
+      #     so a retry step is not the fix. With an exact version the action
+      #     reuses the bun already in the runner's home and downloads only when
+      #     the pin changes.
+      #   - The action has no timeout of its own. Three minutes turns a stall
+      #     into a fast, named failure instead of a required check that never
+      #     finishes.
       - uses: oven-sh/setup-bun@v2
-        id: setup_bun
-        continue-on-error: true
-        timeout-minutes: 2
-        with:
-          bun-version: latest
-
-      - name: Set up bun again after a stalled or failed first try
-        if: steps.setup_bun.outcome != 'success'
-        uses: oven-sh/setup-bun@v2
         timeout-minutes: 3
         with:
-          bun-version: latest
+          bun-version: "1.5.0"
 
       - name: Install dependencies
         run: bun install
@@ -159,20 +158,11 @@ jobs:
       - name: Install tmux
         run: brew install tmux
 
-      # Same two-tries shape as the Linux job; see the note there.
+      # Pinned and bounded like the Linux job; see the note there.
       - uses: oven-sh/setup-bun@v2
-        id: setup_bun
-        continue-on-error: true
-        timeout-minutes: 2
-        with:
-          bun-version: latest
-
-      - name: Set up bun again after a stalled or failed first try
-        if: steps.setup_bun.outcome != 'success'
-        uses: oven-sh/setup-bun@v2
         timeout-minutes: 3
         with:
-          bun-version: latest
+          bun-version: "1.5.0"
 
       - name: Install dependencies
         run: bun install
