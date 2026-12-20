@@ -36,6 +36,12 @@ const echoing = (async () => {
 
 await Promise.all([printing, echoing]);
 if (process.env.FAKE_CHANNEL_HOLD === "1") {
+  // An await on a promise that never settles does NOT keep the process up:
+  // once nothing else is pending, bun (1.5+) exits 13 for an unsettled
+  // top-level await, which channel-run then reports as the server's own exit.
+  // A live timer is what holds the event loop open; SIGTERM still ends it by
+  // the default action, so the exit stays 128+15.
+  setInterval(() => {}, 1 << 30);
   await new Promise(() => {});
 }
 process.exit(Number(process.env.FAKE_CHANNEL_EXIT ?? "0"));
