@@ -10,6 +10,35 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.31.0
+
+**A run under a throwaway HOME can no longer replace the machine's real
+watcher, and agents on Burrow credits get past Claude Code's key prompt.**
+Minor: `burrow status` gains a field and `restore` gains a repair.
+
+- **A foreign-HOME run never loads into the real launchd/systemd domain**
+  (#85). A test run on a Mac re-registered the real `burrow-watch` launch job
+  from a plist rendered under a temporary HOME. When that folder was deleted,
+  every remote terminal on the machine went off until the job was loaded again
+  by hand. The supervisor and the migration now refuse to load a watchdog
+  rendered under a HOME that is not this uid's account home, read from the
+  user database.
+- **`burrow restore` reloads a drifted watcher, and `burrow doctor` reports
+  it** (#85): when the loaded `burrow-watch` is not the unit on disk.
+- **`burrow status` says when the watcher is down** (#85). With remote
+  terminal on by default and no watcher running, it prints
+  `remote terminal off: watcher not running` and carries a `remote_terminal`
+  field.
+- **The "use this API key?" prompt is answered for any key of ours, not only
+  `sk-ant-` keys** (#87). Claude Code 2.1.295 shows every key as `sk-ant-...`
+  plus its last 20 characters, whatever its real prefix. An agent started with
+  a Burrow credits key sat at that prompt for ever. The prompt is still
+  answered only when the masked text equals the mask of the agent's own key.
+- Test fixtures hold their event loop open with a timer (#86). bun 1.5 exits
+  13 on an unsettled top-level await, which had turned main red with no code
+  change. No CLI behaviour changes.
+- To pick it up: update the CLI and run `burrow restore` once on each machine.
+
 ## 0.30.7
 
 **The channel is pinned to burrow-channel-hermes 0.7.4** (`HERMES_CHANNEL_REF`
