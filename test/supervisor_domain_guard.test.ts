@@ -15,7 +15,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir, userInfo } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   LAUNCHD_LABEL,
@@ -24,6 +24,7 @@ import {
   ensureSupervision,
   installSupervisor,
   launchdPlist,
+  passwdHome,
   supervisorPlan,
   systemdUnit,
   type SupervisorIo,
@@ -76,7 +77,27 @@ describe("activationAllowed", () => {
 
   test("with no accountHome, the passwd home of this uid decides: a mkdtemp HOME is refused", () => {
     expect(activationAllowed({ home: tempHome() })).toBe(false);
-    expect(activationAllowed({ home: userInfo().homedir })).toBe(true);
+    const own = passwdHome();
+    expect(own).not.toBeNull();
+    expect(activationAllowed({ home: own as string })).toBe(true);
+  });
+
+  /**
+   * THE 15 DEC SHAPE, and the reason this is not os.userInfo(): under Bun,
+   * userInfo().homedir IS $HOME, so a process started with HOME=<temp> would
+   * compare <temp> with <temp> and activate. A child process with a throwaway
+   * HOME must still be refused. Nothing is run but `bun -e` printing a boolean.
+   */
+  test("a process whose HOME is a throwaway folder is refused (not fooled by $HOME)", () => {
+    const home = tempHome();
+    const src = join(import.meta.dir, "..", "src", "supervisor.ts");
+    const p = Bun.spawnSync(
+      [process.execPath, "-e", `import { activationAllowed, accountHomeOf } from ${JSON.stringify(src)}; console.log(JSON.stringify([activationAllowed({ home: process.env.HOME }), accountHomeOf({})]));`],
+      { env: { HOME: home, USER: "nobody-in-particular", PATH: "/usr/bin:/bin" }, stdout: "pipe", stderr: "pipe" },
+    );
+    const [allowed, account] = JSON.parse(p.stdout.toString()) as [boolean, string | null];
+    expect(account).not.toBe(home);
+    expect(allowed).toBe(false);
   });
 });
 

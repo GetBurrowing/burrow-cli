@@ -1,5 +1,4 @@
 import { accessSync, constants as fsConstants, existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { userInfo } from "node:os";
 import { CLI_REPO_NAME, webUrl, type Env } from "./repo_source.ts";
 import { burrowName, envValue, suiteName } from "./env_names.ts";
 import { CLI_NAME } from "./version.ts";
@@ -58,7 +57,7 @@ export interface SupervisorInput {
   env?: Env;
   /**
    * The home directory of the account this process runs as. Defaults to
-   * `os.userInfo().homedir`. See {@link activationAllowed}: a unit rendered
+   * {@link passwdHome} (the user database, never $HOME). See {@link activationAllowed}: a unit rendered
    * under any other home is written but never loaded.
    */
   accountHome?: string;
@@ -73,14 +72,38 @@ function canonicalPath(path: string): string {
   }
 }
 
-/** The account's own home: `input.accountHome`, else the passwd entry for this uid. Null when unknowable. */
-export function accountHomeOf(input: { accountHome?: string }): string | null {
-  if (input.accountHome !== undefined) return input.accountHome;
+let passwdHomeMemo: { value: string | null } | null = null;
+
+/**
+ * This uid's home from the user database, NEVER from $HOME.
+ *
+ * NOT `os.userInfo().homedir`: under Bun that returns $HOME (and `username`
+ * returns $USER), measured on rock 2026-12-20 with `HOME=/nonexistent bun -e`.
+ * A guard that compares HOME with something derived from HOME always passes.
+ * `id -un` asks getpwuid for the name; `~name` (a NAMED tilde, unlike bare
+ * `~`) is expanded by sh through getpwnam. Read once per process. Null when
+ * either step fails, which the guard treats as a refusal.
+ */
+export function passwdHome(): string | null {
+  if (passwdHomeMemo !== null) return passwdHomeMemo.value;
+  let value: string | null = null;
   try {
-    return userInfo().homedir;
+    const env = { PATH: "/usr/bin:/bin" };
+    const name = Bun.spawnSync(["id", "-un"], { env, stdout: "pipe", stderr: "ignore" }).stdout.toString().trim();
+    if (/^[A-Za-z0-9._][A-Za-z0-9._-]*$/.test(name)) {
+      const home = Bun.spawnSync(["/bin/sh", "-c", `printf %s ~${name}`], { env, stdout: "pipe", stderr: "ignore" }).stdout.toString();
+      if (home.startsWith("/")) value = home;
+    }
   } catch {
-    return null;
+    value = null;
   }
+  passwdHomeMemo = { value };
+  return value;
+}
+
+/** The account's own home: `input.accountHome`, else {@link passwdHome}. Null when unknowable. */
+export function accountHomeOf(input: { accountHome?: string }): string | null {
+  return input.accountHome !== undefined ? input.accountHome : passwdHome();
 }
 
 /**

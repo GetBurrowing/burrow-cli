@@ -580,7 +580,7 @@ export interface MigrateDeps {
   /** For launchd's `gui/<uid>` domain. */
   uid: number;
   /**
-   * This account's home. Defaults to `os.userInfo().homedir`. When HOME is not
+   * This account's home. Defaults to passwdHome() (the user database, never $HOME). When HOME is not
    * it, no swap touches launchctl, systemctl or tmux: see activationRefusal.
    */
   accountHome?: string;
