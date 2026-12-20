@@ -88,11 +88,15 @@ export interface DialogContext {
 /**
  * How Claude Code 2.1.295 shows an `ANTHROPIC_API_KEY` in its confirmation:
  * `sk-ant-...` and the key's last 20 characters (measured on moon with a fake
- * key, 2026-10-09). Null for anything that is not an Anthropic key, so a
- * screen naming some other key is never answered.
+ * key, 2026-10-09). It shows that same `sk-ant-...` mask whatever the key's
+ * actual prefix, e.g. a Burrow `brk_` key (measured on 2.1.295 by core task
+ * 01a290c5 stage 3), so the mask is built from our key's last 20 characters
+ * regardless of prefix. The dialog is still answered only when its masked text
+ * equals OUR key's mask exactly. Null for no key, a key under 28 characters,
+ * or one containing whitespace.
  */
 export function maskedApiKey(key: string | undefined): string | null {
-  if (key === undefined || !key.startsWith("sk-ant-") || key.length < 28 || /\s/.test(key)) return null;
+  if (key === undefined || key.length < 28 || /\s/.test(key)) return null;
   return `sk-ant-...${key.slice(-20)}`;
 }
 
