@@ -1,4 +1,5 @@
-import { accessSync, constants as fsConstants, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
 import { CLI_REPO_NAME, webUrl, type Env } from "./repo_source.ts";
 import { burrowName, envValue, suiteName } from "./env_names.ts";
 import { CLI_NAME } from "./version.ts";
@@ -55,6 +56,57 @@ export interface SupervisorInput {
    * `Documentation=` line. Defaults to the process environment.
    */
   env?: Env;
+  /**
+   * The home directory of the account this process runs as. Defaults to
+   * `os.userInfo().homedir`. See {@link activationAllowed}: a unit rendered
+   * under any other home is written but never loaded.
+   */
+  accountHome?: string;
+}
+
+/** A path with symlinks resolved; the path itself when it cannot be resolved (it does not exist). */
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path.replace(/\/+$/, "") || "/";
+  }
+}
+
+/** The account's own home: `input.accountHome`, else the passwd entry for this uid. Null when unknowable. */
+export function accountHomeOf(input: { accountHome?: string }): string | null {
+  if (input.accountHome !== undefined) return input.accountHome;
+  try {
+    return userInfo().homedir;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Why activation is refused for this input, or null when it is allowed.
+ *
+ * THE INVARIANT: a unit rendered under one HOME is never loaded into a service
+ * manager domain that belongs to another. launchd's `gui/<uid>` and systemd's
+ * user manager are keyed by uid (and XDG_RUNTIME_DIR), not by HOME, so a run
+ * with a throwaway HOME (a test, a script, a sudo-ish env) that bootstraps the
+ * watchdog replaces THIS ACCOUNT'S real job with one whose paths point into a
+ * folder that is about to be deleted. On 15 Dec 2026 that left rock's
+ * burrow-watch loaded with temp-HOME paths, exiting EX_CONFIG 78, and every
+ * remote terminal on the machine went absent. Files are still written (they
+ * belong to that HOME); nothing is booted out, bootstrapped, enabled or
+ * reloaded.
+ */
+export function activationRefusal(input: { home: string; accountHome?: string }): string | null {
+  const account = accountHomeOf(input);
+  if (account === null || account === "") return `HOME ${input.home} cannot be compared with this account's home (it is unknown)`;
+  if (canonicalPath(input.home) === canonicalPath(account)) return null;
+  return `HOME ${input.home} is not this account's home (${account})`;
+}
+
+/** True when a unit rendered for `input.home` may be loaded into this account's service manager. */
+export function activationAllowed(input: { home: string; accountHome?: string }): boolean {
+  return activationRefusal(input) === null;
 }
 
 export interface SupervisorPlan {
@@ -80,6 +132,12 @@ export interface SupervisorPlan {
    * two watchdogs.
    */
   loadedProbe?: string[];
+  /**
+   * Set when {@link activationAllowed} refuses this input: the unit is written
+   * and NOTHING is run, not activate, not the probe, not the tmux fallback
+   * (the default tmux socket is keyed by uid too).
+   */
+  notActivated?: string;
 }
 
 /** Detached tmux session running the watcher; survives logout, needs no GUI. */
@@ -308,6 +366,7 @@ export function supervisorPlan(input: SupervisorInput): SupervisorPlan {
         ["launchctl", "bootstrap", `gui/${process.getuid?.() ?? 501}`, path],
       ],
       summary: `LaunchAgent ${LAUNCHD_LABEL}`,
+      ...refusalOf(input),
       loadedProbe: ["launchctl", "print", `gui/${process.getuid?.() ?? 501}/${LAUNCHD_LABEL}`],
       fallback: {
         argv: tmuxSupervisorArgv(input.binary, input.intervalSeconds),
@@ -326,6 +385,7 @@ export function supervisorPlan(input: SupervisorInput): SupervisorPlan {
         ["systemctl", "--user", "enable", "--now", `${SERVICE_NAME}.service`],
       ],
       summary: `systemd user service ${SERVICE_NAME}.service`,
+      ...refusalOf(input),
       loadedProbe: ["systemctl", "--user", "is-active", "--quiet", `${SERVICE_NAME}.service`],
       // Not every Linux has a user systemd instance — containers, Alpine, WSL
       // without systemd, a box with no user session bus. Without this, those
@@ -345,6 +405,11 @@ export function supervisorPlan(input: SupervisorInput): SupervisorPlan {
     activate: [],
     summary: `no supported service manager on ${input.platform}; run "${CLI_NAME} watch" yourself`,
   };
+}
+
+function refusalOf(input: SupervisorInput): { notActivated?: string } {
+  const reason = activationRefusal(input);
+  return reason === null ? {} : { notActivated: `written, not activated: ${reason}` };
 }
 
 export interface SupervisorIo {
@@ -413,6 +478,9 @@ export async function installSupervisor(
   const dir = plan.path.slice(0, plan.path.lastIndexOf("/"));
   io.mkdirp(dir);
   io.writeFile(plan.path, plan.contents);
+  if (plan.notActivated !== undefined) {
+    return { kind: plan.kind, installed: false, summary: plan.notActivated };
+  }
 
   let ok = true;
   for (const [index, argv] of plan.activate.entries()) {

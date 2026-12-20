@@ -819,6 +819,7 @@ describe("supervision on session create", () => {
     const res = await ensureSupervision(io, {
       platform: "linux",
       home: "/home/q",
+      accountHome: "/home/q",
       binary: installedBinary("/home/q"),
       intervalSeconds: 60,
     });
@@ -840,7 +841,7 @@ describe("supervision on session create", () => {
       run: async () => ({ exitCode: 1 }),
     };
     const res = await ensureSupervision(io, {
-      platform: "linux", home: "/home/q", binary: "/b/suite", intervalSeconds: 60,
+      platform: "linux", home: "/home/q", accountHome: "/home/q", binary: "/b/suite", intervalSeconds: 60,
     });
     expect(res.watchdog).toContain("NOT running");
   });
