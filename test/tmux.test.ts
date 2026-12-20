@@ -399,7 +399,9 @@ function recordingStub(outFile: string): string {
     [
       "#!/usr/bin/env bun",
       `await Bun.write(${JSON.stringify(outFile)}, JSON.stringify(Bun.argv.slice(2)));`,
-      "await new Promise(() => {});",
+      // A live timer, not just an unsettled await: bun 1.5 exits 13 on an
+      // unsettled top-level await once nothing else holds the loop open.
+      "setInterval(() => {}, 1 << 30);",
       "",
     ].join("\n"),
   );
