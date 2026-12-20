@@ -114,6 +114,13 @@ export interface InitDeps {
    * why this is optional rather than defaulted to the live implementation.
    */
   supervisorIo?: SupervisorIo;
+  /**
+   * Whose account the service manager belongs to. Defaults to the user
+   * database's home (supervisor.ts activationAllowed): a HOME that is not it
+   * gets the unit written and never loaded. Tests that model the account's own
+   * home set it to that home.
+   */
+  accountHome?: string;
   out(line: string): void;
   /** Refusals. Optional: a caller that supplies none gets them on {@link InitDeps.out}. */
   err?(line: string): void;
@@ -1345,6 +1352,7 @@ export async function runInit(deps: InitDeps, options: InitOptions = {}): Promis
       inheritedLocale: deps.env.LANG ?? deps.env.LC_ALL,
       intervalSeconds: 60,
       env: deps.env,
+      ...(deps.accountHome === undefined ? {} : { accountHome: deps.accountHome }),
     });
     supervisor = await installSupervisor(deps.supervisorIo, plan);
     say(

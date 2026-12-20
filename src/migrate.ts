@@ -60,6 +60,7 @@ import {
   RESTORE_LAUNCHD_LABEL,
   RESTORE_SERVICE_NAME,
   SERVICE_NAME,
+  activationRefusal,
   burrowBinaryFor,
   installedBinary,
   isSupervised,
@@ -578,6 +579,11 @@ export interface MigrateDeps {
   platform: NodeJS.Platform;
   /** For launchd's `gui/<uid>` domain. */
   uid: number;
+  /**
+   * This account's home. Defaults to passwdHome() (the user database, never $HOME). When HOME is not
+   * it, no swap touches launchctl, systemctl or tmux: see activationRefusal.
+   */
+  accountHome?: string;
   /**
    * Run a command (claude, openclaw, systemctl, launchctl, tmux) to completion.
    * Null when it cannot be started at all, i.e. it is not installed. Its argv
@@ -1692,6 +1698,15 @@ function tmuxInUnit(d: MigrateDeps, unit: string): string | null {
   return null;
 }
 
+/**
+ * Why this run may not touch the service manager (or the uid-keyed tmux
+ * socket), or null when it may. Same invariant as installSupervisor: a unit
+ * under one HOME is never loaded into a domain belonging to another.
+ */
+function swapRefusal(d: MigrateDeps): string | null {
+  return activationRefusal({ home: homeOf(d.env), accountHome: d.accountHome });
+}
+
 function writeUnitFile(rw: Rw, path: string, text: string): void {
   rw.d.fs.mkdirp(dirname(path));
   rw.d.fs.writeAtomic(path, text, 0o644);
@@ -1716,6 +1731,13 @@ function swapSystemdUnit(rw: Rw, which: Which, legacy: string): void {
       `${newPath} is written and NOT enabled; ${oldUnit} is untouched. Every later burrow run retries.`,
     ]);
   };
+
+  const refused = swapRefusal(d);
+  if (refused !== null) {
+    // Written, not enabled, not reloaded; the old unit is untouched.
+    writeUnitFile(rw, newPath, newText);
+    return defer(`written, not activated: ${refused}`);
+  }
 
   const en = sc("is-enabled", oldUnit);
   if (en === null) {
@@ -1783,6 +1805,12 @@ function swapPlist(rw: Rw, which: Which, legacy: string): void {
     pushUnique(st.deferred, { ...entry, reason });
     beside(rw, legacy, [`burrow 0.9 has not swapped ${oldLabel} for ${newLabel} yet: ${reason}.`, "Every later burrow run retries."]);
   };
+  const refused = swapRefusal(d);
+  if (refused !== null) {
+    // Like GUARD B, the new plist is NOT written beside the old one: launchd
+    // would load both at that home's next login. Nothing is run.
+    return defer(`not activated: ${refused}`);
+  }
   const pr = lc("print", `${domain}/${oldLabel}`);
   const loaded = pr !== null && pr.exitCode === 0;
   if (loaded && which === "watch" && isSupervised(d.env)) {
@@ -1827,6 +1855,10 @@ function swapTmuxFallback(rw: Rw, legacyWatch: string): void {
   const retired = (d.fs.readdir(dir) ?? []).filter((n) => n.startsWith(`${name}${RETIRED_SUFFIX}`)).sort();
   const source = d.fs.kindOf(legacyWatch) === "file" ? legacyWatch : retired.length > 0 ? join(dir, retired[retired.length - 1] as string) : null;
   if (source === null) return;
+  const entry0 = { step: "tmux" as const, path: `tmux session ${LEGACY_SERVICE_NAME}`, from: LEGACY_SERVICE_NAME, to: SERVICE_NAME };
+  // The default tmux socket is keyed by uid, not HOME: a foreign HOME never reaches it.
+  const refused = swapRefusal(d);
+  if (refused !== null) return pushUnique(st.deferred, { ...entry0, reason: `not swapped: ${refused}` });
   const tmux = (...args: string[]) => d.run(["tmux", ...args], { env: d.env });
   const has = tmux("has-session", "-t", `=${LEGACY_SERVICE_NAME}`);
   if (has === null || has.exitCode !== 0) return;
@@ -1920,5 +1952,5 @@ function rebindUnitBinaries(rw: Rw): void {
     edited++;
     st.rewritten.push({ ...entry, reason: `edited by hand; backup ${file}${BACKUP_SUFFIX}${rw.ts}; takes effect at the next restart` });
   }
-  if (edited > 0 && d.platform === "linux") d.run(["systemctl", "--user", "daemon-reload"], { env: d.env });
+  if (edited > 0 && d.platform === "linux" && swapRefusal(d) === null) d.run(["systemctl", "--user", "daemon-reload"], { env: d.env });
 }

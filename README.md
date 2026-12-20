@@ -833,7 +833,8 @@ optional.
 | `suite_version` | string | This CLI's version |
 | `connection` | object or null | `{dir, suite_url, runtime_id, token_ref, token_at_rest}`: the record for `--dir` (or the working directory), or null when that folder has none |
 | `legacy_connection` | object or null | `{suite_url, runtime_id}`: a machine-level connection saved by 0.7.0 or earlier. It is assigned to no folder, and no agent row ever takes its runtime id |
-| `watchdog` | object | `{installed, loaded}` (0.24.0). `installed`: the `burrow watch` LaunchAgent plist or systemd user unit exists. `loaded`: the service manager has it loaded, or its `burrow-watch` tmux fallback session exists |
+| `watchdog` | object | `{installed, loaded, running}` (0.24.0; `running` added later). `installed`: the `burrow watch` LaunchAgent plist or systemd user unit exists. `loaded`: the service manager has it loaded, or its `burrow-watch` tmux fallback session exists. `running`: a watcher process is actually running (launchd `state = running` or a pid, systemd active, or the tmux fallback session); a loaded job can sit at `spawn scheduled` and never run |
+| `remote_terminal` | object | `{machine_default, available, reason}`, additive. `machine_default`: `on` or `off` (`<config>/burrow/remote-terminal.json`). `available`: the default is on AND the watcher is running. `reason`: `"watcher not running"`, `"machine default off"`, or null when available. Human `status` prints `remote terminal off: watcher not running` and `run: burrow restore` in the first case |
 | `agents` | array | One row per roster entry, plus one per folder that has a record or Burrow entries in `~/.claude.json` and no roster entry. Ordered by root, then session |
 
 A non-null `connection`:

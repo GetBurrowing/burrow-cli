@@ -33,7 +33,7 @@
  * launched it), which does not depend on what the pane process is.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { emptyConfig } from "../../src/config.ts";
@@ -114,6 +114,45 @@ function installAgentStub(): void {
 installAgentStub();
 
 /**
+ * RECORDING `launchctl` AND `systemctl`, shadowing the real ones on PATH.
+ *
+ * `burrow claude` creates a session and so calls ensureSupervision, which
+ * renders the watchdog under ENV.HOME. launchd's gui/<uid> domain and the
+ * systemd user manager are keyed by uid, NOT by HOME: on 15 Dec 2026 this file
+ * ran on a Mac, booted out the account's real technology.milvenan.burrow-watch
+ * and bootstrapped one pointing into ROOT, which was then deleted (EX_CONFIG
+ * 78; every remote terminal on that machine went absent). supervisor.ts now
+ * refuses to activate for a HOME that is not the account's (activationAllowed);
+ * these shims are the second layer, so a regression there still reaches
+ * nothing real. Every call is appended to CALLS_LOG and checked in afterAll.
+ *
+ * Installing them also CREATES CALLS_LOG (empty). A missing log therefore
+ * means the shims never ran their install, and the afterAll check FAILS on it
+ * rather than passing over an empty read (stage 1's probe 2: with the shims
+ * removed nothing wrote the log, and the check passed vacuously).
+ */
+const CALLS_LOG = resolve(ROOT, "calls.log");
+function installServiceManagerShims(): void {
+  for (const name of ["launchctl", "systemctl"]) {
+    const path = resolve(STUB_BIN, name);
+    writeFileSync(path, ["#!/bin/sh", `printf '%s\\n' "${name} $*" >> "${CALLS_LOG}"`, "exit 0", ""].join("\n"), { mode: 0o755 });
+    chmodSync(path, 0o755);
+  }
+  writeFileSync(CALLS_LOG, "", { flag: "a" });
+}
+installServiceManagerShims();
+
+/** Lines of CALLS_LOG that would (re)load or tear down the PRODUCTION watchdog. */
+const ACTIVATING = /\b(bootstrap|bootout|kickstart|load|enable|daemon-reload)\b/;
+const PRODUCTION_WATCHDOG = /technology\.milvenan\.burrow-watch|burrow-watch\.service/;
+function productionWatchdogCalls(): string[] {
+  if (!existsSync(CALLS_LOG)) return [`${CALLS_LOG} is missing: the launchctl/systemctl shims were never installed`];
+  return readFileSync(CALLS_LOG, "utf8")
+    .split("\n")
+    .filter((l) => ACTIVATING.test(l) && (PRODUCTION_WATCHDOG.test(l) || /daemon-reload/.test(l)));
+}
+
+/**
  * A shell probe that exits 0 iff `pid` is alive. `kill -0` asks the kernel
  * whether the pid exists and is signalable (it sends no signal), and it also
  * succeeds for a ZOMBIE: dead, but not yet reaped by its parent. A pane killed
@@ -174,10 +213,13 @@ function severParent(pid: number): void {
 }
 
 afterAll(async () => {
+  // Read before ROOT is removed. Asserted after cleanup so a failure here never leaks a session.
+  const reached = productionWatchdogCalls();
   for (const name of created) await tmuxDeps.run(killSessionArgv(name));
   for (const pid of spawned) if (running(pid)) Bun.spawnSync(["kill", "-9", String(pid)], { stderr: "ignore" });
   rmSync(SOCKET_DIR, { recursive: true, force: true });
   rmSync(ROOT, { recursive: true, force: true });
+  expect(reached).toEqual([]);
 });
 
 /**
@@ -186,6 +228,19 @@ afterAll(async () => {
  * a missing tmux FAILS here unless a reader deliberately opts out — and CI
  * installs a real tmux precisely so it never has to.
  */
+/**
+ * The shims are only a layer if the CLI actually finds them. Resolved with the
+ * EXACT env every cli spawn in this file uses, so a PATH change, a renamed
+ * STUB_BIN or a removed install reads as this sentence.
+ */
+test("launchctl and systemctl resolve to the recording shims in the env the cli is spawned with", () => {
+  const resolved = ["launchctl", "systemctl"].map((name) => {
+    const r = Bun.spawnSync(["/bin/sh", "-c", `command -v ${name}`], { env: ENV, stdout: "pipe", stderr: "ignore" });
+    return new TextDecoder().decode(r.stdout).trim();
+  });
+  expect(resolved).toEqual([resolve(STUB_BIN, "launchctl"), resolve(STUB_BIN, "systemctl")]);
+});
+
 test("the persistence tests below are not silently skipped", () => {
   expect(HAVE_TMUX || envValue(process.env, "CLI_ALLOW_NO_TMUX") === "1").toBe(true);
 });
@@ -335,4 +390,12 @@ describe.if(HAVE_TMUX)("the agent outlives the shell that started it", () => {
     },
     120_000,
   );
+});
+
+/**
+ * Runs last (file order): the same check as afterAll, as a NAMED test so a
+ * regression reads as this sentence and not as a hook error.
+ */
+test("no burrow cli run in this file activated or tore down the production burrow-watch job", () => {
+  expect(productionWatchdogCalls()).toEqual([]);
 });

@@ -232,6 +232,8 @@ describe("init on a machine where nothing is installed", () => {
     const calls: string[] = [];
     const deps = makeDeps(fx, scriptedPrompter(credentialAnswers()), {
       platform: "linux",
+      // The fake models the account whose own home this is (see supervisor_domain_guard.test.ts).
+      accountHome: fx.env.HOME,
       supervisorIo: {
         mkdirp: (d) => calls.push(`mkdirp ${d}`),
         writeFile: (path, contents) => calls.push(`write ${path} :: ${contents.length}B`),

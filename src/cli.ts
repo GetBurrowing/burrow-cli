@@ -47,6 +47,7 @@ import { liveRestoreDeps, runRestore } from "./commands/restore.ts";
 import {
   installSupervisor,
   liveSupervisorIo,
+  liveWatcherDeps,
   readTelemetryAuth,
   resolveSelfBinary,
   supervisorPlan,
@@ -520,7 +521,11 @@ export async function run(
     const i = args.indexOf("--forget");
     const forget = i === -1 ? undefined : args[i + 1];
     const res = await runRestore(
-      { ...liveRestoreDeps(), wire: restoreWirer(process.env, (line) => console.error(`${CLI_NAME} restore: ${line}`)) },
+      {
+        ...liveRestoreDeps(),
+        wire: restoreWirer(process.env, (line) => console.error(`${CLI_NAME} restore: ${line}`)),
+        watcher: liveWatcherDeps(),
+      },
       process.env.HOME ?? "",
       {
         apply: !args.includes("--dry-run"),
@@ -537,13 +542,13 @@ export async function run(
     return runPaneStatus(livePaneStatusDeps(), args);
   }
   if (verb === "update") return runUpdate(liveUpdateDeps());
-  if (verb === "doctor") return runDoctor(await liveDoctorDeps());
+  if (verb === "doctor") return runDoctor({ ...(await liveDoctorDeps()), watcher: liveWatcherDeps() });
   const statusArgs = parseStatusArgs(argv.slice(1));
   if (statusArgs.json) {
     // ONE document on stdout; every other write is diverted to stderr.
     return divertStdout(async (io) => {
       const dir = resolvePath(process.cwd(), statusArgs.dir ?? ".");
-      const input = liveStatusJsonInput(process.env, dir, liveTmuxDeps(process.env));
+      const input = liveStatusJsonInput(process.env, dir, liveTmuxDeps(process.env), liveWatcherDeps());
       const doc = await statusDocument(input);
       io.stdout(renderStatusDocument(doc));
       io.stderr(`${CLI_NAME} status: ${doc.agents.length} agents\n`);
@@ -551,7 +556,7 @@ export async function run(
       return 0;
     });
   }
-  return runStatus(await liveStatusDeps());
+  return runStatus(await liveStatusDeps(process.env, liveWatcherDeps()));
 }
 
 if (import.meta.main) {

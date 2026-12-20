@@ -111,7 +111,7 @@ function rig(): Rig {
   } as Rig;
 }
 
-const input = (fx: CleanEnv, platform: NodeJS.Platform) => ({ platform, home: fx.home, binary: `${fx.home}/.local/bin/burrow`, intervalSeconds: 60 });
+const input = (fx: CleanEnv, platform: NodeJS.Platform) => ({ platform, home: fx.home, accountHome: fx.home, binary: `${fx.home}/.local/bin/burrow`, intervalSeconds: 60 });
 
 describe("a second init does not load a second watchdog (launchd)", () => {
   test("REPRO 1: bootstrap failed once (tmux fallback), then succeeds: the tmux session is removed", async () => {

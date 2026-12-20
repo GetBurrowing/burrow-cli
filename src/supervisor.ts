@@ -1,4 +1,4 @@
-import { accessSync, constants as fsConstants, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { CLI_REPO_NAME, webUrl, type Env } from "./repo_source.ts";
 import { burrowName, envValue, suiteName } from "./env_names.ts";
 import { CLI_NAME } from "./version.ts";
@@ -55,6 +55,81 @@ export interface SupervisorInput {
    * `Documentation=` line. Defaults to the process environment.
    */
   env?: Env;
+  /**
+   * The home directory of the account this process runs as. Defaults to
+   * {@link passwdHome} (the user database, never $HOME). See {@link activationAllowed}: a unit rendered
+   * under any other home is written but never loaded.
+   */
+  accountHome?: string;
+}
+
+/** A path with symlinks resolved; the path itself when it cannot be resolved (it does not exist). */
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path.replace(/\/+$/, "") || "/";
+  }
+}
+
+let passwdHomeMemo: { value: string | null } | null = null;
+
+/**
+ * This uid's home from the user database, NEVER from $HOME.
+ *
+ * NOT `os.userInfo().homedir`: under Bun that returns $HOME (and `username`
+ * returns $USER), measured on rock 2026-12-20 with `HOME=/nonexistent bun -e`.
+ * A guard that compares HOME with something derived from HOME always passes.
+ * `id -un` asks getpwuid for the name; `~name` (a NAMED tilde, unlike bare
+ * `~`) is expanded by sh through getpwnam. Read once per process. Null when
+ * either step fails, which the guard treats as a refusal.
+ */
+export function passwdHome(): string | null {
+  if (passwdHomeMemo !== null) return passwdHomeMemo.value;
+  let value: string | null = null;
+  try {
+    const env = { PATH: "/usr/bin:/bin" };
+    const name = Bun.spawnSync(["id", "-un"], { env, stdout: "pipe", stderr: "ignore" }).stdout.toString().trim();
+    if (/^[A-Za-z0-9._][A-Za-z0-9._-]*$/.test(name)) {
+      const home = Bun.spawnSync(["/bin/sh", "-c", `printf %s ~${name}`], { env, stdout: "pipe", stderr: "ignore" }).stdout.toString();
+      if (home.startsWith("/")) value = home;
+    }
+  } catch {
+    value = null;
+  }
+  passwdHomeMemo = { value };
+  return value;
+}
+
+/** The account's own home: `input.accountHome`, else {@link passwdHome}. Null when unknowable. */
+export function accountHomeOf(input: { accountHome?: string }): string | null {
+  return input.accountHome !== undefined ? input.accountHome : passwdHome();
+}
+
+/**
+ * Why activation is refused for this input, or null when it is allowed.
+ *
+ * THE INVARIANT: a unit rendered under one HOME is never loaded into a service
+ * manager domain that belongs to another. launchd's `gui/<uid>` and systemd's
+ * user manager are keyed by uid (and XDG_RUNTIME_DIR), not by HOME, so a run
+ * with a throwaway HOME (a test, a script, a sudo-ish env) that bootstraps the
+ * watchdog replaces THIS ACCOUNT'S real job with one whose paths point into a
+ * folder that is about to be deleted. On 15 Dec 2026 that left rock's
+ * burrow-watch loaded with temp-HOME paths, exiting EX_CONFIG 78, and every
+ * remote terminal on the machine went absent. Files are still written (they
+ * belong to that HOME); nothing is booted out, bootstrapped, enabled or
+ * reloaded.
+ */
+export function activationRefusal(input: { home: string; accountHome?: string }): string | null {
+  const account = accountHomeOf(input);
+  if (account === null || account === "") return `HOME ${input.home} cannot be compared with this account's home (it is unknown)`;
+  if (canonicalPath(input.home) === canonicalPath(account)) return null;
+  return `HOME ${input.home} is not this account's home (${account})`;
+}
+
+/** True when a unit rendered for `input.home` may be loaded into this account's service manager. */
+export function activationAllowed(input: { home: string; accountHome?: string }): boolean {
+  return activationRefusal(input) === null;
 }
 
 export interface SupervisorPlan {
@@ -80,6 +155,12 @@ export interface SupervisorPlan {
    * two watchdogs.
    */
   loadedProbe?: string[];
+  /**
+   * Set when {@link activationAllowed} refuses this input: the unit is written
+   * and NOTHING is run, not activate, not the probe, not the tmux fallback
+   * (the default tmux socket is keyed by uid too).
+   */
+  notActivated?: string;
 }
 
 /** Detached tmux session running the watcher; survives logout, needs no GUI. */
@@ -308,6 +389,7 @@ export function supervisorPlan(input: SupervisorInput): SupervisorPlan {
         ["launchctl", "bootstrap", `gui/${process.getuid?.() ?? 501}`, path],
       ],
       summary: `LaunchAgent ${LAUNCHD_LABEL}`,
+      ...refusalOf(input),
       loadedProbe: ["launchctl", "print", `gui/${process.getuid?.() ?? 501}/${LAUNCHD_LABEL}`],
       fallback: {
         argv: tmuxSupervisorArgv(input.binary, input.intervalSeconds),
@@ -326,6 +408,7 @@ export function supervisorPlan(input: SupervisorInput): SupervisorPlan {
         ["systemctl", "--user", "enable", "--now", `${SERVICE_NAME}.service`],
       ],
       summary: `systemd user service ${SERVICE_NAME}.service`,
+      ...refusalOf(input),
       loadedProbe: ["systemctl", "--user", "is-active", "--quiet", `${SERVICE_NAME}.service`],
       // Not every Linux has a user systemd instance — containers, Alpine, WSL
       // without systemd, a box with no user session bus. Without this, those
@@ -347,6 +430,11 @@ export function supervisorPlan(input: SupervisorInput): SupervisorPlan {
   };
 }
 
+function refusalOf(input: SupervisorInput): { notActivated?: string } {
+  const reason = activationRefusal(input);
+  return reason === null ? {} : { notActivated: `written, not activated: ${reason}` };
+}
+
 export interface SupervisorIo {
   mkdirp(dir: string): void;
   writeFile(path: string, contents: string): void;
@@ -356,6 +444,14 @@ export interface SupervisorIo {
    * still installed? An io without it (a test's fake) is taken to have none.
    */
   exists?(path: string): boolean;
+  /**
+   * Run a READ-ONLY query and collect its stdout (`launchctl print`,
+   * `systemctl --user show`). Used by {@link checkLoadedWatcher} only. An io
+   * without it cannot inspect the loaded job, and the check says so.
+   */
+  capture?(argv: string[]): Promise<{ stdout: string; exitCode: number }>;
+  /** A file's text, or null when it cannot be read. Used to read the on-disk unit. */
+  readFile?(path: string): string | null;
 }
 
 export interface SupervisorResult {
@@ -413,6 +509,9 @@ export async function installSupervisor(
   const dir = plan.path.slice(0, plan.path.lastIndexOf("/"));
   io.mkdirp(dir);
   io.writeFile(plan.path, plan.contents);
+  if (plan.notActivated !== undefined) {
+    return { kind: plan.kind, installed: false, summary: plan.notActivated };
+  }
 
   let ok = true;
   for (const [index, argv] of plan.activate.entries()) {
@@ -619,7 +718,345 @@ export function liveSupervisorIo(): SupervisorIo {
       const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe" });
       return { exitCode: await proc.exited };
     },
+    async capture(argv) {
+      const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe" });
+      const stdout = await new Response(proc.stdout).text();
+      return { stdout, exitCode: await proc.exited };
+    },
+    readFile(path) {
+      try {
+        return readFileSync(path, "utf8");
+      } catch {
+        return null;
+      }
+    },
   };
+}
+
+/* ------------------------------------------------------------------------- */
+/* Is the LOADED watchdog the one on disk? (doctor reports, restore heals)    */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * What {@link checkLoadedWatcher} and {@link healWatcher} need besides HOME.
+ * `io` is ALWAYS injected: the commands take it from their deps, and only
+ * cli.ts builds the live one ({@link liveWatcherDeps}). A test or a reviewer
+ * drives the whole path with a fake `capture`/`run` and nothing is spawned.
+ */
+export interface WatcherDeps {
+  io: SupervisorIo;
+  platform: NodeJS.Platform;
+  /** The uid whose launchd domain is `gui/<uid>`. */
+  uid: number;
+  /** As {@link SupervisorInput.accountHome}: defaults to the user database. */
+  accountHome?: string;
+}
+
+export interface WatcherInput extends WatcherDeps {
+  home: string;
+}
+
+/** The live wiring. Built in cli.ts only, never inside a command. */
+export function liveWatcherDeps(): WatcherDeps {
+  return { io: liveSupervisorIo(), platform: process.platform, uid: process.getuid?.() ?? 501 };
+}
+
+/** The fields of `launchctl print gui/<uid>/<label>` that say what is actually loaded. */
+export interface LoadedLaunchdJob {
+  program: string | null;
+  stdoutPath: string | null;
+  stderrPath: string | null;
+  state: string | null;
+  /** Null when it never exited or the field is absent. */
+  lastExitCode: number | null;
+  /** The running process's pid (`pid = N`), or null when none is running. */
+  pid: number | null;
+}
+
+/**
+ * Parse `launchctl print`. Top-level fields are ONE tab deep (`\tkey = value`);
+ * nested dictionaries (environment, endpoints) are deeper and ignored. When
+ * there is no `program` field, the first entry of `arguments` is the program.
+ */
+export function parseLaunchctlPrint(text: string): LoadedLaunchdJob {
+  const fields = new Map<string, string>();
+  let firstArgument: string | null = null;
+  let inArguments = false;
+  for (const line of text.split("\n")) {
+    if (inArguments) {
+      const arg = /^\t\t(\S.*)$/.exec(line);
+      if (arg && firstArgument === null) firstArgument = arg[1]!.trim();
+      if (/^\t\}/.test(line)) inArguments = false;
+      continue;
+    }
+    const m = /^\t([a-z][a-z ]*?) = (.*)$/.exec(line);
+    if (!m) continue;
+    if (m[1] === "arguments" && m[2]!.trim() === "{") {
+      inArguments = true;
+      continue;
+    }
+    if (!fields.has(m[1]!)) fields.set(m[1]!, m[2]!.trim());
+  }
+  const code = /^(-?\d+)/.exec(fields.get("last exit code") ?? "");
+  const pid = /^(\d+)$/.exec(fields.get("pid") ?? "");
+  return {
+    program: fields.get("program") ?? firstArgument,
+    stdoutPath: fields.get("stdout path") ?? null,
+    stderrPath: fields.get("stderr path") ?? null,
+    state: fields.get("state") ?? null,
+    lastExitCode: code ? Number(code[1]) : null,
+    pid: pid ? Number(pid[1]) : null,
+  };
+}
+
+function xmlText(s: string): string {
+  return s
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+/** ProgramArguments[0], StandardOutPath and StandardErrorPath of an XML plist. */
+export function parseWatcherPlist(text: string): { program: string | null; stdoutPath: string | null; stderrPath: string | null } {
+  const program = /<key>ProgramArguments<\/key>\s*<array>\s*<string>([^<]*)<\/string>/.exec(text);
+  const out = /<key>StandardOutPath<\/key>\s*<string>([^<]*)<\/string>/.exec(text);
+  const err = /<key>StandardErrorPath<\/key>\s*<string>([^<]*)<\/string>/.exec(text);
+  return {
+    program: program ? xmlText(program[1]!) : null,
+    stdoutPath: out ? xmlText(out[1]!) : null,
+    stderrPath: err ? xmlText(err[1]!) : null,
+  };
+}
+
+/** `systemctl --user show -p ...` as a map. */
+export function parseSystemctlShow(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of text.split("\n")) {
+    const eq = line.indexOf("=");
+    if (eq > 0) out[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+  }
+  return out;
+}
+
+export type WatcherCheck =
+  /** No service manager this module drives. */
+  | { kind: "unsupported"; reason: string }
+  /** {@link activationRefusal}: a foreign HOME. Nothing was queried. */
+  | { kind: "refused"; reason: string }
+  /** No unit on disk: nothing to compare with (`burrow init` writes one). */
+  | { kind: "no-unit"; unitPath: string }
+  /** The io cannot query the service manager. */
+  | { kind: "unknown"; unitPath: string; reason: string }
+  | { kind: "ok"; unitPath: string; detail: string }
+  /**
+   * The loaded job is not the unit on disk, or it is dead, or it is not loaded.
+   * `fix` is the exact sequence that reloads the ON-DISK unit; `line` is the
+   * sentence restore prints after running it.
+   */
+  | { kind: "drift"; unitPath: string; reason: string; fix: string[][]; line: string };
+
+/**
+ * THE read-only query of what the service manager has loaded for the
+ * watchdog, or null where there is none. The one definition: the loaded-job
+ * check below and `burrow status` ({@link probeWatcher}) both ask through it.
+ * `launchctl print` exits 0 for any LOADED job, running or not (rock, 15 Dec
+ * 2026: `state = spawn scheduled`, `last exit code = 78`, exit 0), so its
+ * output is parsed, never just its exit code.
+ */
+export function watcherProbeArgv(platform: NodeJS.Platform, uid: number): string[] | null {
+  if (platform === "darwin") return ["launchctl", "print", `gui/${uid}/${LAUNCHD_LABEL}`];
+  if (platform === "linux") {
+    return ["systemctl", "--user", "show", "-p", "FragmentPath", "-p", "NeedDaemonReload", "-p", "ActiveState", `${SERVICE_NAME}.service`];
+  }
+  return null;
+}
+
+/**
+ * Is the watchdog loaded, and is it RUNNING? From {@link watcherProbeArgv}'s
+ * output: on darwin `state = running` or a `pid = N` line
+ * ({@link parseLaunchctlPrint}); on linux `ActiveState=active` (what
+ * `systemctl --user is-active` reports) with loaded = a FragmentPath.
+ * READ-ONLY, never heals. Null when nothing was (or could be) asked: an
+ * unsupported platform, a HOME {@link activationRefusal} refuses (the
+ * `gui/<uid>` domain is not that HOME's), an io without `capture`, or a
+ * query that threw.
+ */
+export async function probeWatcher(input: WatcherInput): Promise<{ loaded: boolean; running: boolean } | null> {
+  const argv = watcherProbeArgv(input.platform, input.uid);
+  if (argv === null || activationRefusal(input) !== null || input.io.capture === undefined) return null;
+  let out: { stdout: string; exitCode: number };
+  try {
+    out = await input.io.capture(argv);
+  } catch {
+    return null;
+  }
+  if (input.platform === "darwin") {
+    if (out.exitCode !== 0) return { loaded: false, running: false };
+    const job = parseLaunchctlPrint(out.stdout);
+    return { loaded: true, running: job.state === "running" || job.pid !== null };
+  }
+  if (out.exitCode !== 0) return { loaded: false, running: false };
+  const props = parseSystemctlShow(out.stdout);
+  return { loaded: (props.FragmentPath ?? "") !== "", running: props.ActiveState === "active" };
+}
+
+/** A shell-ready rendering of `fix`, for doctor's remedy. */
+export function fixCommand(fix: string[][]): string {
+  return fix.map((argv) => argv.map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, "'\\''")}'`)).join(" ")).join(" && ");
+}
+
+/**
+ * Compare what the service manager has LOADED for the watchdog with the unit
+ * on disk under `input.home`. READ-ONLY: the only commands run are
+ * `launchctl print` / `systemctl --user show`, through `input.io.capture`.
+ *
+ * Goes through {@link activationRefusal} FIRST: for a HOME that is not this
+ * account's, the domain is not that HOME's, so nothing is even queried.
+ */
+export async function checkLoadedWatcher(input: WatcherInput): Promise<WatcherCheck> {
+  if (input.platform !== "darwin" && input.platform !== "linux") {
+    return { kind: "unsupported", reason: `no supported service manager on ${input.platform}` };
+  }
+  const refusal = activationRefusal(input);
+  if (refusal !== null) return { kind: "refused", reason: refusal };
+  const { io } = input;
+  const unitPath =
+    input.platform === "darwin"
+      ? `${input.home}/Library/LaunchAgents/${LAUNCHD_LABEL}.plist`
+      : `${input.home}/.config/systemd/user/${SERVICE_NAME}.service`;
+  const onDisk = io.readFile?.(unitPath) ?? null;
+  if (onDisk === null) return { kind: "no-unit", unitPath };
+  if (io.capture === undefined) return { kind: "unknown", unitPath, reason: "this io cannot query the service manager" };
+
+  if (input.platform === "darwin") {
+    const domain = `gui/${input.uid}`;
+    const fix = [
+      ["launchctl", "bootout", `${domain}/${LAUNCHD_LABEL}`],
+      ["launchctl", "bootstrap", domain, unitPath],
+    ];
+    let printed: { stdout: string; exitCode: number };
+    try {
+      printed = await io.capture(watcherProbeArgv("darwin", input.uid)!);
+    } catch (err) {
+      return { kind: "unknown", unitPath, reason: `launchctl print failed: ${(err as Error).message}` };
+    }
+    if (printed.exitCode !== 0) {
+      return {
+        kind: "drift",
+        unitPath,
+        reason: `${LAUNCHD_LABEL} is not loaded`,
+        fix: [fix[1]!],
+        line: `watcher: job was not loaded; bootstrapped from ${unitPath}`,
+      };
+    }
+    const loaded = parseLaunchctlPrint(printed.stdout);
+    const want = parseWatcherPlist(onDisk);
+    const differs: string[] = [];
+    const same = (a: string | null, b: string | null) => (a === null || b === null ? a === b : canonicalPath(a) === canonicalPath(b));
+    if (!same(loaded.program, want.program)) differs.push(`program ${loaded.program ?? "(none)"} (unit: ${want.program ?? "(none)"})`);
+    if (!same(loaded.stdoutPath, want.stdoutPath)) differs.push(`stdout path ${loaded.stdoutPath ?? "(none)"} (unit: ${want.stdoutPath ?? "(none)"})`);
+    if (!same(loaded.stderrPath, want.stderrPath)) differs.push(`stderr path ${loaded.stderrPath ?? "(none)"} (unit: ${want.stderrPath ?? "(none)"})`);
+    const dead = loaded.state !== "running" && loaded.lastExitCode !== null && loaded.lastExitCode !== 0;
+    if (differs.length === 0 && !dead) {
+      return { kind: "ok", unitPath, detail: `loaded from ${unitPath}${loaded.state === null ? "" : `, ${loaded.state}`}` };
+    }
+    const reason = differs.length > 0 ? `loaded job differs from ${unitPath}: ${differs.join("; ")}` : `loaded job is ${loaded.state ?? "not running"} with last exit code ${loaded.lastExitCode}`;
+    return {
+      kind: "drift",
+      unitPath,
+      reason,
+      fix,
+      line: `watcher: loaded job pointed at ${loaded.stdoutPath ?? "(no stdout path)"}; re-bootstrapped from ${unitPath}`,
+    };
+  }
+
+  const unit = `${SERVICE_NAME}.service`;
+  let shown: { stdout: string; exitCode: number };
+  try {
+    shown = await io.capture(watcherProbeArgv("linux", input.uid)!);
+  } catch (err) {
+    return { kind: "unknown", unitPath, reason: `systemctl show failed: ${(err as Error).message}` };
+  }
+  if (shown.exitCode !== 0) return { kind: "unknown", unitPath, reason: `systemctl --user show exited ${shown.exitCode}` };
+  const props = parseSystemctlShow(shown.stdout);
+  const fragment = props.FragmentPath ?? "";
+  const needReload = props.NeedDaemonReload === "yes";
+  if (fragment === "") {
+    return {
+      kind: "drift",
+      unitPath,
+      reason: `${unit} is not loaded`,
+      fix: [
+        ["systemctl", "--user", "daemon-reload"],
+        ["systemctl", "--user", "enable", "--now", unit],
+      ],
+      line: `watcher: ${unit} was not loaded; daemon-reload + enable --now of ${unitPath}`,
+    };
+  }
+  const moved = canonicalPath(fragment) !== canonicalPath(unitPath);
+  if (!moved && !needReload) {
+    return { kind: "ok", unitPath, detail: `loaded from ${unitPath}${props.ActiveState ? `, ${props.ActiveState}` : ""}` };
+  }
+  const why = [moved ? `FragmentPath ${fragment}` : null, needReload ? "NeedDaemonReload=yes" : null].filter((x) => x !== null).join(", ");
+  return {
+    kind: "drift",
+    unitPath,
+    reason: `loaded unit differs from ${unitPath}: ${why}`,
+    fix: [
+      ["systemctl", "--user", "daemon-reload"],
+      ["systemctl", "--user", "restart", unit],
+    ],
+    line: `watcher: loaded unit was ${fragment} (${why}); daemon-reload + restart of ${unitPath}`,
+  };
+}
+
+/**
+ * Restore's half: {@link checkLoadedWatcher}, then, on drift, run its `fix`
+ * through `input.io.run` and log ONE line. Same bootout-then-bootstrap order
+ * as {@link supervisorPlan}'s activation, so there is one recipe. `apply:
+ * false` (restore --dry-run) logs what it would do and runs nothing.
+ * Never throws.
+ */
+export async function healWatcher(
+  input: WatcherInput,
+  log: (line: string) => void,
+  opts: { apply: boolean } = { apply: true },
+): Promise<{ check: WatcherCheck; healed: boolean }> {
+  let check: WatcherCheck;
+  try {
+    check = await checkLoadedWatcher(input);
+  } catch (err) {
+    check = { kind: "unknown", unitPath: "", reason: (err as Error).message };
+  }
+  if (check.kind === "refused") {
+    log(`watcher: not checked: ${check.reason}`);
+    return { check, healed: false };
+  }
+  if (check.kind !== "drift") return { check, healed: false };
+  if (!opts.apply) {
+    log(`watcher: would run ${fixCommand(check.fix)} (${check.reason})`);
+    return { check, healed: false };
+  }
+  let ok = true;
+  for (const [index, argv] of check.fix.entries()) {
+    let exitCode: number;
+    try {
+      exitCode = (await input.io.run(argv)).exitCode;
+    } catch {
+      exitCode = 127;
+    }
+    // A bootout of a label launchd no longer has is allowed to fail, as in installSupervisor.
+    const teardown = argv[0] === "launchctl" && argv[1] === "bootout" && index === 0;
+    if (exitCode !== 0 && !teardown) {
+      ok = false;
+      log(`watcher: ${argv.join(" ")} FAILED (exit ${exitCode}); ${check.reason}`);
+      break;
+    }
+  }
+  if (ok) log(check.line);
+  return { check, healed: ok };
 }
 
 /* ------------------------------------------------------------------------- */
