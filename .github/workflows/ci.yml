@@ -85,7 +85,27 @@ jobs:
       # setup-bun works on this runner as-is. `actions/setup-python` does not —
       # its manifest covers Ubuntu, macOS and Windows only — but bun ships a
       # static binary, which was verified on this runner before relying on it.
+      #
+      # THE DOWNLOAD CAN STALL FOR EVER. On 2026-12-20 this step sat for 45
+      # minutes on the self-hosted runner, four times in one afternoon: it held
+      # an open connection to GitHub's download host that had stopped sending,
+      # and the action has no timeout of its own. The same download from inside
+      # the stuck job's container took under a second, so it is a stalled
+      # connection, not an outage. The job never reached install, typecheck or
+      # test, and a required check that never finishes blocks the merge.
+      # So: two minutes, then one more try. The second try has no
+      # `continue-on-error`, so two stalls in a row still fail the job loudly.
       - uses: oven-sh/setup-bun@v2
+        id: setup_bun
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          bun-version: latest
+
+      - name: Set up bun again after a stalled or failed first try
+        if: steps.setup_bun.outcome != 'success'
+        uses: oven-sh/setup-bun@v2
+        timeout-minutes: 3
         with:
           bun-version: latest
 
@@ -139,7 +159,18 @@ jobs:
       - name: Install tmux
         run: brew install tmux
 
+      # Same two-tries shape as the Linux job; see the note there.
       - uses: oven-sh/setup-bun@v2
+        id: setup_bun
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          bun-version: latest
+
+      - name: Set up bun again after a stalled or failed first try
+        if: steps.setup_bun.outcome != 'success'
+        uses: oven-sh/setup-bun@v2
+        timeout-minutes: 3
         with:
           bun-version: latest
 
