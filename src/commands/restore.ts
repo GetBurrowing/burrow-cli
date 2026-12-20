@@ -41,6 +41,7 @@ import { isLegacyContinueWrapper, renamedLaunchArgv } from "../legacy_names.ts";
 import { CHANNEL_SERVER } from "./init.ts";
 import { launchRemoteTerminal } from "../terminal/host.ts";
 import { readAgentRecordExact } from "../agent_connections.ts";
+import { healWatcher, type WatcherDeps } from "../supervisor.ts";
 
 export interface RestoreDeps {
   tmux: TmuxDeps;
@@ -75,6 +76,17 @@ export interface RestoreDeps {
    * folder's agent record says `mode: joined`.
    */
   joined?(cwd: string): boolean;
+  /**
+   * The watchdog check ({@link healWatcher}): when the LOADED burrow-watch job
+   * is not the unit on disk under `home` (paths into a deleted temp HOME, dead
+   * with a non-zero exit, or not loaded), restore reloads the on-disk unit and
+   * says so in one line. INJECTED, never built here: only cli.ts passes the
+   * live service manager, so a test or a reviewer drives
+   * this with a fake `capture`/`run` and nothing is spawned. Optional: absent,
+   * restore does not look at the watchdog. Goes through activationAllowed
+   * first: a HOME that is not this account's heals nothing.
+   */
+  watcher?: WatcherDeps;
 }
 
 export function liveRestoreDeps(env = process.env): RestoreDeps {
@@ -300,6 +312,10 @@ export async function runRestore(
     deps.log(`forgot ${opts.forget}`);
     return { started: [], skipped: [], failed: [] };
   }
+
+  // The watchdog first: it is what keeps the agents below alive, and it is
+  // independent of whether any are recorded.
+  if (deps.watcher !== undefined) await healWatcher({ ...deps.watcher, home }, deps.log, { apply: opts.apply });
 
   const all = loadRoster(deps, home);
   if (all.length === 0) {
