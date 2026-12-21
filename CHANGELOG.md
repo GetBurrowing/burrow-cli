@@ -10,6 +10,31 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.31.1
+
+**An unattended agent gets past Claude Code 2.1.354's launch screens again,
+and a signed-out one is reported as signed out.** A patch: nothing changes on
+older versions of Claude Code, whose wordings are all still recognised.
+
+Claude Code 2.1.354 reworded screens this CLI matches word for word, so nobody
+answered its launch dialogs and an agent with no login read `ready`.
+
+- **Launch dialogs**: the new lower-case footer (`enter to confirm · esc to
+  cancel`) and the new "Trust this folder?" text are answered with the same
+  keys as before, under the same checks. The folder must be the one the agent
+  was launched in, the key must be the agent's own, and the channel list must
+  be exactly ours.
+- **"New MCP server found in this project"**: 2.1.354 ends it with `esc to
+  reject`, and shows it even with `--dangerously-skip-permissions`. It is
+  answered as before: continue without the server.
+- **Sign-in screens**: the new signed-out line, login-method options and
+  sign-in URL screen (`https://claude.ai/oauth/authorize?`) are recognised.
+  They are still never answered.
+- **First-run security notes**: the prompt without its ellipsis is recognised.
+- The development-channels text, the startup 401 notice and the failed-turn
+  error for a bad API key are unchanged in 2.1.354.
+- To pick it up: update the CLI and restart the agent.
+
 ## 0.31.0
 
 **A run under a throwaway HOME can no longer replace the machine's real

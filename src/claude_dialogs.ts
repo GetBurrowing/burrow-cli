@@ -13,8 +13,8 @@
  *
  *  1. ONLY A SCREEN WE KNOW, WORD FOR WORD. A dialog is recognised by its whole
  *     text, not by a keyword: the block between the last horizontal rule and
- *     the "Enter to confirm · Esc to cancel" footer, whitespace-collapsed (the
- *     pane re-wraps it to its width), must equal a template below exactly,
+ *     the footer ({@link DIALOG_FOOTERS}), whitespace-collapsed (the pane
+ *     re-wraps it to its width), must equal a template below exactly,
  *     with a placeholder only where the text names this launch (the folder,
  *     the channel, the MCP server) — and those placeholders are checked too.
  *     The footer must be the LAST line on the screen, so an agent that merely
@@ -30,10 +30,12 @@
  *     exact-match form. A bare `-t NAME` falls back to a PREFIX match, which
  *     would type into `NAME-2` (another agent) if NAME were gone.
  *
- * The screens were captured from Claude Code 2.1.288 on Linux, and are kept as
- * fixtures under test/fixtures/claude-code-2.1.288-dialogs/. When Claude Code
- * rewords one, it stops being answered (rule 1) and the fixture test says
- * which.
+ * The screens were captured from Claude Code 2.1.288 and 2.1.354 on Linux, and
+ * are kept as fixtures under test/fixtures/claude-code-2.1.288-dialogs/ and
+ * claude-code-2.1.354-dialogs/. When Claude Code rewords one, it stops being
+ * answered (rule 1) and the fixture test says which. A NEW WORDING IS ADDED
+ * BESIDE THE OLD ONE, never in its place and never as a looser match: people's
+ * own machines run many Claude Code versions.
  */
 import { appendFileSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -42,8 +44,11 @@ import { TMUX, type TmuxDeps } from "./tmux.ts";
 import { resolveTmux } from "./halt.ts";
 import { consentPath, needsConsent, readConsent, type LaunchConsent } from "./launch_consent.ts";
 
-/** The last line of every dialog this module answers. */
-export const DIALOG_FOOTER = "Enter to confirm · Esc to cancel";
+/** The last line of the dialogs this module answers: up to 2.1.295, then 2.1.354. */
+export const DIALOG_FOOTERS: readonly string[] = ["Enter to confirm · Esc to cancel", "enter to confirm · esc to cancel"];
+
+/** 2.1.354 ends the MCP-server dialog, and only that one, with this instead. */
+export const MCP_FOOTER = "enter to confirm · esc to reject";
 
 /**
  * The channel `burrow claude` loads (`server:` + init.ts CHANNEL_SERVER, asserted
@@ -102,8 +107,10 @@ export function maskedApiKey(key: string | undefined): string | null {
 
 interface DialogSpec {
   name: DialogName;
-  /** The whole block, whitespace-collapsed, with `{x}` placeholders. */
+  /** The whole block above the footer, whitespace-collapsed, with `{x}` placeholders. */
   template: string;
+  /** The footers this dialog may end with. Default {@link DIALOG_FOOTERS}. */
+  footers?: readonly string[];
   /** Every option label, in screen order. The cursor must sit on one of them. */
   options: string[];
   /** Placeholder values that must hold, or the dialog is not ours to answer. */
@@ -129,7 +136,8 @@ function folderMatches(shown: string, ctx: DialogContext): boolean {
 }
 
 /**
- * The known dialogs, exactly as Claude Code 2.1.288 draws them.
+ * The known dialogs, exactly as Claude Code 2.1.288 and 2.1.354 draw them.
+ * 2.1.354 changed the footer of all of them and the body of trust-folder only.
  *
  * Keys, and why each is the safe continue:
  *
@@ -150,9 +158,9 @@ function folderMatches(shown: string, ctx: DialogContext): boolean {
  *    only when the cursor is on it. Approving an unknown project MCP server is
  *    a grant, so it is never sent; continuing without it grants nothing.
  *    (suite registers its own MCP entries in local scope, which does not raise
- *    this dialog, and with `--dangerously-skip-permissions` 2.1.288 did not
- *    show it at all — it is here so a project `.mcp.json` cannot park an
- *    agent.)
+ *    this dialog. With `--dangerously-skip-permissions` 2.1.288 did not show
+ *    it at all; 2.1.354 DOES, before the bypass-permissions warning, so a
+ *    project `.mcp.json` would park an agent.)
  *  - api-key-confirm: Claude Code asks whether to use the `ANTHROPIC_API_KEY`
  *    it found in its environment, and the cursor starts on "No (recommended)".
  *    Up moves it to "Yes"; Enter confirms only once it is there. Answered ONLY
@@ -171,8 +179,19 @@ export const DIALOGS: readonly DialogSpec[] = [
       "Accessing workspace: {folder} Quick safety check: Is this a project you created or one you trust? " +
       "(Like your own code, a well-known open source project, or work from your team). If not, take a moment " +
       "to review what's in this folder first. Claude Code'll be able to read, edit, and execute files here. " +
-      `Security guide No, exit Yes, I trust this folder ${DIALOG_FOOTER}`,
+      "Security guide No, exit Yes, I trust this folder",
     options: ["No, exit", "Yes, I trust this folder"],
+    check: (f, ctx) => folderMatches(f.folder ?? "", ctx),
+    keys: (cursor) => (cursor === "No, exit" ? ["Down"] : ["Enter"]),
+  },
+  {
+    // 2.1.354's wording of the same dialog.
+    name: "trust-folder",
+    template:
+      "Trust this folder? {folder} Files here can run code without asking. " +
+      "Learn more: https://code.claude.com/docs/en/permissions No, exit Yes, I trust this folder",
+    options: ["No, exit", "Yes, I trust this folder"],
+    // MUTATION-ANCHOR trust-folder-2.1.354
     check: (f, ctx) => folderMatches(f.folder ?? "", ctx),
     keys: (cursor) => (cursor === "No, exit" ? ["Down"] : ["Enter"]),
   },
@@ -182,7 +201,7 @@ export const DIALOGS: readonly DialogSpec[] = [
       "WARNING: Loading development channels --dangerously-load-development-channels is for local channel " +
       "development only. Do not use this option to run channels you have downloaded off the internet. " +
       "Please use --channels to run a list of approved channels. Channels: {channels} " +
-      `1. I am using this for local development 2. Exit ${DIALOG_FOOTER}`,
+      "1. I am using this for local development 2. Exit",
     options: ["1. I am using this for local development", "2. Exit"],
     check: (f) => f.channels === BURROW_CHANNEL,
     keys: () => ["1"],
@@ -194,7 +213,7 @@ export const DIALOGS: readonly DialogSpec[] = [
       "not ask for your approval before running potentially dangerous commands. This mode should only be used " +
       "in a sandboxed container/VM that has restricted internet access and can easily be restored if damaged. " +
       "By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode. " +
-      `https://code.claude.com/docs/en/security No, exit Yes, I accept ${DIALOG_FOOTER}`,
+      "https://code.claude.com/docs/en/security No, exit Yes, I accept",
     options: ["No, exit", "Yes, I accept"],
     check: () => true,
     keys: (cursor) => (cursor === "No, exit" ? ["Down"] : ["Enter"]),
@@ -204,7 +223,8 @@ export const DIALOGS: readonly DialogSpec[] = [
     template:
       "New MCP server found in this project: {server} MCP servers may execute code or access system resources. " +
       "All tool calls require approval. Learn more in the MCP documentation. Use this MCP server " +
-      `Use this and all future MCP servers in this project Continue without using this MCP server ${DIALOG_FOOTER}`,
+      "Use this and all future MCP servers in this project Continue without using this MCP server",
+    footers: [...DIALOG_FOOTERS, MCP_FOOTER],
     options: ["Use this MCP server", "Use this and all future MCP servers in this project", "Continue without using this MCP server"],
     check: (f) => /^\S+$/.test(f.server ?? ""),
     keys: (cursor) => (cursor === "Continue without using this MCP server" ? ["Enter"] : null),
@@ -213,7 +233,7 @@ export const DIALOGS: readonly DialogSpec[] = [
     name: "api-key-confirm",
     template:
       "Detected a custom API key in your environment ANTHROPIC_API_KEY: {masked} " +
-      `Do you want to use this API key? Yes No (recommended) ${DIALOG_FOOTER}`,
+      "Do you want to use this API key? Yes No (recommended)",
     options: ["Yes", "No (recommended)"],
     check: (f, ctx) => {
       const want = maskedApiKey(ctx.apiKey);
@@ -237,7 +257,10 @@ function templateRegex(template: string): RegExp {
   return new RegExp(`^${body}$`);
 }
 
-const COMPILED = DIALOGS.map((d) => ({ spec: d, re: templateRegex(d.template) }));
+const COMPILED = DIALOGS.map((d) => ({ spec: d, re: templateRegex(d.template), footers: d.footers ?? DIALOG_FOOTERS }));
+
+/** Every footer any known dialog ends with. */
+const ALL_FOOTERS: ReadonlySet<string> = new Set(COMPILED.flatMap((c) => c.footers));
 
 const RULE = /^─{10,}$/;
 
@@ -286,7 +309,7 @@ export function classifyPane(pane: string, ctx: DialogContext = {}): DialogStep 
   if (notes !== null) return notes;
 
   const last = lines[lines.length - 1]!.trim();
-  if (last !== DIALOG_FOOTER) return isReady(lines) ? { kind: "ready" } : { kind: "none" };
+  if (!ALL_FOOTERS.has(last)) return isReady(lines) ? { kind: "ready" } : { kind: "none" };
 
   let top = -1;
   for (let i = lines.length - 2; i >= 0; i--) {
@@ -301,13 +324,16 @@ export function classifyPane(pane: string, ctx: DialogContext = {}): DialogStep 
 
   const cursorLines = block.filter((l) => l.trim().startsWith(`${CURSOR} `));
   const cursor = cursorLines.length === 1 ? cursorLines[0]!.trim().slice(CURSOR.length).trim() : null;
+  // The footer is the last line; it is compared on its own, below.
   const text = block
+    .slice(0, -1)
     .map((l) => l.replace(CURSOR, " "))
     .join(" ")
     .replace(/\s+/g, " ")
     .trim();
 
-  for (const { spec, re } of COMPILED) {
+  for (const { spec, re, footers } of COMPILED) {
+    if (!footers.includes(last)) continue;
     const m = re.exec(text);
     if (m === null) continue;
     if (cursor === null || !spec.options.includes(cursor)) {
@@ -399,6 +425,7 @@ function classifyThemePicker(lines: string[]): DialogStep | null {
  * Enter, and only when the whole block is on screen word for word, in order,
  * with the prompt as the LAST line (so an agent quoting it in a transcript is
  * not it). Captured at 80 and 120 columns: Claude draws it 70 wide at both.
+ * 2.1.354 dropped the ellipsis from the prompt and changed nothing else.
  */
 export const SECURITY_NOTES_LINES = [
   "Security notes:",
@@ -407,11 +434,13 @@ export const SECURITY_NOTES_LINES = [
   "review them, especially when running code.",
   "2. Due to prompt injection risks, only use it with code you trust",
   "Learn more: https://code.claude.com/docs/en/security",
-  "Press Enter to continue…",
 ] as const;
+export const SECURITY_NOTES_PROMPTS: readonly string[] = ["Press Enter to continue…", "Press Enter to continue"];
 
 function classifySecurityNotes(lines: string[]): DialogStep | null {
   const block = lines.map((l) => l.trim()).filter((l) => l !== "");
+  const prompt = block.pop();
+  if (prompt === undefined || !SECURITY_NOTES_PROMPTS.includes(prompt)) return null;
   const n = SECURITY_NOTES_LINES.length;
   if (block.length < n) return null;
   const tail = block.slice(-n);
