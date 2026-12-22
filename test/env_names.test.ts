@@ -151,6 +151,7 @@ describe("FALLBACK_SUFFIXES", () => {
       "ALLOW_PERMISSION_RELAY",
       "CLI_ALLOW_NO_TMUX",
       "CLI_ALLOW_NO_CODEX",
+      "CODEX_RELAY_FAILURE_BIN",
     ]);
   });
 });

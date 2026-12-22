@@ -634,8 +634,11 @@ burrow codex                    connection, Codex login, then tmux session burro
   past 50 messages or 200000 characters loses its oldest, and the space is told
   which ones, from whom, so they can be resent.
 - **Replies are the agent's.** Codex's final message is not posted. The agent
-  calls `burrow_reply`, exactly as a Claude agent does. A turn that **fails** is
-  reported in the space, so a failure is never mistaken for being ignored.
+  calls `burrow_reply`, exactly as a Claude agent does. A turn that **fails**,
+  or never starts, posts one fixed line ("Something went wrong and I couldn't
+  finish that. Please try again in a few minutes."), so a failure is never
+  mistaken for being ignored. It never posts Codex's error text; the raw error,
+  redacted, goes to the bridge's log on stderr.
 - **Approvals: `--approvals accept|decline`, `--sandbox MODE`.** The defaults,
   `accept` and `danger-full-access`, match `burrow claude`'s
   `--dangerously-skip-permissions`: Codex runs with approval policy `never`.
@@ -1123,6 +1126,7 @@ wins and nothing is printed. The list is hand-written in `src/env_names.ts`
 | `BURROW_ALLOW_PERMISSION_RELAY` | `SUITE_ALLOW_PERMISSION_RELAY` |
 | `BURROW_CLI_ALLOW_NO_TMUX` | `SUITE_CLI_ALLOW_NO_TMUX` |
 | `BURROW_CLI_ALLOW_NO_CODEX` | `SUITE_CLI_ALLOW_NO_CODEX` |
+| `BURROW_CODEX_RELAY_FAILURE_BIN` | `SUITE_CODEX_RELAY_FAILURE_BIN` |
 
 Values this CLI **writes** for other programs (the launcher's exports, the
 installer's environment during `burrow update`) are written under **both**

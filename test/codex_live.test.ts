@@ -27,7 +27,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { AppServerClient, processTransport, type Transport } from "../src/codex/app_server.ts";
-import { CodexBridge } from "../src/codex/bridge.ts";
+import { CodexBridge, FAILED_TURN_REPLY } from "../src/codex/bridge.ts";
 import type { Payload } from "../src/codex/phoenix.ts";
 import { listenBridgeSocket } from "../src/codex/reply_mcp.ts";
 import { appServerArgv, CHANNEL_MCP, codexEnv } from "../src/commands/codex.ts";
@@ -109,8 +109,9 @@ describe.if(CODEX !== null)("real codex app-server, no login", () => {
         const threadLine = logs.find((l) => l.includes("started thread"));
         expect(threadLine).toBeDefined();
         expect(logs.some((l) => / turn \S+ failed$/.test(l))).toBe(true);
-        const failure = pushes.find((p) => p.event === "reply");
-        expect(String(failure?.payload.content)).toStartWith("I could not complete that turn");
+        expect(logs.some((l) => / turn \S+ failed: /.test(l))).toBe(true);
+        const failures = pushes.filter((p) => p.event === "reply");
+        expect(failures.map((p) => p.payload.content)).toEqual([FAILED_TURN_REPLY]);
         const threadId = /started thread (\S+)/.exec(threadLine as string)![1]!;
 
         // The channel server's tools, as Codex sees them.
@@ -252,7 +253,7 @@ describe.if(CODEX !== null)("real codex app-server, no login", () => {
         // Each failed turn (no login) is reported in the space; nothing else is posted.
         const replies = pushes.filter((p) => p.event === "reply").map((p) => String(p.payload.content));
         expect(replies.length).toBe(2);
-        for (const r of replies) expect(r).toStartWith("I could not complete that turn");
+        for (const r of replies) expect(r).toBe(FAILED_TURN_REPLY);
       } finally {
         client.close();
         await Promise.race([proc.exited, Bun.sleep(10_000)]);

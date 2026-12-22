@@ -598,6 +598,7 @@ export async function runBridge(input: BridgeInput): Promise<number> {
         ...(input.model !== undefined ? { model: input.model } : {}),
         ...(input.effort !== undefined ? { effort: input.effort } : {}),
         log,
+        secrets: [input.token],
         loadThreads: () => loadThreads(input.root),
         saveThreads: (t) => saveThreads(input.root, t),
       });

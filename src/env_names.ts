@@ -53,6 +53,8 @@ export const FALLBACK_SUFFIXES = [
   "ALLOW_PERMISSION_RELAY",
   "CLI_ALLOW_NO_TMUX",
   "CLI_ALLOW_NO_CODEX",
+  // Test-only: the codex binary the opt-in relay-failure live test drives.
+  "CODEX_RELAY_FAILURE_BIN",
 ] as const;
 
 export type FallbackSuffix = (typeof FALLBACK_SUFFIXES)[number];
