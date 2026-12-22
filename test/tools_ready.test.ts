@@ -34,6 +34,8 @@ function fakeClock(random: () => number = () => 0.5) {
     sleep: async (ms: number) => {
       sleeps.push(ms);
       t += ms;
+      // A wait that should have ended fails its test instead of spinning for ever.
+      if (t > 48 * HOUR) throw new Error("still waiting after two days");
     },
   };
 }
@@ -82,13 +84,13 @@ describe("the wait", () => {
     expect(w.at).toBeGreaterThanOrEqual(30_000);
     expect(w.at).toBeLessThan(40_000);
     // The same through the real probe: an install that is up and refuses this token.
-    const f = folder(async (_u, init) => (JSON.parse(String(init.body)).method === "tools/list" ? unauthorized() : Response.json({ status: "ok" })));
+    const f = folder(async (_u, init) => (String(init.body).includes("tools/list") ? unauthorized() : Response.json({ status: "ok" })));
     expect(await f.run("--wait")).toBe(3);
     expect(f.out).toEqual(['{"state":"refused"}']);
   });
 
   test("refusals that are not in a row do not end the wait", async () => {
-    const w = await wait((now, n) => (now > HOUR ? ready : n % 8 === 7 ? away : refused));
+    const w = await wait((now, n) => (now > HOUR ? ready : n % 4 === 3 ? away : refused));
     expect(w.result).toEqual(ready);
   });
 
@@ -195,7 +197,8 @@ describe("one question", () => {
     });
     try {
       await Bun.write(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { burrow: { type: "http", url: `http://127.0.0.1:${server.port}/mcp` } } }));
-      const snap = await snapshotTools("claude", root, { env: { HOME: root } });
+      await Bun.write(join(root, ".claude/settings.json"), JSON.stringify({ enableAllProjectMcpServers: true }));
+      const snap = await snapshotTools("claude_code", root, { env: { HOME: root } });
       expect(snap.tools).toContain("burrow/tasks_list");
       expect(asked.find((m) => m.method === "tools/list")?.params?._meta).toEqual({ "burrow/probe": true });
     } finally {

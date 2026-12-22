@@ -267,7 +267,7 @@ interface Rig {
   seen: { url: string; headers: Record<string, string>; body: string }[];
   modelDown: boolean;
   /** Answers the MCP instead of the default when it returns something. */
-  mcp: (msg: { id: number; method: string; params?: unknown }) => Response | Promise<Response> | null;
+  mcp: (msg: { id: number; method: string; params?: unknown }) => Response | null | Promise<Response | null>;
   sockets: FakeSocket[];
   spawns: number;
   deps: PiDeps;
