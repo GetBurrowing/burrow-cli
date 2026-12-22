@@ -35,8 +35,8 @@ describe("the package says burrow", () => {
   test("name, version and description", () => {
     const pkg = JSON.parse(readFileSync(join(REPO, "package.json"), "utf8"));
     expect(pkg.name).toBe("burrow-cli");
-    expect(pkg.version).toBe("0.32.0");
-    expect(VERSION).toBe("0.32.0");
+    expect(pkg.version).toBe("0.33.0");
+    expect(VERSION).toBe("0.33.0");
     expect(pkg.bin).toEqual({ burrow: "./src/cli.ts" });
     expect(pkg.description).toBe("Connects a machine to a Burrow install, then sets up and runs its agent harness");
     expect(CLI_NAME).toBe("burrow");
@@ -202,7 +202,7 @@ describe("README", () => {
     const start = readme.indexOf("## Compatibility");
     expect(start).toBeGreaterThan(0);
     const section = readme.slice(start, readme.indexOf("\n## ", start + 1));
-    expect(FALLBACK_SUFFIXES.length).toBe(17); // the raw list is pinned in env_names.test.ts
+    expect(FALLBACK_SUFFIXES.length).toBe(18); // the raw list is pinned in env_names.test.ts
     for (const s of FALLBACK_SUFFIXES) {
       expect(section).toContain(`| \`BURROW_${s}\` | \`SUITE_${s}\` |`);
     }

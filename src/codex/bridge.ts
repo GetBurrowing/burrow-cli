@@ -529,7 +529,7 @@ export class CodexBridge {
       }
     } else if (method === "error") {
       const p = params as { error?: { message?: string }; willRetry?: boolean };
-      this.opts.log(`codex error: ${p.error?.message ?? "unknown"}${p.willRetry ? " (retrying)" : ""}`);
+      this.opts.log(this.redact(`codex error: ${p.error?.message ?? "unknown"}${p.willRetry ? " (retrying)" : ""}`));
     }
   }
 

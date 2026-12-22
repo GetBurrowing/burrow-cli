@@ -807,3 +807,22 @@ describe("a failed turn posts a fixed line, never Codex's error text", () => {
     expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: FAILED_TURN_REPLY }]);
   });
 });
+
+describe("codex's own error notifications", () => {
+  test("the `codex error:` log line is redacted, and nothing is posted", async () => {
+    const secret = "rt_live_secret_value_42";
+    const t = setup({ secrets: [secret] });
+    t.bridge.onNotification("error", {
+      error: { message: `unexpected status 401: Bearer abc.def token=${secret} url: http://127.0.0.1:4163/v1/responses, request id: req_xyz` },
+      willRetry: true,
+    });
+    const line = t.logs.find((l) => l.startsWith("codex error: "));
+    expect(line).toBeDefined();
+    expect(line).not.toContain(secret);
+    expect(line).not.toContain("abc.def");
+    expect(line).toContain("[REDACTED]");
+    expect(line).toContain("req_xyz");
+    expect(line).toEndWith("(retrying)");
+    expect(t.channel.pushes).toEqual([]);
+  });
+});

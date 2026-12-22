@@ -10,6 +10,24 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.33.0
+
+**A failed Codex turn posts one fixed line and logs the raw error locally; it
+no longer posts the error text.** A minor: what a space sees on a failure
+changes.
+
+- A `burrow codex` turn that fails, or never starts, posts "Something went
+  wrong and I couldn't finish that. Please try again in a few minutes." once,
+  as the agent. Before, it posted Codex's error verbatim (relay URL, request
+  id, gateway JSON).
+- The raw error, with `codexErrorInfo` and `additionalDetails`, goes to the
+  bridge's stderr log as `<space>: turn <id> failed: ...`, redacted (the
+  runtime token by value, plus credential shapes); the URL and request id stay.
+  Codex's `error` notifications are logged through the same redactor.
+- A turn that completes with no agent output still posts nothing.
+- New opt-in live test against a stub Responses endpoint:
+  `BURROW_CODEX_RELAY_FAILURE_BIN=<path to codex> bun test test/codex_relay_failure_live.test.ts`.
+
 ## 0.32.0
 
 **`burrow pi` can run a Gemini model over Google's own API.** A minor: nothing

@@ -1126,6 +1126,7 @@ wins and nothing is printed. The list is hand-written in `src/env_names.ts`
 | `BURROW_ALLOW_PERMISSION_RELAY` | `SUITE_ALLOW_PERMISSION_RELAY` |
 | `BURROW_CLI_ALLOW_NO_TMUX` | `SUITE_CLI_ALLOW_NO_TMUX` |
 | `BURROW_CLI_ALLOW_NO_CODEX` | `SUITE_CLI_ALLOW_NO_CODEX` |
+| `BURROW_CODEX_RELAY_FAILURE_BIN` | `SUITE_CODEX_RELAY_FAILURE_BIN` |
 
 Values this CLI **writes** for other programs (the launcher's exports, the
 installer's environment during `burrow update`) are written under **both**
