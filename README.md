@@ -703,7 +703,7 @@ burrow pi --no-session --base-url URL --model ID [--api WIRE] [--sandbox-exec PA
   listed its Burrow tools. An engine that has none 20 s after its start is
   replaced once, when Burrow answers again. If the second gets none either, the
   agent joins and answers without them, and
-  `<state>/burrow/sessions/suite-agent.tools.json` says `missing`.
+  `<state>/burrow/sessions/suite-agent.burrow-tools.json` says `missing`.
 - **Secrets.** The engine's argv, env and generated `models.json` / `mcp.json`
   carry neither the token nor the key; the bridge refuses to start one that
   does. Engine output is redacted before it is logged.

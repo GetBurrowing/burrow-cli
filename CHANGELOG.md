@@ -31,7 +31,7 @@ behaves differently while Burrow is away.
 - **`burrow pi`** joins Burrow only when its engine has listed the Burrow tools.
   An engine that has none after 20 s is replaced once, when Burrow answers
   again; if the second gets none either, the agent joins and answers without.
-- `<state>/burrow/sessions/suite-agent.tools.json` says `waiting`, `refused` or
+- `<state>/burrow/sessions/suite-agent.burrow-tools.json` says `waiting`, `refused` or
   `missing` for a supervisor to show. No file means nothing is wrong.
 - Every `tools/list` this CLI asks for itself (`doctor`, `init`, `channel-run`,
   the config editor and the new verb) carries `_meta["burrow/probe"]`, so that

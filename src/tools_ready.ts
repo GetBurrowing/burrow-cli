@@ -223,9 +223,12 @@ export async function waitForTools(d: WaitDeps, maxMs = Number.POSITIVE_INFINITY
  */
 export type ToolsState = "waiting" | "refused" | "missing";
 
-/** `<state>/burrow/sessions/suite-agent.tools.json`, beside the agent host's other files for the session. */
+/**
+ * `<state>/burrow/sessions/suite-agent.burrow-tools.json`, beside the agent host's other files for the session.
+ * NOT `<session>.tools.json`: that is the host manager's own snapshot (src/host/live.ts `baselinePath`), written by `burrow watch`.
+ */
 export function toolsStatePath(env: Env): string {
-  return `${sessionsDir(env)}/suite-agent.tools.json`;
+  return `${sessionsDir(env)}/suite-agent.burrow-tools.json`;
 }
 
 /** Record a state, 0600 and atomically. `since` is kept while the state stays the same. */

@@ -2,10 +2,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { writeAgentConnection } from "../src/agent_connections.ts";
 import { TOOLS_LIST_BODY } from "../src/commands/doctor.ts";
 import { runToolsReady } from "../src/commands/tools_ready.ts";
+import { baselinePath } from "../src/host/live.ts";
 import { snapshotTools } from "../src/host/tools.ts";
 import { clearToolsState, LISTED_AT_META, probeTools, retryDelay, toolsStatePath, waitForTools, writeToolsState, type FetchLike, type ToolsAnswer } from "../src/tools_ready.ts";
 import { canary, scanText } from "./leak-scan.ts";
@@ -310,10 +311,16 @@ describe("burrow tools-ready", () => {
 });
 
 describe("the state file", () => {
+  test("is not the tool snapshot `burrow watch` keeps for the same session", () => {
+    const env = { HOME: "/home/x" };
+    expect(toolsStatePath(env)).not.toBe(baselinePath(env, "suite-agent"));
+    expect(dirname(toolsStatePath(env))).toBe(dirname(baselinePath(env, "suite-agent")));
+  });
+
   test("0600, says since when, keeps that while the state stays, and is gone when all is well", () => {
     const env = { HOME: mkdtempSync(join(tmp, "f-")) };
     const path = toolsStatePath(env);
-    expect(path).toBe(join(env.HOME, ".local/state/burrow/sessions/suite-agent.tools.json"));
+    expect(path).toBe(join(env.HOME, ".local/state/burrow/sessions/suite-agent.burrow-tools.json"));
     const at = (s: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, s));
     const read = () => JSON.parse(readFileSync(path, "utf8")) as unknown;
     writeToolsState(env, "waiting", at(1));

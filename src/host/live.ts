@@ -104,6 +104,11 @@ export function codexHomeOf(entry: RosterEntry | null): string | null {
   return v === undefined || v === "" ? null : v;
 }
 
+/** The tool snapshot `burrow watch` keeps for a session. Not tools_ready.ts `toolsStatePath`: the two must differ. */
+export function baselinePath(env: Env, session: string): string {
+  return `${stateEntry("sessions", env)}/${session}.tools.json`;
+}
+
 /** session.* for one folder, on the real tmux and the real MCP servers. */
 export function liveSessionOps(env: Env, dir: string, echo: (line: string) => void = () => {}): SessionOps {
   const restart = liveRestartDeps(env, echo);
@@ -113,7 +118,7 @@ export function liveSessionOps(env: Env, dir: string, echo: (line: string) => vo
     panePid: (session) => panePid(restart.tmux, session),
     restart: (entry) => restartSession(restart, entry),
     snapshot: (harness) => snapshotTools(harness, dir, { env }),
-    baselinePath: (session) => `${stateEntry("sessions", env)}/${session}.tools.json`,
+    baselinePath: (session) => baselinePath(env, session),
   });
 }
 
