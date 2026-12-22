@@ -8,7 +8,7 @@
  * the runtime socket is a fake, so nothing leaves the machine.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -28,10 +28,12 @@ import {
   modelsJson,
   parsePiOptions,
   runPi,
+  settingsJson,
   statusPath,
   type EngineProcess,
   type PiDeps,
 } from "../src/commands/pi.ts";
+import { GOOGLE_API, GOOGLE_ENGINE_IDLE_TIMEOUT_MS, OPENAI_API } from "../src/pi/api.ts";
 import { UNREACHABLE_REPLY, type PiBridge } from "../src/pi/bridge.ts";
 import type { FetchLike } from "../src/pi/proxy.ts";
 import { canary, scanText, scanTree } from "./leak-scan.ts";
@@ -76,6 +78,91 @@ describe("options", () => {
     expect(await runPi([], deps)).toBe(2);
     expect(await runPi(["--no-session"], deps)).toBe(2);
     expect(err.join("")).toContain("--base-url and --model");
+  });
+});
+
+describe("the wire: --api and OPENAI_COMPATIBLE_API", () => {
+  test("the default is openai-completions; the flag wins over the env; an empty env value is no value", () => {
+    expect(parsePiOptions([]).api).toBe(OPENAI_API);
+    expect(parsePiOptions([], { OPENAI_COMPATIBLE_API: "" }).api).toBe(OPENAI_API);
+    expect(parsePiOptions([], { OPENAI_COMPATIBLE_API: "google-generative-ai" }).api).toBe(GOOGLE_API);
+    expect(parsePiOptions(["--api", "openai-completions"], { OPENAI_COMPATIBLE_API: "google-generative-ai" }).api).toBe(OPENAI_API);
+  });
+
+  test("anything else exits 2 and names the option, from the flag or the env", async () => {
+    for (const [args, env] of [
+      [["--no-session", "--api", "google"], {}],
+      [["--no-session"], { OPENAI_COMPATIBLE_API: "Google-Generative-AI" }],
+    ] as [string[], Record<string, string>][]) {
+      const err: string[] = [];
+      expect(await runPi(args, { ...livePiDeps(), env, stderr: { write: (t: string) => void err.push(t) } })).toBe(2);
+      expect(err.join("")).toContain("--api (or OPENAI_COMPATIBLE_API) must be openai-completions or google-generative-ai");
+    }
+  });
+
+  test("Google's wire waits 600 s for headers and adds tool_search; a flag still decides", () => {
+    const google = ["--api", GOOGLE_API];
+    expect(parsePiOptions([]).endpointTimeoutMs).toBe(120_000);
+    expect(parsePiOptions(google).endpointTimeoutMs).toBe(600_000);
+    expect(parsePiOptions(["--endpoint-timeout-ms", "5000", ...google]).endpointTimeoutMs).toBe(5_000);
+    expect(parsePiOptions(google).tools).toBe(`${DEFAULT_TOOLS},tool_search`);
+    expect(parsePiOptions(["--tools", "read,tool_search", ...google]).tools).toBe("read,tool_search");
+    // The engine must not give up before the bridge does.
+    expect(GOOGLE_ENGINE_IDLE_TIMEOUT_MS).toBeGreaterThan(600_000);
+  });
+
+  test("golden: an agent whose host sets no wire gets the same files, argv and env as before", () => {
+    const { api, tools } = parsePiOptions(["--no-session"], { OPENAI_COMPATIBLE_BASE_URL: "http://models.test/v1", OPENAI_COMPATIBLE_MODEL: "m1" });
+    expect(modelsJson("m1", 18431, api)).toBe(`{
+  "providers": {
+    "openai_compatible": {
+      "baseUrl": "http://127.0.0.1:18431",
+      "api": "openai-completions",
+      "apiKey": "injected-by-the-bridge",
+      "models": [
+        {
+          "id": "m1"
+        }
+      ]
+    }
+  }
+}
+`);
+    expect(mcpJson(18432, api)).toBe(`{
+  "mcpServers": {
+    "burrow": {
+      "url": "http://127.0.0.1:18432/mcp",
+      "exposure": "direct"
+    }
+  }
+}
+`);
+    expect(settingsJson(api)).toBeNull();
+    expect(engineArgv("pi", "m1", tools, api).join(" ")).toBe(
+      "pi --mode rpc --no-session --agent-dir .burrow-pi/agent --provider openai_compatible --model m1 --tools read,bash,edit,write,mcp__burrow__*",
+    );
+    expect(engineEnv({ PATH: "/bin", OPENAI_COMPATIBLE_API: "openai-completions" }, { model: "m1", modelPort: 18431 })).toEqual({
+      PATH: "/bin",
+      PI_OFFLINE: "1",
+      OPENAI_COMPATIBLE_BASE_URL: "http://127.0.0.1:18431",
+      OPENAI_COMPATIBLE_MODEL: "m1",
+    });
+  });
+
+  test("on Google's wire the files say everything the engine would otherwise guess", () => {
+    const provider = JSON.parse(modelsJson("gemini-4-carbon", 18431, GOOGLE_API)).providers.openai_compatible;
+    expect(provider).toEqual({
+      baseUrl: "http://127.0.0.1:18431",
+      api: "google-generative-ai",
+      apiKey: "injected-by-the-bridge",
+      models: [{ id: "gemini-4-carbon", reasoning: true, thinkingLevelMap: { off: null, minimal: null }, input: ["text"], contextWindow: 1_048_576, maxTokens: 16_384 }],
+    });
+    expect(JSON.parse(mcpJson(18432, GOOGLE_API)).mcpServers.burrow).toEqual({
+      url: "http://127.0.0.1:18432/mcp",
+      exposure: "deferred",
+      description: "Burrow, the team's workspace: its tasks, projects, chat messages, notes, people and files.",
+    });
+    expect(engineArgv("pi", "gemini-4-carbon", "read", GOOGLE_API).slice(-2)).toEqual(["--thinking", "medium"]);
   });
 });
 
@@ -340,6 +427,10 @@ describe("a real run: bridge, shim and a scripted engine", () => {
       expect(s.env.SUITE_MCP_URL).toBeUndefined();
     }
     expect(JSON.parse(seen.at(-1)!.mcp).mcpServers.burrow.url).toBe(`http://127.0.0.1:${r.ports[1]}/mcp`);
+    // No wire was named, so the run is the one it always was: the same two files and no third.
+    expect(seen.at(-1)!.models).toBe(modelsJson("stub-model", r.ports[0]!));
+    expect(seen.at(-1)!.argv).toEqual(engineArgv("pi", "stub-model", DEFAULT_TOOLS).slice(1));
+    expect(readdirSync(join(r.root, AGENT_DIR)).sort()).toEqual(["mcp.json", "models.json"]);
     expect(scanText("log", r.err.join(""), r.token)).toEqual([]);
     expect(scanText("log", r.err.join(""), r.key)).toEqual([]);
     // Requirement 5 at run time: the engine's own stderr is redacted before it is logged.

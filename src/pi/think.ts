@@ -45,3 +45,21 @@ export function finalText(content: readonly ContentBlock[] | string | undefined)
     .join("");
   return stripThinking(text);
 }
+
+/** Added to an answer that ran into the output limit. Plain words: no limits, tokens or costs. */
+export const CUT_OFF_LINE = "My answer was cut off before I finished it.";
+
+/** A cut-off answer as it is posted: what there is of it, then one line saying so. */
+export function withCutOffLine(partial: string): string {
+  if (partial === "") return CUT_OFF_LINE;
+  // A code block left open would swallow the line.
+  let open: string | null = null;
+  for (const line of partial.split("\n")) {
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence === null) continue;
+    const [, mark, rest] = fence as unknown as [string, string, string];
+    if (open === null) open = mark;
+    else if (mark[0] === open[0] && mark.length >= open.length && rest.trim() === "") open = null;
+  }
+  return `${partial}${open === null ? "" : `\n${open}`}\n\n${CUT_OFF_LINE}`;
+}
