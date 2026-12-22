@@ -196,6 +196,16 @@ export const DIALOGS: readonly DialogSpec[] = [
     keys: (cursor) => (cursor === "No, exit" ? ["Down"] : ["Enter"]),
   },
   {
+    // The same dialog where the terminal takes hyperlinks (tmux 3.4 and later;
+    // 3.3a does not): "Learn more" is the link, and its URL is not on screen.
+    name: "trust-folder",
+    template: "Trust this folder? {folder} Files here can run code without asking. Learn more No, exit Yes, I trust this folder",
+    options: ["No, exit", "Yes, I trust this folder"],
+    // MUTATION-ANCHOR trust-folder-2.1.354-link
+    check: (f, ctx) => folderMatches(f.folder ?? "", ctx),
+    keys: (cursor) => (cursor === "No, exit" ? ["Down"] : ["Enter"]),
+  },
+  {
     name: "dev-channels",
     template:
       "WARNING: Loading development channels --dangerously-load-development-channels is for local channel " +

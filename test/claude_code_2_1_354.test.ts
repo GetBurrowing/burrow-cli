@@ -13,6 +13,10 @@
  * `[redacted]` on each line it covers. `*-session.*` are /login typed at the
  * input box; the other login screens are the first run's. `login-url.70` is 70
  * columns wide because the 2.1.354 URL fits on one line at 80.
+ * `trust-folder-link.*` is the trust dialog as drawn under tmux 3.4 and later
+ * (captured with TERM_PROGRAM_VERSION=3.4; the same text was seen on tmux
+ * 3.7b): "Learn more" is a hyperlink and the URL is not on screen. No other
+ * screen here differs between the two renderings.
  *
  * Each screen must classify as its older counterpart does, and every older
  * fixture stays covered by claude_dialogs / claude_login / first_run tests.
@@ -43,6 +47,10 @@ describe("2.1.354 launch dialogs get the same keys as before", () => {
     ["trust-folder.80", "trust-folder", ["Down"]],
     ["trust-folder.120.cursor-yes", "trust-folder", ["Enter"]],
     ["trust-folder.80.cursor-yes", "trust-folder", ["Enter"]],
+    ["trust-folder-link.120", "trust-folder", ["Down"]],
+    ["trust-folder-link.80", "trust-folder", ["Down"]],
+    ["trust-folder-link.120.cursor-yes", "trust-folder", ["Enter"]],
+    ["trust-folder-link.80.cursor-yes", "trust-folder", ["Enter"]],
     ["bypass-permissions.120", "bypass-permissions", ["Down"]],
     ["bypass-permissions.80", "bypass-permissions", ["Down"]],
     ["bypass-permissions.120.cursor-yes", "bypass-permissions", ["Enter"]],
@@ -82,6 +90,14 @@ describe("2.1.354 wording is still matched whole, and its placeholders still che
 
   test("2.1.354 trust: a different folder is held, not answered", () => {
     for (const name of ["trust-folder.80", "trust-folder.120", "trust-folder.120.cursor-yes"]) {
+      expect(classifyPane(dialog(name), { ...CTX, cwd: "/srv/agents/other" })).toMatchObject({ kind: "hold", dialog: "trust-folder" });
+      expect(classifyPane(dialog(name), {})).toMatchObject({ kind: "hold", dialog: "trust-folder" });
+    }
+  });
+
+  test("2.1.354 trust, link rendering: a different folder is held, not answered", () => {
+    for (const name of ["trust-folder-link.80", "trust-folder-link.120", "trust-folder-link.120.cursor-yes"]) {
+      expect(dialog(name)).not.toContain("https://");
       expect(classifyPane(dialog(name), { ...CTX, cwd: "/srv/agents/other" })).toMatchObject({ kind: "hold", dialog: "trust-folder" });
       expect(classifyPane(dialog(name), {})).toMatchObject({ kind: "hold", dialog: "trust-folder" });
     }

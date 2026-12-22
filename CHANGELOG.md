@@ -23,7 +23,8 @@ answered its launch dialogs and an agent with no login read `ready`.
   cancel`) and the new "Trust this folder?" text are answered with the same
   keys as before, under the same checks. The folder must be the one the agent
   was launched in, the key must be the agent's own, and the channel list must
-  be exactly ours.
+  be exactly ours. The trust text is recognised in both forms: with its URL
+  (tmux 3.3a) and as a bare "Learn more" hyperlink (tmux 3.4 and later).
 - **"New MCP server found in this project"**: 2.1.354 ends it with `esc to
   reject`, and shows it even with `--dangerously-skip-permissions`. It is
   answered as before: continue without the server.
