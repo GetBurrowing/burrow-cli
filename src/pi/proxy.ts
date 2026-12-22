@@ -18,6 +18,7 @@
  * with a JSON-RPC error without reaching the install.
  */
 import { chmodSync, existsSync, rmSync } from "node:fs";
+import { GOOGLE_API, GOOGLE_DROP_HEADERS, GOOGLE_KEY_PARAM, type ModelApi } from "./api.ts";
 
 /** Tools that would post into a space beside the bridge's own reply. Never offered, never forwarded. */
 export const POSTING_TOOLS = [
@@ -47,10 +48,10 @@ export interface Served {
   stop(): void;
 }
 
-function forwardHeaders(req: Request, inject: Record<string, string>): Headers {
+function forwardHeaders(req: Request, inject: Record<string, string>, alsoDrop: readonly string[] = []): Headers {
   const h = new Headers();
   req.headers.forEach((v, k) => {
-    if (!DROP_REQUEST.has(k.toLowerCase())) h.set(k, v);
+    if (!DROP_REQUEST.has(k.toLowerCase()) && !alsoDrop.includes(k.toLowerCase())) h.set(k, v);
   });
   h.set("accept-encoding", "identity");
   for (const [k, v] of Object.entries(inject)) h.set(k, v);
@@ -107,6 +108,8 @@ export interface ModelProxyOptions {
   /** How long to wait for the endpoint's response HEADERS before calling it unreachable. */
   timeoutMs: number;
   onOutcome(outcome: ModelOutcome): void;
+  /** The wire the engine speaks. On Google's, its key header, key parameter and client telemetry are dropped too. */
+  api?: ModelApi;
   fetch?: FetchLike;
 }
 
@@ -118,16 +121,27 @@ export function modelTarget(baseUrl: string, reqUrl: string): string {
   return `${base.origin}${basePath}${req.pathname}${req.search}`;
 }
 
+/** `target` without a `key` query parameter, however it is cased. Everything else stays. */
+function withoutKeyParam(target: string): string {
+  const u = new URL(target);
+  for (const name of [...u.searchParams.keys()]) if (name.toLowerCase() === GOOGLE_KEY_PARAM) u.searchParams.delete(name);
+  return u.toString();
+}
+
 export function startModelProxy(o: ModelProxyOptions): Served {
   const doFetch: FetchLike = o.fetch ?? ((input, init) => fetch(input, init));
+  const google = o.api === GOOGLE_API;
+  // Bun's fetch gives up after 300 s of silence by itself; on this wire timeoutMs may be longer than that.
+  const patience = google ? ({ timeout: false } as RequestInit) : {};
   return serveUnix(o.socketPath, async (req) => {
-    const target = modelTarget(o.baseUrl, req.url);
+    const plain = modelTarget(o.baseUrl, req.url);
+    const target = google ? withoutKeyParam(plain) : plain;
     const inject: Record<string, string> = o.key !== undefined && o.key !== "" ? { authorization: `Bearer ${o.key}` } : {};
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), o.timeoutMs);
     try {
       const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer();
-      const res = await doFetch(target, { method: req.method, headers: forwardHeaders(req, inject), body, signal: ctl.signal, redirect: "manual" });
+      const res = await doFetch(target, { method: req.method, headers: forwardHeaders(req, inject, google ? GOOGLE_DROP_HEADERS : []), body, signal: ctl.signal, redirect: "manual", ...patience });
       clearTimeout(timer);
       o.onOutcome(res.status >= 400 ? { kind: "http_error", status: res.status } : { kind: "ok" });
       return new Response(res.body, { status: res.status, headers: relayHeaders(res) });

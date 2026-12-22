@@ -671,7 +671,7 @@ against any OpenAI-compatible endpoint, federated into Burrow. The agent host
 runs it under a per-agent sandbox; it has no tmux session.
 
 ```
-burrow pi --no-session --base-url URL --model ID [--sandbox-exec PATH]   OUTSIDE the sandbox
+burrow pi --no-session --base-url URL --model ID [--api WIRE] [--sandbox-exec PATH]   OUTSIDE the sandbox
   │   holds the runtime token and OPENAI_COMPATIBLE_API_KEY; serves model.sock and mcp.sock
   └ [PATH] burrow pi --engine-exec --socket-dir DIR -- pi …             INSIDE the sandbox
       │   loopback shim: 127.0.0.1:18431 ⇄ model.sock, 127.0.0.1:18432 ⇄ mcp.sock
@@ -681,6 +681,14 @@ burrow pi --no-session --base-url URL --model ID [--sandbox-exec PATH]   OUTSIDE
 - **Endpoint.** `--base-url` and `--model`, or `OPENAI_COMPATIBLE_BASE_URL` and
   `OPENAI_COMPATIBLE_MODEL`. The key comes only from `OPENAI_COMPATIBLE_API_KEY`
   and is optional. A base URL must be http(s) with no userinfo.
+- **Wire.** `--api` or `OPENAI_COMPATIBLE_API`: `openai-completions` (the
+  default) or `google-generative-ai`, Google's own API, for Gemini models on
+  Burrow credits. The base URL then ends in `/v1beta`. Burrow's tools are found
+  through `tool_search`, requests ask for at most 16,384 output tokens, and
+  thinking is medium where the engine can name a level (it cannot for
+  `gemini-helium`, which runs at Google's default). An answer that hits the
+  output limit is posted with a line saying it was cut off, and a failed turn
+  never posts the provider's error text.
 - **One reply per turn.** The bridge posts the final text itself; there is no
   reply tool, and the MCP forwarder hides and refuses posting tools.
 - **Secrets.** The engine's argv, env and generated `models.json` / `mcp.json`
@@ -692,7 +700,9 @@ burrow pi --no-session --base-url URL --model ID [--sandbox-exec PATH]   OUTSIDE
   that runs its arguments inside the sandbox), `--socket-dir DIR` (default
   `$XDG_RUNTIME_DIR/burrow-pi-<digest>`), `--sandbox-socket-dir DIR` (the same
   directory as seen inside), `--model-port N`, `--mcp-port N`, `--tools LIST`
-  (default `read,bash,edit,write,mcp__burrow__*`), `--endpoint-timeout-ms N`.
+  (default `read,bash,edit,write,mcp__burrow__*`), `--endpoint-timeout-ms N`
+  (default 120000, or 600000 on Google's wire). `tool_search` is added to the
+  tool list on Google's wire.
 
 ## Rules both stamp verbs keep
 

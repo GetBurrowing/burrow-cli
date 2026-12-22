@@ -30,6 +30,12 @@
  * The endpoint comes from `--base-url` / `--model`, or from
  * `OPENAI_COMPATIBLE_BASE_URL` / `OPENAI_COMPATIBLE_MODEL`; the key ONLY from
  * `OPENAI_COMPATIBLE_API_KEY` (the agent host's env file), and it is optional.
+ *
+ * The wire is OpenAI's chat completions unless `--api` or
+ * `OPENAI_COMPATIBLE_API` says `google-generative-ai`: Google's own API, which
+ * is how a Gemini model on Burrow credits is reached (./pi/api.ts). Over
+ * Google's OpenAI-compatible endpoint the engine loses Gemini's thought
+ * signatures, and a tool call without them is refused.
  */
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync, renameSync } from "node:fs";
@@ -45,6 +51,21 @@ import { loadCredentials, selfArgv, type DeepseekDeps } from "./deepseek.ts";
 import { CLI_NAME, VERSION } from "../version.ts";
 import { processTransport } from "../codex/app_server.ts";
 import { PhoenixChannel, socketUrl, type SocketLike } from "../codex/phoenix.ts";
+import {
+  BURROW_DESCRIPTION,
+  GOOGLE_API,
+  GOOGLE_CONTEXT_WINDOW,
+  GOOGLE_ENDPOINT_TIMEOUT_MS,
+  GOOGLE_ENGINE_IDLE_TIMEOUT_MS,
+  GOOGLE_MAX_TOKENS,
+  GOOGLE_THINKING_LEVEL,
+  GOOGLE_THINKING_LEVEL_MAP,
+  MAX_CUT_OFF_TOOL_CALLS,
+  MODEL_APIS,
+  OPENAI_API,
+  TOOL_SEARCH,
+  type ModelApi,
+} from "../pi/api.ts";
 import { HARNESS, JOIN_FEATURES, PiBridge, type StatusRecord } from "../pi/bridge.ts";
 import { startMcpProxy, startModelProxy, type FetchLike, type Served } from "../pi/proxy.ts";
 import { makeRedactor, type Redactor } from "../pi/redact.ts";
@@ -70,6 +91,7 @@ export const PLACEHOLDER_KEY = "injected-by-the-bridge";
 export const KEY_ENV = "OPENAI_COMPATIBLE_API_KEY";
 export const BASE_URL_ENV = "OPENAI_COMPATIBLE_BASE_URL";
 export const MODEL_ENV = "OPENAI_COMPATIBLE_MODEL";
+export const API_ENV = "OPENAI_COMPATIBLE_API";
 
 /**
  * The ONLY names the engine inherits from this process (requirement 6). Every
@@ -86,6 +108,8 @@ export interface PiOptions {
   engineExec: boolean;
   baseUrl?: string;
   model?: string;
+  /** The wire the engine speaks to the endpoint. */
+  api: ModelApi;
   piBin?: string;
   sandboxExec?: string;
   socketDir?: string;
@@ -113,6 +137,12 @@ export function checkBaseUrl(raw: string): string {
   return v.replace(/\/+$/, "");
 }
 
+function modelApi(v: string): ModelApi {
+  const known = MODEL_APIS.find((a) => a === v);
+  if (known === undefined) throw new Error(`--api (or ${API_ENV}) must be ${MODEL_APIS.join(" or ")}, got ${JSON.stringify(v)}`);
+  return known;
+}
+
 function port(v: string, flag: string): number {
   const n = Number(v);
   if (!Number.isInteger(n) || n < 1 || n > 65535) throw new Error(`${flag} must be a port number, got ${JSON.stringify(v)}`);
@@ -123,12 +153,15 @@ export function parsePiOptions(args: string[], env: Record<string, string | unde
   const out: PiOptions = {
     noSession: false,
     engineExec: false,
+    api: OPENAI_API,
     modelPort: DEFAULT_MODEL_PORT,
     mcpPort: DEFAULT_MCP_PORT,
     tools: DEFAULT_TOOLS,
     endpointTimeoutMs: DEFAULT_ENDPOINT_TIMEOUT_MS,
     rest: [],
   };
+  let api: ModelApi | undefined;
+  let endpointTimeoutMs: number | undefined;
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     const value = (): string => {
@@ -144,6 +177,7 @@ export function parsePiOptions(args: string[], env: Record<string, string | unde
     else if (a === "--engine-exec") out.engineExec = true;
     else if (a === "--base-url") out.baseUrl = checkBaseUrl(value());
     else if (a === "--model") out.model = value();
+    else if (a === "--api") api = modelApi(value());
     else if (a === "--pi") out.piBin = value();
     else if (a === "--sandbox-exec") out.sandboxExec = value();
     else if (a === "--socket-dir") out.socketDir = resolve(value());
@@ -157,11 +191,19 @@ export function parsePiOptions(args: string[], env: Record<string, string | unde
     } else if (a === "--endpoint-timeout-ms") {
       const n = Number(value());
       if (!Number.isInteger(n) || n < 1000) throw new Error("--endpoint-timeout-ms must be an integer of at least 1000");
-      out.endpointTimeoutMs = n;
+      endpointTimeoutMs = n;
     } else throw new Error(`unknown option ${a}`);
   }
   if (out.baseUrl === undefined && env[BASE_URL_ENV] !== undefined && env[BASE_URL_ENV] !== "") out.baseUrl = checkBaseUrl(env[BASE_URL_ENV]);
   if (out.model === undefined && env[MODEL_ENV] !== undefined && env[MODEL_ENV] !== "") out.model = env[MODEL_ENV];
+  if (api === undefined && env[API_ENV] !== undefined && env[API_ENV] !== "") api = modelApi(env[API_ENV]);
+  if (api !== undefined) out.api = api;
+  if (out.api === GOOGLE_API) {
+    out.endpointTimeoutMs = GOOGLE_ENDPOINT_TIMEOUT_MS;
+    // Without it the engine has no way to reach the deferred Burrow tools.
+    if (!out.tools.split(",").includes(TOOL_SEARCH)) out.tools = `${out.tools},${TOOL_SEARCH}`;
+  }
+  if (endpointTimeoutMs !== undefined) out.endpointTimeoutMs = endpointTimeoutMs;
   if (out.model !== undefined && !MODEL_ID.test(out.model)) throw new Error(`--model must be a model id, got ${JSON.stringify(out.model)}`);
   return out;
 }
@@ -184,16 +226,29 @@ export function engineEnv(parent: Record<string, string | undefined>, own: { mod
   return out;
 }
 
+/** A model entry for Google's wire. Spelled out, so the engine never falls back on its defaults for an id it does not know. */
+function googleModel(id: string): Record<string, unknown> {
+  return {
+    id,
+    reasoning: true,
+    thinkingLevelMap: GOOGLE_THINKING_LEVEL_MAP,
+    // The gateway refuses images.
+    input: ["text"],
+    contextWindow: GOOGLE_CONTEXT_WINDOW,
+    maxTokens: GOOGLE_MAX_TOKENS,
+  };
+}
+
 /** The generated models.json: the shim as the base URL, a placeholder for the key. */
-export function modelsJson(model: string, modelPort: number): string {
+export function modelsJson(model: string, modelPort: number, api: ModelApi = OPENAI_API): string {
   return `${JSON.stringify(
     {
       providers: {
         [PROVIDER]: {
           baseUrl: `http://127.0.0.1:${modelPort}`,
-          api: "openai-completions",
+          api,
           apiKey: PLACEHOLDER_KEY,
-          models: [{ id: model }],
+          models: [api === GOOGLE_API ? googleModel(model) : { id: model }],
         },
       },
     },
@@ -206,14 +261,26 @@ export function modelsJson(model: string, modelPort: number): string {
  * The generated mcp.json. `exposure: "direct"` because pi 1.7.0's default
  * (`codemode`) hides MCP tools behind a scripting tool and the model never
  * sees `mcp__burrow__*` (measured, stage 1). No header: mcp.sock adds the token.
+ *
+ * On Google's wire the exposure is `deferred`: the model is told what the
+ * server is for and loads a tool with `tool_search` when it needs one, so not
+ * every Burrow tool schema is paid for in every request. The real Gemini models
+ * found and used the right tool this way 5 times out of 5.
  */
-export function mcpJson(mcpPort: number): string {
-  return `${JSON.stringify({ mcpServers: { burrow: { url: `http://127.0.0.1:${mcpPort}/mcp`, exposure: "direct" } } }, null, 2)}\n`;
+export function mcpJson(mcpPort: number, api: ModelApi = OPENAI_API): string {
+  const how = api === GOOGLE_API ? { exposure: "deferred", description: BURROW_DESCRIPTION } : { exposure: "direct" };
+  return `${JSON.stringify({ mcpServers: { burrow: { url: `http://127.0.0.1:${mcpPort}/mcp`, ...how } } }, null, 2)}\n`;
+}
+
+/** The generated settings.json, on Google's wire only (null: none is written). */
+export function settingsJson(api: ModelApi): string | null {
+  return api === GOOGLE_API ? `${JSON.stringify({ httpIdleTimeoutMs: GOOGLE_ENGINE_IDLE_TIMEOUT_MS }, null, 2)}\n` : null;
 }
 
 /** The engine's argv after the sandbox prefix and the shim. Holds no secret. */
-export function engineArgv(piBin: string, model: string, tools: string): string[] {
-  return [piBin, "--mode", "rpc", "--no-session", "--agent-dir", AGENT_DIR, "--provider", PROVIDER, "--model", model, "--tools", tools];
+export function engineArgv(piBin: string, model: string, tools: string, api: ModelApi = OPENAI_API): string[] {
+  const argv = [piBin, "--mode", "rpc", "--no-session", "--agent-dir", AGENT_DIR, "--provider", PROVIDER, "--model", model, "--tools", tools];
+  return api === GOOGLE_API ? [...argv, "--thinking", GOOGLE_THINKING_LEVEL] : argv;
 }
 
 /** The socket directory: per-user runtime dir (0700 by spec) or a 0700 dir under tmp; short, for the ~104-byte cap. */
@@ -398,10 +465,12 @@ export async function runPiBridge(input: PiBridgeInput): Promise<number> {
   // The generated engine config (no secret in either file).
   const agentDir = join(root, AGENT_DIR);
   mkdirSync(agentDir, { recursive: true, mode: 0o700 });
-  const models = modelsJson(opts.model, opts.modelPort);
-  const mcp = mcpJson(opts.mcpPort);
+  const models = modelsJson(opts.model, opts.modelPort, opts.api);
+  const mcp = mcpJson(opts.mcpPort, opts.api);
+  const settings = settingsJson(opts.api);
   writeFileSync(join(agentDir, "models.json"), models, { mode: 0o600 });
   writeFileSync(join(agentDir, "mcp.json"), mcp, { mode: 0o600 });
+  if (settings !== null) writeFileSync(join(agentDir, "settings.json"), settings, { mode: 0o600 });
 
   const env = engineEnv(deps.env, { model: opts.model, modelPort: opts.modelPort });
   const prefix = opts.sandboxExec !== undefined ? [opts.sandboxExec] : [];
@@ -425,6 +494,7 @@ export async function runPiBridge(input: PiBridgeInput): Promise<number> {
       baseUrl: opts.baseUrl,
       ...(input.key !== undefined ? { key: input.key } : {}),
       timeoutMs: opts.endpointTimeoutMs,
+      api: opts.api,
       onOutcome: (o) => {
         if (o.kind === "unreachable") log(`model endpoint unreachable: ${o.detail}`);
         if (bridge !== null) bridge.noteModelOutcome(o);
@@ -456,7 +526,7 @@ export async function runPiBridge(input: PiBridgeInput): Promise<number> {
       "--mcp-port",
       String(opts.mcpPort),
       "--",
-      ...engineArgv(input.piBin, opts.model, opts.tools),
+      ...engineArgv(input.piBin, opts.model, opts.tools, opts.api),
     ],
     env,
     cwd: root,
@@ -467,7 +537,11 @@ export async function runPiBridge(input: PiBridgeInput): Promise<number> {
   const proc = deps.spawn(run);
   void pumpLines(proc.stderr, redact, (l) => log(`engine: ${l}`));
   const exited = new Promise<string>((resolveExit) => {
-    const engine = new PiRpcClient(processTransport(proc), { log, onClose: (reason) => resolveExit(reason) });
+    const engine = new PiRpcClient(processTransport(proc), {
+      log,
+      onClose: (reason) => resolveExit(reason),
+      ...(opts.api === GOOGLE_API ? { maxCutOffToolCalls: MAX_CUT_OFF_TOOL_CALLS } : {}),
+    });
     const channel = new PhoenixChannel({
       url: socketUrl(channelWsUrl(config.suiteUrl), { runtime_id: config.runtimeId, token: input.token }),
       topic: `runtime:${config.runtimeId}`,
@@ -480,6 +554,7 @@ export async function runPiBridge(input: PiBridgeInput): Promise<number> {
     bridge = new PiBridge(channel, engine, {
       runtimeId: config.runtimeId,
       model: opts.model,
+      api: opts.api,
       sessionKey: randomUUID(),
       log,
       redact,

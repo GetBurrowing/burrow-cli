@@ -24,10 +24,11 @@
 import type { ChannelLike } from "../codex/bridge.ts";
 import { isActionable, renderAttention, spaceKey } from "../codex/bridge.ts";
 import type { Payload } from "../codex/phoenix.ts";
+import { GOOGLE_API, type ModelApi } from "./api.ts";
 import type { ModelOutcome } from "./proxy.ts";
 import type { Redactor } from "./redact.ts";
 import type { TurnResult } from "./rpc.ts";
-import { finalText } from "./think.ts";
+import { finalText, withCutOffLine } from "./think.ts";
 
 export const HARNESS = "openai_compatible";
 export const TYPING_EVERY_MS = 15_000;
@@ -63,6 +64,8 @@ export interface PiBridgeOptions {
   runtimeId: string;
   /** The configured model id, reported on usage events. */
   model: string;
+  /** The wire the engine speaks; absent means the OpenAI-compatible one. */
+  api?: ModelApi;
   /** A stable key for this engine process's session (usage events). */
   sessionKey: string;
   log(line: string): void;
@@ -193,7 +196,14 @@ export class PiBridge {
 
     const final = result?.final ?? null;
     const errored = failure !== null || final === null || final.stopReason === "error" || final.stopReason === "aborted";
-    if (errored && this.turnUnreachable) {
+    // Google's wire is Burrow credits: a person who never chose an endpoint. The
+    // engine's error text there is the provider's JSON or the relay's URL, and it
+    // must not be posted as the agent's own words. The log keeps the reason.
+    const google = this.opts.api === GOOGLE_API;
+    if (errored && google) {
+      this.opts.log(`${space}: turn failed: ${this.opts.redact(failure ?? final?.errorMessage ?? "the engine ended the turn without an answer")}`);
+      await postOnce(UNREACHABLE_REPLY);
+    } else if (errored && this.turnUnreachable) {
       this.opts.log(`${space}: endpoint unreachable; told the space once`);
       await postOnce(UNREACHABLE_REPLY);
     } else if (errored) {
@@ -201,13 +211,20 @@ export class PiBridge {
       this.opts.log(`${space}: turn failed: ${why}`);
       await postOnce(`I could not complete that turn — \`${why}\`.`);
     } else {
-      const answer = finalText(final?.content);
+      // Cut off at the output limit: never posted as if it were the whole answer.
+      const cutOff = google && final?.stopReason === "length";
+      const answer = cutOff ? withCutOffLine(finalText(final?.content)) : finalText(final?.content);
+      if (cutOff) this.opts.log(`${space}: the answer was cut off at the output limit`);
       this.opts.log(`${space}: turn done, reply len=${answer.length}`);
       if (answer !== "") await postOnce(answer);
     }
     typing(false);
 
     if (!errored && final !== null && result !== null) {
+      // A report for the agent's own usage page, not a bill: on Burrow credits the
+      // ledger on Burrow Cloud is the truth. Thinking tokens are inside
+      // output_tokens. Google repeats running totals in every chunk; the engine
+      // keeps the last one per request, so these sums are over REQUESTS only.
       const u = result.usage;
       const { taskId, stageId } = dispatchRefs(payload);
       void this.channel.push("usage_event", {

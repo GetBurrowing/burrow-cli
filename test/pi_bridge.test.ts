@@ -7,9 +7,11 @@ import { describe, expect, test } from "bun:test";
 import type { Transport } from "../src/codex/app_server.ts";
 import type { ChannelLike } from "../src/codex/bridge.ts";
 import type { Payload } from "../src/codex/phoenix.ts";
+import { GOOGLE_API, type ModelApi } from "../src/pi/api.ts";
 import { HARNESS, JOIN_FEATURES, PiBridge, TYPING_EVERY_MS, UNREACHABLE_REPLY, type StatusRecord, type Timers } from "../src/pi/bridge.ts";
 import { makeRedactor } from "../src/pi/redact.ts";
 import { PiRpcClient } from "../src/pi/rpc.ts";
+import { CUT_OFF_LINE, withCutOffLine } from "../src/pi/think.ts";
 
 const SPACE = "019f0000-0000-7000-8000-00000000000a";
 
@@ -102,7 +104,7 @@ function attention(content: string, extra: Record<string, unknown> = {}): Payloa
   return { signal: { space_id: SPACE, message_id: `m-${content}`, ...extra }, message: { content, author: "ryan" } };
 }
 
-function setup(scripts: Ev[][], over: { timers?: FakeTimers; secrets?: string[] } = {}) {
+function setup(scripts: Ev[][], over: { timers?: FakeTimers; secrets?: string[]; api?: ModelApi } = {}) {
   const channel = new FakeChannel();
   const pi = new ScriptedPi(scripts);
   const logs: string[] = [];
@@ -112,6 +114,7 @@ function setup(scripts: Ev[][], over: { timers?: FakeTimers; secrets?: string[] 
   const bridge = new PiBridge(channel, engine, {
     runtimeId: "burrow-rt",
     model: "stub-model",
+    ...(over.api !== undefined ? { api: over.api } : {}),
     sessionKey: "session-1",
     log: (l) => logs.push(l),
     redact: makeRedactor(over.secrets ?? []),
@@ -319,5 +322,49 @@ describe("requirement 8: endpoint down", () => {
     t.bridge.noteModelOutcome({ kind: "unreachable", detail: "x" });
     t.bridge.noteModelOutcome({ kind: "ok" });
     expect(t.statuses.map((s) => s.state)).toEqual(["endpoint_unreachable", "ok"]);
+  });
+});
+
+describe("Google's wire", () => {
+  const cut = (t: string): Ev => ({ type: "message_end", message: { role: "assistant", content: t === "" ? [] : [{ type: "text", text: t }], stopReason: "length", usage: { input: 5, output: 2 } } });
+  const one = async (script: Ev[], api?: ModelApi) => {
+    const t = setup([script], api !== undefined ? { api } : {});
+    t.channel.emit("attention", attention("q"));
+    await t.bridge.whenIdle();
+    return t;
+  };
+
+  test("a failed turn posts UNREACHABLE_REPLY, never the provider's error or a URL; the log keeps the reason", async () => {
+    const raw = '{"error":{"code":503,"message":"overloaded, see https://provider.test/x"}}';
+    const t = await one([errorEnd(raw)], GOOGLE_API);
+    expect(t.channel.of("reply").map((r) => r.content)).toEqual([UNREACHABLE_REPLY]);
+    expect(JSON.stringify(t.channel.pushes)).not.toContain("provider.test");
+    expect(t.logs.join("\n")).toContain("overloaded");
+    // The other wire's wording is as it was.
+    const other = await one([errorEnd(raw)]);
+    expect(String(other.channel.of("reply")[0]!.content)).toStartWith("I could not complete that turn");
+  });
+
+  test("an empty final answer posts nothing", async () => {
+    for (const api of [GOOGLE_API, undefined] as const) {
+      const t = await one([text("")], api);
+      expect(t.channel.of("reply")).toEqual([]);
+      expect(t.channel.of("typing").at(-1)).toEqual({ space_id: SPACE, typing: false });
+    }
+  });
+
+  test("a cut-off answer is posted with one line saying so, and its usage is still reported", async () => {
+    const t = await one([cut("Half")], GOOGLE_API);
+    expect(t.channel.of("reply").map((r) => r.content)).toEqual([`Half\n\n${CUT_OFF_LINE}`]);
+    expect(t.channel.of("usage_event")).toHaveLength(1);
+    expect((await one([cut("")], GOOGLE_API)).channel.of("reply").map((r) => r.content)).toEqual([CUT_OFF_LINE]);
+    expect((await one([cut("Half")])).channel.of("reply").map((r) => r.content)).toEqual(["Half"]);
+  });
+
+  test("the line is plain words, and an open code block is closed before it", () => {
+    expect(CUT_OFF_LINE).not.toMatch(/token|credit|cost|limit|\$/i);
+    expect(withCutOffLine("See:\n```ts\nconst a = 1;")).toBe(`See:\n\`\`\`ts\nconst a = 1;\n\`\`\`\n\n${CUT_OFF_LINE}`);
+    expect(withCutOffLine("```\na\n```\nand then")).toBe(`\`\`\`\na\n\`\`\`\nand then\n\n${CUT_OFF_LINE}`);
+    expect(withCutOffLine("~~~~\n~~~\nx")).toBe(`~~~~\n~~~\nx\n~~~~\n\n${CUT_OFF_LINE}`);
   });
 });

@@ -10,6 +10,33 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.32.0
+
+**`burrow pi` can run a Gemini model over Google's own API.** A minor: nothing
+changes until an agent host asks for it.
+
+- **`--api google-generative-ai`**, or `OPENAI_COMPATIBLE_API` in the agent's
+  env file. The default is `openai-completions`, whose generated files, argv
+  and env are byte for byte what 0.31.1 wrote. Any other value exits 2.
+- Google's own API rather than its OpenAI-compatible endpoint, because the
+  engine (pi 1.7.0) loses Gemini's thought signatures there.
+- On this wire Burrow's tools are `deferred`: the model loads one with
+  `tool_search` when it needs it. No posting tool can be found that way.
+- The bridge drops the engine's `x-goog-api-key`, `x-goog-api-client` and any
+  `key` query parameter. Its own Bearer key is the only credential sent.
+- Each request asks for at most 16,384 output tokens, and medium thinking where
+  the engine can name a level. It cannot for `gemini-helium`, which runs at
+  Google's default. `minimal` and `xhigh` are never sent.
+- An answer that runs into the output limit is posted with "My answer was cut
+  off before I finished it." A cut-off tool call never runs, and three in a row
+  end the turn with that line.
+- A failed turn on this wire says "I can't reach my model right now."; the
+  provider's own error goes to the log only. A stream that ends early counts as
+  a failed turn, after the engine's retries.
+- The endpoint has 600 s to answer on this wire, up from 120 s.
+- Tests run the real engine, so `pi-coding-agent` 1.7.0 is now a dev
+  dependency. Installs do not get it.
+
 ## 0.31.1
 
 **An unattended agent gets past Claude Code 2.1.354's launch screens again,

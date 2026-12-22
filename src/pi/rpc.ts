@@ -15,7 +15,10 @@
  * `stopReason` is "error" (pi retries first: each retry is another
  * `agent_end` with `willRetry: true`). A tool the model names that pi does not
  * have comes back as a `toolResult` with `isError: true` ("Tool X not found")
- * and the turn carries on.
+ * and the turn carries on. A message cut off at the output limit has
+ * `stopReason: "length"`; pi runs none of its tool calls (each comes back as an
+ * error telling the model to send it again) and carries on. `{"type":"abort"}`
+ * ends the running turn, which then settles.
  */
 import type { Transport } from "../codex/app_server.ts";
 import type { ContentBlock } from "./think.ts";
@@ -67,12 +70,21 @@ export class PiRpcClient {
     result: TurnResult;
     resolve(r: TurnResult): void;
     reject(e: Error): void;
+    /** Cut-off tool calls in a row so far. */
+    cutOffs: number;
+    /** The bridge stopped this turn: `final` keeps the last cut-off message. */
+    stopped: boolean;
   } | null = null;
   private closed: string | null = null;
 
   constructor(
     private readonly transport: Transport,
-    private readonly opts: { log(line: string): void; onClose?(reason: string): void },
+    private readonly opts: {
+      log(line: string): void;
+      onClose?(reason: string): void;
+      /** Stop a turn after this many cut-off tool calls in a row; absent means never. */
+      maxCutOffToolCalls?: number;
+    },
   ) {
     transport.onLine((line) => this.receive(line));
     transport.onClose((reason) => {
@@ -98,6 +110,8 @@ export class PiRpcClient {
         result: { final: null, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, tools: [] },
         resolve,
         reject,
+        cutOffs: 0,
+        stopped: false,
       };
       this.transport.write(JSON.stringify({ id, type: "prompt", message }));
     });
@@ -131,7 +145,15 @@ export class PiRpcClient {
         cur.result.usage.output += u.output ?? 0;
         cur.result.usage.cacheRead += u.cacheRead ?? 0;
         cur.result.usage.cacheWrite += u.cacheWrite ?? 0;
-        cur.result.final = { ...(m as PiAssistantMessage), content: Array.isArray(m.content) ? m.content : [] };
+        if (cur.stopped) return;
+        const final = { ...(m as PiAssistantMessage), content: Array.isArray(m.content) ? m.content : [] };
+        cur.result.final = final;
+        cur.cutOffs = final.stopReason === "length" && final.content.some((b) => b?.type === "toolCall") ? cur.cutOffs + 1 : 0;
+        if (this.opts.maxCutOffToolCalls !== undefined && cur.cutOffs >= this.opts.maxCutOffToolCalls) {
+          cur.stopped = true;
+          this.opts.log(`${cur.cutOffs} tool calls in a row were cut off at the output limit; stopping the turn`);
+          this.transport.write(JSON.stringify({ type: "abort" }));
+        }
         return;
       }
       case "tool_execution_end":

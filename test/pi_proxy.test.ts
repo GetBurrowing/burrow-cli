@@ -86,6 +86,53 @@ describe("requirement 7: model.sock injects the key and reaches only the configu
   });
 });
 
+describe("Google's wire: the bridge's Bearer key is the only credential sent", () => {
+  const send = async (api: "openai-completions" | "google-generative-ai" | undefined) => {
+    const up = recorder(() => new Response("ok"));
+    const p = startModelProxy({ socketPath: sock(), baseUrl: "http://relay.test/google/v1beta", key: "relay-key-123", timeoutMs: 5_000, onOutcome: () => {}, fetch: up.fetch, ...(api !== undefined ? { api } : {}) });
+    try {
+      await viaUnix(p.socketPath, "http://x/models/gemini-4-carbon:streamGenerateContent?alt=sse&key=engine-key&Key=engine-key", {
+        method: "POST",
+        headers: { "x-goog-api-key": "engine-key", "x-goog-api-client": "google-genai-sdk/1 gl-node/22", authorization: "Bearer engine-key", "content-type": "application/json" },
+        body: "{}",
+      });
+      return up.seen[0]!;
+    } finally {
+      p.stop();
+    }
+  };
+
+  test("the engine's x-goog-api-key, x-goog-api-client and key parameter stop here; alt=sse goes on", async () => {
+    const seen = await send("google-generative-ai");
+    expect(seen.url).toBe("http://relay.test/google/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse");
+    expect(Object.keys(seen.headers).filter((h) => h.startsWith("x-goog"))).toEqual([]);
+    expect(seen.headers.authorization).toBe("Bearer relay-key-123");
+    expect(seen.headers["content-type"]).toBe("application/json");
+    expect(JSON.stringify(seen)).not.toContain("engine-key");
+  });
+
+  test("Bun's own 300 s fetch limit is off on this wire only, or a 600 s wait would never happen", async () => {
+    for (const [api, timeout] of [["google-generative-ai", false], ["openai-completions", undefined]] as const) {
+      let init: (RequestInit & { timeout?: unknown }) | undefined;
+      const p = startModelProxy({ socketPath: sock(), baseUrl: "http://relay.test/v1beta", timeoutMs: 5_000, onOutcome: () => {}, api, fetch: async (_u, i) => ((init = i), new Response("ok")) });
+      try {
+        await viaUnix(p.socketPath, "http://x/models/m:streamGenerateContent", { method: "POST", body: "{}" });
+        expect(init?.timeout).toBe(timeout);
+      } finally {
+        p.stop();
+      }
+    }
+  });
+
+  test("the other wire forwards what it always did", async () => {
+    for (const api of [undefined, "openai-completions"] as const) {
+      const seen = await send(api);
+      expect(seen.url).toContain("?alt=sse&key=engine-key&Key=engine-key");
+      expect(seen.headers["x-goog-api-key"]).toBe("engine-key");
+    }
+  });
+});
+
 describe("requirement 8: model.sock reports an unreachable endpoint", () => {
   test("a connection refusal answers 502 and reports unreachable", async () => {
     const outcomes: ModelOutcome[] = [];
