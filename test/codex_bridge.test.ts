@@ -7,7 +7,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { AppServerClient, type Transport } from "../src/codex/app_server.ts";
-import { CodexBridge, DEVELOPER_INSTRUCTIONS, MAX_PENDING_CHARS, MAX_PENDING_PER_SPACE, NO_SPACE, renderAttention, renderBatch, type ApprovalPolicy, type SandboxChoice } from "../src/codex/bridge.ts";
+import { CodexBridge, DEVELOPER_INSTRUCTIONS, FAILED_TURN_REPLY, MAX_PENDING_CHARS, MAX_PENDING_PER_SPACE, NO_SPACE, renderAttention, renderBatch, type ApprovalPolicy, type SandboxChoice } from "../src/codex/bridge.ts";
 import type { Payload } from "../src/codex/phoenix.ts";
 
 const SPACE_A = "019f0000-0000-7000-8000-00000000000a";
@@ -27,6 +27,8 @@ class FakeAppServer implements Transport {
   private turnSeq = 0;
   readonly openTurns: { threadId: string; turnId: string }[] = [];
   autoComplete: "completed" | "failed" | null = "completed";
+  /** The `turn.error` a failed turn completes with. */
+  failError: unknown = { message: "usage limit reached" };
   /** Answer the next turn/start with an RPC error, held until {@link releaseTurnStartError}. */
   failNextTurnStart = false;
   heldTurnStartError: (() => void) | null = null;
@@ -77,7 +79,7 @@ class FakeAppServer implements Transport {
       () =>
         this.send({
           method: "turn/completed",
-          params: { threadId, turn: { id: turnId, status, error: status === "failed" ? { message: "usage limit reached" } : null, items: [] } },
+          params: { threadId, turn: { id: turnId, status, error: status === "failed" ? this.failError : null, items: [] } },
         }),
       0,
     );
@@ -119,6 +121,8 @@ class FakeAppServer implements Transport {
 
 class FakeChannel {
   readonly pushes: { event: string; payload: Payload }[] = [];
+  /** Reject the next N `reply` pushes (they are still recorded). */
+  rejectReplies = 0;
   onPush: ((event: string) => void) | null = null;
   private readonly handlers = new Map<string, (p: Payload) => void>();
   on(event: string, fn: (p: Payload) => void): void {
@@ -127,6 +131,10 @@ class FakeChannel {
   async push(event: string, payload: Payload) {
     this.pushes.push({ event, payload });
     this.onPush?.(event);
+    if (event === "reply" && this.rejectReplies > 0) {
+      this.rejectReplies--;
+      throw new Error("socket closed");
+    }
     return { status: "ok", response: {} };
   }
   deliver(event: string, payload: Payload): void {
@@ -137,7 +145,7 @@ class FakeChannel {
   }
 }
 
-function setup(opts: { approvals?: ApprovalPolicy; saved?: Record<string, string>; sandbox?: SandboxChoice; model?: string; effort?: string } = {}) {
+function setup(opts: { approvals?: ApprovalPolicy; saved?: Record<string, string>; sandbox?: SandboxChoice; model?: string; effort?: string; secrets?: string[] } = {}) {
   const server = new FakeAppServer();
   const channel = new FakeChannel();
   const logs: string[] = [];
@@ -155,6 +163,7 @@ function setup(opts: { approvals?: ApprovalPolicy; saved?: Record<string, string
     ...(opts.model !== undefined ? { model: opts.model } : {}),
     ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
     log: (l) => logs.push(l),
+    ...(opts.secrets !== undefined ? { secrets: opts.secrets } : {}),
     now: () => clock,
     loadThreads: () => saved,
     saveThreads: (t) => {
@@ -322,7 +331,8 @@ describe("a dispatch becomes a turn on the space's thread", () => {
     await until(() => t.server.openTurns.length === 1 && t.server.calls("turn/start").length === 2);
     t.server.finishNext();
     await t.bridge.whenIdle();
-    expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: "I could not complete that turn — `usage limit reached`." }]);
+    expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: FAILED_TURN_REPLY }]);
+    expect(t.logs.some((l) => l.includes("failed: usage limit reached"))).toBe(true);
     const text = turnTexts(t)[1]!;
     expect(text.startsWith("3 messages arrived")).toBe(true);
     for (let i = 0; i < 3; i++) expect(text).toContain(`\nq${i}\n`);
@@ -339,7 +349,7 @@ describe("a dispatch becomes a turn on the space's thread", () => {
     await until(() => t.server.openTurns.length === 1 && t.server.calls("turn/start").length === 2);
     t.server.finishNext();
     await t.bridge.whenIdle();
-    expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: "I could not start a turn for 1 message(s) — `turn/start refused`." }]);
+    expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: FAILED_TURN_REPLY }]);
     expect(t.logs).toContain(`${SPACE_A}: turn error: turn/start refused`);
     // Typing is cleared after the failed start, before the batch turn turns it on again.
     expect(t.channel.events("typing").slice(0, 2)).toEqual([
@@ -391,7 +401,7 @@ describe("a dispatch becomes a turn on the space's thread", () => {
     t.server.autoComplete = "failed";
     t.channel.deliver("attention", attention(SPACE_A, "hello"));
     await t.bridge.whenIdle();
-    expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: "I could not complete that turn — `usage limit reached`." }]);
+    expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: FAILED_TURN_REPLY }]);
   });
 });
 
@@ -672,4 +682,128 @@ test("a photo-only dispatch exposes its attachment for the authorized RPC", () =
   expect(text).toContain("photo.jpg");
   expect(text).toContain("attachment_get_inline");
   expect(text).not.toContain("no rendered prompt");
+});
+
+describe("a failed turn posts a fixed line, never Codex's error text", () => {
+  const T1_ERROR = "unexpected status 500 Internal Server Error: boom, url: http://127.0.0.1:4163/api/agents/llm/openai/v1/responses, request id: req_abc123";
+  const T2_ERROR = '{"error":{"code":"invalid_request","message":"tools of type namespace are not supported by the gateway"}}';
+  const T3_ERROR = 'unexpected status 402 Payment Required: {"error":{"code":"out_of_credits"}}';
+
+  /** One attention into SPACE_A whose turn ends with `status` (and `error`, when failed). */
+  async function oneTurn(status: "completed" | "failed", error?: unknown, opts: { secrets?: string[] } = {}) {
+    const t = setup(opts);
+    t.server.autoComplete = status;
+    if (error !== undefined) t.server.failError = error;
+    t.channel.deliver("attention", attention(SPACE_A, "hello"));
+    await t.bridge.whenIdle();
+    return t;
+  }
+  const allPushes = (t: ReturnType<typeof setup>) => t.channel.pushes.map((p) => JSON.stringify(p.payload));
+  const failedLog = (t: ReturnType<typeof setup>) => t.logs.filter((l) => l.startsWith(`${SPACE_A}: turn `) && l.includes(" failed: "));
+
+  test("T1: a transport 500 posts the fixed line once; URL and request id stay in the log", async () => {
+    const t = await oneTurn("failed", { message: T1_ERROR });
+    expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: FAILED_TURN_REPLY }]);
+    expect(t.channel.events("reply_chunk")).toEqual([]);
+    expect(t.channel.events("reply_with_media")).toEqual([]);
+    for (const p of allPushes(t)) {
+      expect(p).not.toContain("127.0.0.1");
+      expect(p).not.toContain("req_abc123");
+      expect(p).not.toContain("url:");
+    }
+    const log = failedLog(t);
+    expect(log.length).toBe(1);
+    expect(log[0]).toContain("127.0.0.1:4163");
+    expect(log[0]).toContain("req_abc123");
+  });
+
+  test("T2: a gateway 400 posts the fixed line once; the JSON stays in the log", async () => {
+    const t = await oneTurn("failed", { message: T2_ERROR });
+    expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: FAILED_TURN_REPLY }]);
+    for (const p of t.channel.pushes.map((x) => String(x.payload.content ?? x.payload.text ?? ""))) {
+      expect(p).not.toContain("invalid_request");
+      expect(p).not.toContain("namespace");
+      expect(p).not.toContain("{");
+    }
+    for (const p of allPushes(t)) expect(p).not.toContain("invalid_request");
+    expect(failedLog(t).some((l) => l.includes(T2_ERROR))).toBe(true);
+  });
+
+  test("T3: a raw 402 posts the fixed line once; the error stays in the log", async () => {
+    const t = await oneTurn("failed", { message: T3_ERROR });
+    expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: FAILED_TURN_REPLY }]);
+    for (const p of allPushes(t)) expect(p).not.toContain("out_of_credits");
+    expect(failedLog(t).some((l) => l.includes(T3_ERROR))).toBe(true);
+  });
+
+  test("T3b: a completed turn with no agent output (core's empty refusal stream) posts nothing", async () => {
+    const t = await oneTurn("completed");
+    expect(t.channel.events("reply")).toEqual([]);
+    expect(t.channel.events("reply_chunk")).toEqual([]);
+    expect(t.channel.events("reply_with_media")).toEqual([]);
+    expect(t.channel.events("typing").at(-1)).toEqual({ space_id: SPACE_A, typing: false });
+  });
+
+  test("T4: a rejected turn/start posts the fixed line once, clears typing, and logs the reason", async () => {
+    const t = setup();
+    t.server.autoComplete = null;
+    t.server.failNextTurnStart = true;
+    t.channel.deliver("attention", attention(SPACE_A, "hello"));
+    await until(() => t.server.heldTurnStartError !== null);
+    t.server.releaseTurnStartError();
+    await t.bridge.whenIdle();
+    expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: FAILED_TURN_REPLY }]);
+    for (const p of allPushes(t)) expect(p).not.toContain("refused");
+    expect(t.channel.events("typing").at(-1)).toEqual({ space_id: SPACE_A, typing: false });
+    expect(t.logs).toContain(`${SPACE_A}: turn error: turn/start refused`);
+  });
+
+  test("T5: a successful turn posts only the agent's own reply", async () => {
+    const t = setup();
+    t.server.autoComplete = null;
+    t.channel.deliver("attention", attention(SPACE_A, "hello"));
+    await until(() => t.server.openTurns.length === 1);
+    expect(await t.bridge.channelTool("burrow_reply", { space_id: SPACE_A, content: "on it" })).toEqual({ ok: true, text: "reply sent" });
+    t.server.finishNext("completed");
+    await t.bridge.whenIdle();
+    expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: "on it" }]);
+    for (const p of allPushes(t)) expect(p).not.toContain(FAILED_TURN_REPLY);
+  });
+
+  test("T6: a failed turn posts the line exactly once, typing cleared after it", async () => {
+    const t = await oneTurn("failed", { message: T1_ERROR });
+    expect(t.channel.pushes.filter((p) => p.payload.content === FAILED_TURN_REPLY).length).toBe(1);
+    const events = t.channel.pushes.map((p) => p.event);
+    expect(events.at(-1)).toBe("typing");
+    expect(t.channel.events("typing").at(-1)).toEqual({ space_id: SPACE_A, typing: false });
+  });
+
+  test("T6: a rejected notice push is not retried as a never-started turn", async () => {
+    const t = setup();
+    t.server.autoComplete = "failed";
+    t.channel.rejectReplies = 1;
+    t.channel.deliver("attention", attention(SPACE_A, "hello"));
+    await t.bridge.whenIdle();
+    expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: FAILED_TURN_REPLY }]);
+    expect(t.logs.some((l) => l.includes("turn error"))).toBe(false);
+    expect(t.logs.some((l) => l.includes("could not post the failed-turn notice: socket closed"))).toBe(true);
+    expect(t.channel.events("typing").at(-1)).toEqual({ space_id: SPACE_A, typing: false });
+  });
+
+  test("the logged error is redacted but keeps codexErrorInfo and additionalDetails", async () => {
+    const secret = "rt_live_secret_value_42";
+    const t = await oneTurn(
+      "failed",
+      { message: `${T1_ERROR} Authorization: Bearer abc.def token=${secret}`, codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 500 } }, additionalDetails: `retry ${secret}` },
+      { secrets: [secret] },
+    );
+    const log = failedLog(t).join("\n");
+    expect(log).not.toContain(secret);
+    expect(log).not.toContain("abc.def");
+    expect(log).toContain("[REDACTED]");
+    expect(log).toContain("req_abc123");
+    expect(log).toContain("httpConnectionFailed");
+    expect(log).toContain("additionalDetails=retry");
+    expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: FAILED_TURN_REPLY }]);
+  });
 });

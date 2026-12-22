@@ -33,6 +33,17 @@
  * space, because silence is indistinguishable from being ignored, and the
  * typing indicator is cleared when a turn ends.
  *
+ * A FAILED TURN POSTS A FIXED LINE, NEVER ERROR TEXT. A turn that ends
+ * `failed`, or one that never started, posts {@link FAILED_TURN_REPLY} once,
+ * as the agent (the runtime channel has no system-notice event). Codex's
+ * error carries the relay URL, a request id and the gateway's JSON, none of
+ * which belongs in a conversation, so the raw error goes only to the
+ * operator log (`opts.log`, stderr), redacted ({@link makeRedactor}), with
+ * the URL and request id kept. This is what the Gemini wire in
+ * `../pi/bridge.ts` does. A refusal core knows (out of credits, say) comes
+ * back as an empty COMPLETED turn and core posts its own notice, so that
+ * turn posts nothing here and nobody gets two notices.
+ *
  * APPROVALS follow the configured policy — see {@link answerServerRequest}.
  */
 import type { AppServerClient } from "./app_server.ts";
@@ -52,8 +63,14 @@ import {
 } from "./protocol.ts";
 import { CLI_NAME } from "../version.ts";
 import { canonicalToolName } from "./reply_mcp.ts";
+import { makeRedactor, type Redactor } from "../pi/redact.ts";
 
 export const NO_SPACE = "suite:no-space";
+/**
+ * The one line a failed (or never-started) turn posts. A constant: no error
+ * text is ever added to it; the raw error goes to the operator log.
+ */
+export const FAILED_TURN_REPLY = "Something went wrong and I couldn't finish that. Please try again in a few minutes.";
 /**
  * The memory backstop on one space's backlog: past either bound the OLDEST
  * waiting dispatch is removed, recorded, and named in a notice in the space
@@ -94,6 +111,8 @@ export interface BridgeOptions {
   /** Its reasoning effort (`model_reasoning_effort`); unset, Codex's config decides. */
   effort?: string;
   log(line: string): void;
+  /** Values redacted from logged turn errors wherever they appear (the runtime token). */
+  secrets?: readonly string[];
   now?(): number;
   /** Saved thread ids, keyed by space. */
   loadThreads(): Record<string, string>;
@@ -271,6 +290,22 @@ export function renderUndeliveredNotice(lost: Undelivered[]): string {
   );
 }
 
+/**
+ * A turn error as one log line: the message plus whatever else Codex attached
+ * (`codexErrorInfo`, `additionalDetails`), unredacted — the caller redacts.
+ */
+export function rawTurnError(error: unknown): string {
+  if (error === null || error === undefined) return "unknown error";
+  if (typeof error !== "object") return String(error);
+  const e = error as Record<string, unknown>;
+  const parts = [typeof e.message === "string" && e.message !== "" ? e.message : "unknown error"];
+  for (const key of ["codexErrorInfo", "additionalDetails"]) {
+    const v = e[key];
+    if (v !== null && v !== undefined && v !== "") parts.push(`${key}=${typeof v === "string" ? v : JSON.stringify(v)}`);
+  }
+  return parts.join(" ");
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** The tools `burrow-channel` offers, and the socket event each becomes. */
@@ -288,6 +323,7 @@ export class CodexBridge {
   private readonly turnWaiters = new Map<string, (n: TurnCompletedNotification) => void>();
   private readonly recent = new Map<string, number>();
   private readonly idle: (() => void)[] = [];
+  private readonly redact: Redactor;
 
   constructor(
     private readonly channel: ChannelLike,
@@ -295,6 +331,7 @@ export class CodexBridge {
     private readonly opts: BridgeOptions,
   ) {
     this.threads = { ...opts.loadThreads() };
+    this.redact = makeRedactor(opts.secrets ?? []);
     channel.on("attention", (p) => this.onAttention(p));
     channel.on("ping", () => void channel.push("pong", { timestamp: new Date(this.now()).toISOString() }));
     let saidMeeting = false;
@@ -372,13 +409,11 @@ export class CodexBridge {
       await this.runTurn(space, payloads);
     } catch (error) {
       const why = error instanceof Error ? error.message : String(error);
-      this.opts.log(`${space}: turn error: ${why}`);
+      this.opts.log(this.redact(`${space}: turn error: ${why}`));
       // A turn that never started is a loss the space would not otherwise see.
       if (UUID.test(space)) {
         void this.channel.push("typing", { space_id: space, typing: false });
-        await this.channel
-          .push("reply", { space_id: space, content: `I could not start a turn for ${payloads.length} message(s) — \`${why}\`.` })
-          .catch((e: unknown) => this.opts.log(`${space}: could not report the turn error: ${e instanceof Error ? e.message : String(e)}`));
+        await this.postFailedTurn(space);
       }
     } finally {
       const queue = this.pending.get(space) ?? [];
@@ -464,13 +499,22 @@ export class CodexBridge {
     const finished = await done;
     const turn = finished.turn;
     this.opts.log(`${space}: turn ${turn.id} ${turn.status}`);
-    if (turn.status === "failed" && realSpace) {
-      await this.channel.push("reply", {
-        space_id: space,
-        content: `I could not complete that turn — \`${turn.error?.message ?? "unknown error"}\`.`,
-      });
+    if (turn.status === "failed") {
+      this.opts.log(this.redact(`${space}: turn ${turn.id} failed: ${rawTurnError(turn.error)}`));
+      if (realSpace) await this.postFailedTurn(space);
     }
     if (realSpace) void this.channel.push("typing", { space_id: space, typing: false });
+  }
+
+  /**
+   * Post {@link FAILED_TURN_REPLY}. Never throws: a rejected push is logged
+   * here, so it cannot escape into dispatchBatch's catch and be reported a
+   * second time as a turn that never started.
+   */
+  private async postFailedTurn(space: string): Promise<void> {
+    await this.channel
+      .push("reply", { space_id: space, content: FAILED_TURN_REPLY })
+      .catch((e: unknown) => this.opts.log(`${space}: could not post the failed-turn notice: ${e instanceof Error ? e.message : String(e)}`));
   }
 
   /* From the app-server --------------------------------------------------- */
