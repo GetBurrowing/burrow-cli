@@ -30,7 +30,7 @@ import { AppServerClient, processTransport, type Transport } from "../src/codex/
 import { CodexBridge, FAILED_TURN_REPLY } from "../src/codex/bridge.ts";
 import type { Payload } from "../src/codex/phoenix.ts";
 import { listenBridgeSocket } from "../src/codex/reply_mcp.ts";
-import { appServerArgv, CHANNEL_MCP, codexEnv } from "../src/commands/codex.ts";
+import { appServerArgv, CHANNEL_MCP, codexEnv, MCP_TOKEN_ENV } from "../src/commands/codex.ts";
 import { envValue } from "../src/env_names.ts";
 import { liveClock, type WaitDeps } from "../src/tools_ready.ts";
 import { stubToolsMcp } from "./fixtures/stub_tools_mcp.ts";
@@ -44,6 +44,8 @@ const SPACE = "019f0000-0000-7000-8000-0000000000aa";
 /** The Burrow tools server is `required`, so Codex opens no thread unless something answers there. */
 const burrow = stubToolsMcp();
 afterAll(() => burrow.down());
+// Codex counts a server whose token variable is not set as failed.
+const env = (home: string) => ({ ...codexEnv(process.env, home), [MCP_TOKEN_ENV]: "fake-runtime-token" });
 const TOOLS: Omit<WaitDeps, "log"> = { ...liveClock, probe: async () => ({ state: "ready", tools: 1 }) };
 // Each case waits for its app-server to exit, so nothing is still writing
 // under ROOT; the bound covers a slow disk removing two Codex homes.
@@ -67,7 +69,7 @@ describe.if(CODEX !== null)("real codex app-server, no login", () => {
         self: [process.execPath, resolve(import.meta.dir, "../src/cli.ts")],
         socketPath,
       });
-      const proc = Bun.spawn(argv, { cwd: ROOT, env: codexEnv(process.env, HOME), stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+      const proc = Bun.spawn(argv, { cwd: ROOT, env: env(HOME), stdin: "pipe", stdout: "pipe", stderr: "ignore" });
 
       const pushes: { event: string; payload: Payload }[] = [];
       const handlers = new Map<string, (p: Payload) => void>();
@@ -171,7 +173,7 @@ describe.if(CODEX !== null)("real codex app-server, no login", () => {
         self: [process.execPath, resolve(import.meta.dir, "../src/cli.ts")],
         socketPath: join(ROOT, "batch.sock"),
       });
-      const proc = Bun.spawn(argv, { cwd: ROOT, env: codexEnv(process.env, home), stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+      const proc = Bun.spawn(argv, { cwd: ROOT, env: env(home), stdin: "pipe", stdout: "pipe", stderr: "ignore" });
 
       // Record every line both ways, so the turn/start requests and their
       // answers from the real binary can be read back.
@@ -280,7 +282,7 @@ describe.if(CODEX !== null)("real codex app-server, no login", () => {
       /** One Codex process and bridge, started with Burrow gone; Burrow is back after Codex refused the thread. */
       const run = async (): Promise<{ logs: string[]; methods: string[] }> => {
         const argv = appServerArgv({ codexBin: CODEX as string, suiteUrl: burrow.url, headerNames: [], self: [process.execPath, resolve(import.meta.dir, "../src/cli.ts")], socketPath });
-        const proc = Bun.spawn(argv, { cwd: ROOT, env: codexEnv(process.env, home), stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+        const proc = Bun.spawn(argv, { cwd: ROOT, env: env(home), stdin: "pipe", stdout: "pipe", stderr: "ignore" });
         const inner = processTransport(proc);
         const methods: string[] = [];
         const handlers = new Map<string, (p: Payload) => void>();

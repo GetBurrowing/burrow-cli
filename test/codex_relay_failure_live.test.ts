@@ -26,7 +26,7 @@ import { AppServerClient, processTransport } from "../src/codex/app_server.ts";
 import { CodexBridge, FAILED_TURN_REPLY } from "../src/codex/bridge.ts";
 import type { Payload } from "../src/codex/phoenix.ts";
 import { listenBridgeSocket } from "../src/codex/reply_mcp.ts";
-import { appServerArgv, CHANNEL_MCP, codexEnv } from "../src/commands/codex.ts";
+import { appServerArgv, CHANNEL_MCP, codexEnv, MCP_TOKEN_ENV } from "../src/commands/codex.ts";
 import { envValue } from "../src/env_names.ts";
 import { liveClock } from "../src/tools_ready.ts";
 import { stubToolsMcp } from "./fixtures/stub_tools_mcp.ts";
@@ -104,7 +104,8 @@ async function runCase(label: string, answer: Answer): Promise<Run> {
     },
   });
   writeFileSync(join(home, "config.toml"), `openai_base_url = "http://127.0.0.1:${server.port}/v1"\nmodel = "fake-gpt"\n`);
-  const env = codexEnv(process.env, home);
+  // Codex counts a server whose token variable is not set as failed.
+  const env = { ...codexEnv(process.env, home), [MCP_TOKEN_ENV]: "fake-runtime-token" };
   const login = Bun.spawnSync([CODEX as string, "login", "--with-api-key"], { env, stdin: new TextEncoder().encode("sk-dummy-relay-test-key\n"), stdout: "pipe", stderr: "pipe" });
   expect(login.exitCode).toBe(0);
 
