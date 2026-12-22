@@ -7,8 +7,10 @@
  */
 import { describe, expect, test } from "bun:test";
 import { AppServerClient, type Transport } from "../src/codex/app_server.ts";
-import { CodexBridge, DEVELOPER_INSTRUCTIONS, FAILED_TURN_REPLY, MAX_PENDING_CHARS, MAX_PENDING_PER_SPACE, NO_SPACE, renderAttention, renderBatch, type ApprovalPolicy, type SandboxChoice } from "../src/codex/bridge.ts";
+import { CodexBridge, DEVELOPER_INSTRUCTIONS, FAILED_TURN_REPLY, MAX_PENDING_CHARS, MAX_PENDING_PER_SPACE, NO_SPACE, renderAttention, renderBatch, THREAD_TOOLS_WAIT_MS, type ApprovalPolicy, type SandboxChoice } from "../src/codex/bridge.ts";
 import type { Payload } from "../src/codex/phoenix.ts";
+import { appServerArgv } from "../src/commands/codex.ts";
+import type { ToolsAnswer } from "../src/tools_ready.ts";
 
 const SPACE_A = "019f0000-0000-7000-8000-00000000000a";
 const SPACE_B = "019f0000-0000-7000-8000-00000000000b";
@@ -33,6 +35,10 @@ class FakeAppServer implements Transport {
   failNextTurnStart = false;
   heldTurnStartError: (() => void) | null = null;
   resumable = new Set<string>();
+  /** Whether Codex can load the Burrow tools, asked at each thread/start and thread/resume. */
+  mcpUp: () => boolean = () => true;
+  /** The real argv decides whether a thread without them is refused. */
+  readonly required = appServerArgv({ codexBin: "codex", suiteUrl: "https://suite.example", headerNames: [], self: ["burrow"], socketPath: "/s" }).includes("mcp_servers.burrow.required=true");
   private serverReqSeq = 1000;
   private readonly serverReplies = new Map<number, (l: Line) => void>();
 
@@ -45,15 +51,23 @@ class FakeAppServer implements Transport {
     }
     if (msg.id === undefined) return;
     const reply = (result: unknown) => this.send({ id: msg.id, result });
+    // What codex-cli 0.162.0 answers (test/codex_live.test.ts).
+    const noTools = (what: string) => {
+      const refused = !this.mcpUp() && this.required;
+      if (refused) this.send({ id: msg.id, error: { code: -32603, message: `error ${what} thread: Fatal error: Failed to initialize session: required MCP servers failed to initialize: burrow: handshaking with MCP server failed` } });
+      return refused;
+    };
     switch (msg.method) {
       case "initialize":
         return reply({ userAgent: "fake/0", codexHome: "/tmp/fake", platformFamily: "unix", platformOs: "linux" });
       case "thread/start": {
+        if (noTools("creating")) return;
         const id = `thread-${++this.threadSeq}`;
         reply({ thread: { id }, model: "fake-model" });
         return this.send({ method: "thread/started", params: { thread: { id } } });
       }
       case "thread/resume":
+        if (this.resumable.has(msg.params.threadId) && noTools("resuming")) return;
         if (this.resumable.has(msg.params.threadId)) return reply({ thread: { id: msg.params.threadId }, model: "fake-model" });
         return this.send({ id: msg.id, error: { code: -32600, message: `no rollout found for thread id ${msg.params.threadId}` } });
       case "turn/start": {
@@ -145,12 +159,13 @@ class FakeChannel {
   }
 }
 
-function setup(opts: { approvals?: ApprovalPolicy; saved?: Record<string, string>; sandbox?: SandboxChoice; model?: string; effort?: string; secrets?: string[] } = {}) {
+function setup(opts: { approvals?: ApprovalPolicy; saved?: Record<string, string>; sandbox?: SandboxChoice; model?: string; effort?: string; secrets?: string[]; probe?: () => ToolsAnswer } = {}) {
   const server = new FakeAppServer();
   const channel = new FakeChannel();
   const logs: string[] = [];
   let saved: Record<string, string> = { ...(opts.saved ?? {}) };
   let clock = 0;
+  let toolsClock = 0;
   let bridge: CodexBridge | null = null;
   const client = new AppServerClient(server, {
     onNotification: (m, p) => bridge?.onNotification(m, p),
@@ -165,6 +180,15 @@ function setup(opts: { approvals?: ApprovalPolicy; saved?: Record<string, string
     log: (l) => logs.push(l),
     ...(opts.secrets !== undefined ? { secrets: opts.secrets } : {}),
     now: () => clock,
+    tools: {
+      now: () => toolsClock,
+      sleep: async (ms) => {
+        toolsClock += ms;
+        await Bun.sleep(0);
+      },
+      random: () => 0.5,
+      probe: async () => opts.probe?.() ?? { state: "ready", tools: 3 },
+    },
     loadThreads: () => saved,
     saveThreads: (t) => {
       saved = t;
@@ -176,6 +200,8 @@ function setup(opts: { approvals?: ApprovalPolicy; saved?: Record<string, string
     bridge,
     logs,
     saved: () => saved,
+    /** How long the bridge has waited for tools, on its own clock. */
+    waited: () => toolsClock,
     tick: (ms: number) => {
       clock += ms;
     },
@@ -824,5 +850,87 @@ describe("codex's own error notifications", () => {
     expect(line).toContain("req_xyz");
     expect(line).toEndWith("(retrying)");
     expect(t.channel.pushes).toEqual([]);
+  });
+});
+
+describe("no thread without the Burrow tools", () => {
+  const away: ToolsAnswer = { state: "away", why: "unreachable" };
+  const ready: ToolsAnswer = { state: "ready", tools: 3 };
+
+  test("a thread is not opened without tools", async () => {
+    // Burrow answers the bridge and is gone when Codex asks, twice.
+    const t = setup();
+    let asked = 0;
+    t.server.mcpUp = () => ++asked > 2;
+    t.channel.deliver("attention", attention(SPACE_A, "hello"));
+    await t.bridge.whenIdle();
+    expect(t.server.calls("thread/start")).toHaveLength(3);
+    expect(t.server.calls("turn/start")).toHaveLength(1);
+    expect(t.saved()).toEqual({ [SPACE_A]: "thread-1" });
+    expect(t.channel.events("reply")).toEqual([]);
+  });
+
+  test("Codex is not asked for a thread while Burrow does not answer", async () => {
+    let n = 0;
+    const t = setup({ probe: () => (++n > 5 ? ready : away) });
+    t.channel.deliver("attention", attention(SPACE_A, "hello"));
+    await t.bridge.whenIdle();
+    expect(n).toBe(6);
+    expect(t.server.calls("thread/start")).toHaveLength(1);
+    expect(t.server.calls("turn/start")).toHaveLength(1);
+  });
+
+  test("after two minutes the turn fails with the fixed line, and the next message tries again", async () => {
+    let up = false;
+    const t = setup({ probe: () => (up ? ready : away) });
+    t.channel.deliver("attention", attention(SPACE_A, "one"));
+    await t.bridge.whenIdle();
+    expect(t.waited()).toBe(THREAD_TOOLS_WAIT_MS);
+    expect(t.server.calls("thread/start")).toEqual([]);
+    expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: FAILED_TURN_REPLY }]);
+    up = true;
+    t.channel.deliver("attention", attention(SPACE_A, "two"));
+    await t.bridge.whenIdle();
+    expect(turnTexts(t)).toHaveLength(1);
+    expect(t.channel.events("reply")).toHaveLength(1);
+  });
+
+  test("the two minutes also bound a Codex that keeps refusing", async () => {
+    const t = setup();
+    t.server.mcpUp = () => false;
+    t.channel.deliver("attention", attention(SPACE_A, "hello"));
+    await t.bridge.whenIdle();
+    expect(t.waited()).toBeGreaterThanOrEqual(THREAD_TOOLS_WAIT_MS);
+    expect(t.waited()).toBeLessThan(THREAD_TOOLS_WAIT_MS + 10_000);
+    expect(t.server.calls("turn/start")).toEqual([]);
+    expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: FAILED_TURN_REPLY }]);
+  });
+
+  test("a resume that fails for missing tools keeps its thread", async () => {
+    for (const probe of [undefined, () => away]) {
+      const t = setup({ saved: { [SPACE_A]: "thread-old" }, ...(probe === undefined ? {} : { probe }) });
+      t.server.resumable.add("thread-old");
+      t.server.mcpUp = () => false;
+      t.channel.deliver("attention", attention(SPACE_A, "one"));
+      await t.bridge.whenIdle();
+      expect(t.server.calls("thread/start")).toEqual([]);
+      expect(t.saved()).toEqual({ [SPACE_A]: "thread-old" });
+      expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: FAILED_TURN_REPLY }]);
+      if (probe !== undefined) continue;
+      t.server.mcpUp = () => true;
+      t.channel.deliver("attention", attention(SPACE_A, "two"));
+      await t.bridge.whenIdle();
+      expect(t.server.calls("thread/start")).toEqual([]);
+      expect(t.server.calls("turn/start").map((c) => c.params.threadId)).toEqual(["thread-old"]);
+    }
+  });
+
+  test("a refused token fails the turn without waiting the two minutes out", async () => {
+    const t = setup({ probe: () => ({ state: "refused" }) });
+    t.channel.deliver("attention", attention(SPACE_A, "hello"));
+    await t.bridge.whenIdle();
+    expect(t.waited()).toBeLessThan(45_000);
+    expect(t.server.calls("thread/start")).toEqual([]);
+    expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: FAILED_TURN_REPLY }]);
   });
 });

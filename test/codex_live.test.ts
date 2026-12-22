@@ -32,6 +32,8 @@ import type { Payload } from "../src/codex/phoenix.ts";
 import { listenBridgeSocket } from "../src/codex/reply_mcp.ts";
 import { appServerArgv, CHANNEL_MCP, codexEnv } from "../src/commands/codex.ts";
 import { envValue } from "../src/env_names.ts";
+import { liveClock, type WaitDeps } from "../src/tools_ready.ts";
+import { stubToolsMcp } from "./fixtures/stub_tools_mcp.ts";
 
 const CODEX = Bun.which("codex");
 // Real path: on macOS tmpdir() is under /var, a symlink to /private/var, and
@@ -39,6 +41,10 @@ const CODEX = Bun.which("codex");
 const ROOT = realpathSync(mkdtempSync(join(tmpdir(), "suite-codex-live-")));
 const HOME = join(ROOT, "codex-home");
 const SPACE = "019f0000-0000-7000-8000-0000000000aa";
+/** The Burrow tools server is `required`, so Codex opens no thread unless something answers there. */
+const burrow = stubToolsMcp();
+afterAll(() => burrow.down());
+const TOOLS: Omit<WaitDeps, "log"> = { ...liveClock, probe: async () => ({ state: "ready", tools: 1 }) };
 // Each case waits for its app-server to exit, so nothing is still writing
 // under ROOT; the bound covers a slow disk removing two Codex homes.
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }), 30_000);
@@ -56,9 +62,7 @@ describe.if(CODEX !== null)("real codex app-server, no login", () => {
       const socketPath = join(ROOT, "b.sock");
       const argv = appServerArgv({
         codexBin: CODEX as string,
-        // Nothing listens here: the tools server fails fast, which is fine —
-        // this test is about the channel server and the protocol.
-        suiteUrl: "http://127.0.0.1:9",
+        suiteUrl: burrow.url,
         headerNames: [],
         self: [process.execPath, resolve(import.meta.dir, "../src/cli.ts")],
         socketPath,
@@ -96,6 +100,7 @@ describe.if(CODEX !== null)("real codex app-server, no login", () => {
           approvals: "accept",
           sandbox: "danger-full-access",
           log: (l) => logs.push(l),
+          tools: TOOLS,
           loadThreads: () => ({}),
           saveThreads: () => {},
         });
@@ -161,7 +166,7 @@ describe.if(CODEX !== null)("real codex app-server, no login", () => {
       Bun.spawnSync(["mkdir", "-p", home]);
       const argv = appServerArgv({
         codexBin: CODEX as string,
-        suiteUrl: "http://127.0.0.1:9",
+        suiteUrl: burrow.url,
         headerNames: [],
         self: [process.execPath, resolve(import.meta.dir, "../src/cli.ts")],
         socketPath: join(ROOT, "batch.sock"),
@@ -219,6 +224,7 @@ describe.if(CODEX !== null)("real codex app-server, no login", () => {
           approvals: "accept",
           sandbox: "danger-full-access",
           log: (l) => logs.push(l),
+          tools: TOOLS,
           loadThreads: () => ({}),
           saveThreads: () => {},
         });
@@ -260,5 +266,67 @@ describe.if(CODEX !== null)("real codex app-server, no login", () => {
       }
     },
     120_000,
+  );
+
+  test(
+    "Burrow gone when Codex asks: no thread is opened, the same call works once it is back, and a saved thread is resumed, not replaced",
+    async () => {
+      const home = join(ROOT, "codex-home-tools");
+      Bun.spawnSync(["mkdir", "-p", home]);
+      const socketPath = join(ROOT, "tools.sock");
+      let threads: Record<string, string> = {};
+      const LOST = "Codex could not load the Burrow tools; trying again";
+
+      /** One Codex process and bridge, started with Burrow gone; Burrow is back after Codex refused the thread. */
+      const run = async (): Promise<{ logs: string[]; methods: string[] }> => {
+        const argv = appServerArgv({ codexBin: CODEX as string, suiteUrl: burrow.url, headerNames: [], self: [process.execPath, resolve(import.meta.dir, "../src/cli.ts")], socketPath });
+        const proc = Bun.spawn(argv, { cwd: ROOT, env: codexEnv(process.env, home), stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+        const inner = processTransport(proc);
+        const methods: string[] = [];
+        const handlers = new Map<string, (p: Payload) => void>();
+        const channel = { on: (e: string, fn: (p: Payload) => void) => void handlers.set(e, fn), push: async () => ({ status: "ok", response: {} }) };
+        let bridge: CodexBridge | null = null;
+        const client = new AppServerClient(
+          { ...inner, write: (l) => (methods.push((JSON.parse(l) as { method?: string }).method ?? ""), inner.write(l)) },
+          { onNotification: (m, p) => bridge?.onNotification(m, p), onRequest: (m, p) => (bridge as CodexBridge).answerServerRequest(m, p) },
+        );
+        try {
+          await client.request("initialize", { clientInfo: { name: "suite_codex_test", title: null, version: "0" }, capabilities: { experimentalApi: false, requestAttestation: false } });
+          client.notify("initialized");
+          const logs: string[] = [];
+          bridge = new CodexBridge(channel, client, {
+            cwd: ROOT,
+            approvals: "accept",
+            sandbox: "danger-full-access",
+            log: (l) => {
+              logs.push(l);
+              if (l.includes(LOST)) burrow.up();
+            },
+            tools: TOOLS,
+            loadThreads: () => threads,
+            saveThreads: (t) => void (threads = t),
+          });
+          burrow.down();
+          handlers.get("attention")?.({ signal: { reason: "mention", space_id: SPACE, message_id: "t1" }, message: { content: "ping", author: "Tester" } });
+          expect(await Promise.race([bridge.whenIdle().then(() => true), Bun.sleep(60_000).then(() => false)])).toBe(true);
+          return { logs, methods: methods.filter((m) => /^(thread|turn)\/(start|resume)$/.test(m)) };
+        } finally {
+          burrow.up();
+          client.close();
+          await Promise.race([proc.exited, Bun.sleep(10_000)]);
+        }
+      };
+
+      const first = await run();
+      expect(first.logs.filter((l) => l.includes(LOST))).toHaveLength(1);
+      expect(first.methods).toEqual(["thread/start", "thread/start", "turn/start"]);
+      const saved = threads[SPACE];
+      expect(saved).toBeDefined();
+      const second = await run();
+      expect(second.logs.filter((l) => l.includes(LOST))).toHaveLength(1);
+      expect(second.methods).toEqual(["thread/resume", "thread/resume", "turn/start"]);
+      expect(threads).toEqual({ [SPACE]: saved as string });
+    },
+    150_000,
   );
 });

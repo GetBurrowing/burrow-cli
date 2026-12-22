@@ -288,6 +288,8 @@ describe("suite codex options and argv", () => {
       `mcp_servers.burrow.bearer_token_env_var="${MCP_TOKEN_ENV}"`,
       'mcp_servers.burrow.env_http_headers={"X-Proxy-Id"="CODEX_SUITE_MCP_HEADER_0"}',
       'mcp_servers.burrow.default_tools_approval_mode="approve"',
+      // The tools server only: a thread may open while the reply server is still starting.
+      "mcp_servers.burrow.required=true",
       'mcp_servers.burrow-channel.command="/usr/bin/bun"',
       'mcp_servers.burrow-channel.args=["/opt/suite/src/cli.ts","codex","--reply-mcp"]',
       'mcp_servers.burrow-channel.env={BURROW_CODEX_BRIDGE_SOCKET="/run/user/1000/suite-codex-ab.sock",SUITE_CODEX_BRIDGE_SOCKET="/run/user/1000/suite-codex-ab.sock"}',

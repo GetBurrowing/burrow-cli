@@ -250,6 +250,7 @@ again from the same place and you are back in the same session.
 | `burrow status` | Shows every agent folder with its runtime and install (and a legacy machine connection, if any), the state and age of each session, and each stamped agent's kind, root, state and last verdict |
 | `burrow status --json [--dir PATH]` | One JSON document on stdout for every agent on the machine. See [the status contract](#status-contract-status---json) |
 | `burrow pane-status --session NAME [--answer]` | One JSON document on stdout, also written to `<state>/burrow/sessions/NAME.status.json` (0600): `state` is `ready`, `dialog`, `needs_login` (with `login.step` and, on the sign-in screen, the `login.url` Claude Code printed), `unknown_dialog`, `starting`, `stuck` or `gone`. `--answer` first answers one known launch dialog or the first-run theme picker. **Login screens are reported, never answered**: logging in is Anthropic's flow, done by the person. For supervisors with no terminal, such as Burrow's agent host |
+| `burrow tools-ready [--wait]` | For supervisors: does Burrow list the tools of the agent folder it is run in? One JSON line on stdout. `{"state":"ready","tools":N}` exits 0, `{"state":"refused"}` (the token) 3, `{"state":"unreachable"}` 4; no connection is 1, usage 2. `listed_at` in a `ready` line is Burrow's own value for when an engine last listed the tools: `null` when none has, **absent** when this Burrow is too old to say. `--wait` asks until Burrow answers, with no limit, and ends otherwise only when the token was refused three times over 30 s; it says on stderr that it waits, after 2 minutes, and then every 10. SIGTERM ends it at once |
 | `burrow --version`, `burrow --help` | Version, and the verb list |
 
 ### What `burrow doctor` checks that nothing else does
@@ -633,6 +634,10 @@ burrow codex                    connection, Codex login, then tmux session burro
   space's next turn, in the order they arrived with the newest last. A backlog
   past 50 messages or 200000 characters loses its oldest, and the space is told
   which ones, from whom, so they can be resent.
+- **No conversation without its tools.** Codex loads the `burrow` tools once,
+  when a thread is opened or resumed. While Burrow's tools cannot be reached the
+  bridge opens none: the message waits for up to 2 minutes, then fails like any
+  other turn, and the next one tries again. The conversation itself is kept.
 - **Replies are the agent's.** Codex's final message is not posted. The agent
   calls `burrow_reply`, exactly as a Claude agent does. A turn that **fails**,
   or never starts, posts one fixed line ("Something went wrong and I couldn't
@@ -694,6 +699,11 @@ burrow pi --no-session --base-url URL --model ID [--api WIRE] [--sandbox-exec PA
   never posts the provider's error text.
 - **One reply per turn.** The bridge posts the final text itself; there is no
   reply tool, and the MCP forwarder hides and refuses posting tools.
+- **Tools before turns.** The bridge joins Burrow only when the engine has
+  listed its Burrow tools. An engine that has none 20 s after its start is
+  replaced once, when Burrow answers again. If the second gets none either, the
+  agent joins and answers without them, and
+  `<state>/burrow/sessions/suite-agent.tools.json` says `missing`.
 - **Secrets.** The engine's argv, env and generated `models.json` / `mcp.json`
   carry neither the token nor the key; the bridge refuses to start one that
   does. Engine output is redacted before it is logged.
@@ -1140,7 +1150,8 @@ library and plugin checkouts in `<data>/suite`, its roster and session logs in
 `<state>/suite`, and its config in `<config>/suite` (`<data>`, `<state>` and
 `<config>` are the XDG bases: `~/.local/share`, `~/.local/state`, `~/.config`).
 From 0.9.0 every path is under `burrow`, unconditionally. The first 0.9 run of
-a verb people type (not `--version`, `--help`, `update`, `pane-status` or any
+a verb people type (not `--version`, `--help`, `update`, `pane-status`,
+`tools-ready` or any
 `--stamp-only`) moves what is there, writing only to stderr, and then never
 scans the old directories again:
 

@@ -26,6 +26,11 @@
  *     line by line, and only that reaches the log and the status file.
  *  5. ENDPOINT DOWN IS A STATE, NOT A CRASH. The status file says
  *     `endpoint_unreachable`, each turn gets one honest line, nothing exits.
+ *  6. TOOLS BEFORE TURNS. pi loads its MCP tools once, at its start. The runtime
+ *     socket is joined only when the engine has listed them, so no turn can run
+ *     without. An engine that does not get them is replaced ONCE, when Burrow
+ *     answers again (../tools_ready.ts); if the second gets none either, the
+ *     agent joins anyway, so that it answers, and the tools state file says so.
  *
  * The endpoint comes from `--base-url` / `--model`, or from
  * `OPENAI_COMPATIBLE_BASE_URL` / `OPENAI_COMPATIBLE_MODEL`; the key ONLY from
@@ -41,13 +46,10 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type { SuiteConfig } from "../config.ts";
-import { agentConfig, readAgentConnection } from "../agent_connections.ts";
-import { createStore, TOKEN_KEY, assertNoSecretsInArgv } from "../secrets.ts";
-import { hasConnection } from "../connection.ts";
+import { createStore, assertNoSecretsInArgv } from "../secrets.ts";
 import { nameDigest } from "../tmux.ts";
 import { channelWsUrl, toolsHttpUrl } from "./init.ts";
-import { loadCredentials, selfArgv, type DeepseekDeps } from "./deepseek.ts";
+import { selfArgv } from "./deepseek.ts";
 import { CLI_NAME, VERSION } from "../version.ts";
 import { processTransport } from "../codex/app_server.ts";
 import { PhoenixChannel, socketUrl, type SocketLike } from "../codex/phoenix.ts";
@@ -70,6 +72,18 @@ import { HARNESS, JOIN_FEATURES, PiBridge, type StatusRecord } from "../pi/bridg
 import { startMcpProxy, startModelProxy, type FetchLike, type Served } from "../pi/proxy.ts";
 import { makeRedactor, type Redactor } from "../pi/redact.ts";
 import { PiRpcClient } from "../pi/rpc.ts";
+import {
+  agentAccess,
+  clearToolsState,
+  liveClock,
+  probeTools,
+  toolsRequest,
+  waitForTools,
+  writeToolsState,
+  type AgentAccess,
+  type Clock,
+  type ToolsState,
+} from "../tools_ready.ts";
 import { DEFAULT_MCP_PORT, DEFAULT_MODEL_PORT, MCP_SOCKET, MODEL_SOCKET, startShim } from "../pi/shim.ts";
 
 export const PI_BIN = "pi";
@@ -81,6 +95,14 @@ export const PROVIDER = HARNESS;
 /** pi's own built-ins this agent gets (core's Harness.OpenaiCompatible default) plus the install's MCP tools. */
 export const DEFAULT_TOOLS = "read,bash,edit,write,mcp__burrow__*";
 export const DEFAULT_ENDPOINT_TIMEOUT_MS = 120_000;
+/**
+ * How long a new engine gets to load its Burrow tools. pi 1.7.0 asks within
+ * half a second of its start, on both wires, tries three times in 1.5 s and
+ * then never again (measured); the rest is room for a slow machine.
+ */
+export const TOOLS_GRACE_MS = 20_000;
+/** How long an engine gets to end before it is killed. */
+const ENGINE_END_MS = 5_000;
 export const STATE_DIR = ".burrow-pi";
 export const STATUS_FILE = "status.json";
 /** Relative to the agent root (the engine's cwd), so it resolves inside the sandbox too. */
@@ -315,7 +337,7 @@ export interface EngineProcess {
   stdout: ReadableStream<Uint8Array>;
   stderr: ReadableStream<Uint8Array>;
   exited: Promise<number>;
-  kill(): void;
+  kill(signal?: NodeJS.Signals): void;
 }
 
 export interface PiDeps {
@@ -330,6 +352,9 @@ export interface PiDeps {
   socket(url: string): SocketLike;
   /** Upstream fetch for the two forwarders. Injected so tests reach stub servers. */
   fetch?: FetchLike;
+  /** Instead of {@link TOOLS_GRACE_MS} and the real clock, for tests. */
+  toolsGraceMs?: number;
+  clock?: Clock;
   /** Called with the running bridge, for tests. */
   onBridge?(bridge: PiBridge, channel: PhoenixChannel): void;
 }
@@ -400,23 +425,14 @@ export async function runPi(args: string[], deps: PiDeps): Promise<number> {
 
   // THIS AGENT FOLDER's connection, never an inherited URL (rule 2).
   const root = opts.root ?? deps.cwd();
-  const found = readAgentConnection(deps.env, root).connection;
-  const config: SuiteConfig | null = found === null ? null : agentConfig(deps.env, found.record);
-  if (!hasConnection(config)) {
+  const access = await agentAccess(deps.env, root);
+  if (access === "no_connection") {
     deps.stderr.write(`${CLI_NAME} pi: ${root} is not connected to Burrow yet; run \`${CLI_NAME} init --dir ${root}\`.\n`);
     return 1;
   }
-  const store = createStore();
-  for (const [k, v] of Object.entries(await loadCredentials(config, {} as DeepseekDeps, found?.record.dir ?? root, deps.env))) store.set(k, v);
-  const token = store.get(TOKEN_KEY);
-  if (token === undefined) {
+  if (access === "no_token") {
     deps.stderr.write(`${CLI_NAME} pi: no runtime token found. Run \`${CLI_NAME} init\` to capture one.\n`);
     return 1;
-  }
-  const headers: Record<string, string> = {};
-  for (const name of config.headerNames) {
-    const v = store.get(name);
-    if (v !== undefined) headers[name] = v;
   }
   const piBin = opts.piBin ?? deps.which(PI_BIN);
   if (piBin === null) {
@@ -424,15 +440,12 @@ export async function runPi(args: string[], deps: PiDeps): Promise<number> {
     return MISSING_PI_EXIT;
   }
   const key = deps.env[KEY_ENV] !== undefined && deps.env[KEY_ENV] !== "" ? deps.env[KEY_ENV] : undefined;
-  return await runPiBridge({ opts: { ...opts, baseUrl: opts.baseUrl, model: opts.model }, root, config, token, headers, key, piBin, deps });
+  return await runPiBridge({ opts: { ...opts, baseUrl: opts.baseUrl, model: opts.model }, root, ...access, key, piBin, deps });
 }
 
-export interface PiBridgeInput {
+export interface PiBridgeInput extends AgentAccess {
   opts: PiOptions & { baseUrl: string; model: string };
   root: string;
-  config: SuiteConfig;
-  token: string;
-  headers: Record<string, string>;
   key: string | undefined;
   piBin: string;
   deps: PiDeps;
@@ -488,6 +501,7 @@ export async function runPiBridge(input: PiBridgeInput): Promise<number> {
   const socketDir = opts.socketDir ?? defaultSocketDir(root, deps.env);
   mkdirSync(socketDir, { recursive: true, mode: 0o700 });
   let bridge: PiBridge | null = null;
+  let onListed = (): void => {};
   const served: Served[] = [
     startModelProxy({
       socketPath: join(socketDir, MODEL_SOCKET),
@@ -508,6 +522,7 @@ export async function runPiBridge(input: PiBridgeInput): Promise<number> {
       token: input.token,
       headers: input.headers,
       log,
+      onListing: () => onListed,
       ...(deps.fetch !== undefined ? { fetch: deps.fetch } : {}),
     }),
   ];
@@ -534,14 +549,62 @@ export async function runPiBridge(input: PiBridgeInput): Promise<number> {
   assertEngineHoldsNoSecret(run, [models, mcp], secrets);
   if (opts.sandboxExec === undefined) log("no --sandbox-exec: the engine runs unconfined (development only)");
 
-  const proc = deps.spawn(run);
-  void pumpLines(proc.stderr, redact, (l) => log(`engine: ${l}`));
-  const exited = new Promise<string>((resolveExit) => {
-    const engine = new PiRpcClient(processTransport(proc), {
-      log,
-      onClose: (reason) => resolveExit(reason),
-      ...(opts.api === GOOGLE_API ? { maxCutOffToolCalls: MAX_CUT_OFF_TOOL_CALLS } : {}),
+  /** One engine: its RPC client, its first tool list, its end. */
+  const startEngine = () => {
+    const proc = deps.spawn(run);
+    void pumpLines(proc.stderr, redact, (l) => log(`engine: ${l}`));
+    const listed = new Promise<"listed">((r) => (onListed = () => r("listed")));
+    let client!: PiRpcClient;
+    const exited = new Promise<string>((resolveExit) => {
+      client = new PiRpcClient(processTransport(proc), {
+        log,
+        onClose: resolveExit,
+        ...(opts.api === GOOGLE_API ? { maxCutOffToolCalls: MAX_CUT_OFF_TOOL_CALLS } : {}),
+      });
     });
+    return { proc, client, listed, exited };
+  };
+  type Engine = ReturnType<typeof startEngine>;
+  /** Whether the engine listed its tools in time, never did, or ended. */
+  const settle = async (engine: Engine): Promise<"listed" | "silent" | "exited"> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<"silent">((r) => (timer = setTimeout(() => r("silent"), deps.toolsGraceMs ?? TOOLS_GRACE_MS)));
+    const first = await Promise.race([engine.listed, late, engine.exited.then(() => "exited" as const)]);
+    clearTimeout(timer);
+    return first;
+  };
+  const toolsState = (state: ToolsState | null) => {
+    try {
+      if (state === null) clearToolsState(deps.env);
+      else writeToolsState(deps.env, state);
+    } catch {
+      log("could not write the tools state file"); // never a reason to stop an agent
+    }
+  };
+
+  // Rule 6: no turn before the engine has its tools.
+  let engine = startEngine();
+  let outcome = await settle(engine);
+  if (outcome === "silent") {
+    log("the engine did not load its Burrow tools; ending it, and starting it once more when Burrow answers");
+    toolsState("waiting");
+    await endEngine(engine.proc);
+    const request = toolsRequest(input);
+    const answer = await waitForTools({ ...(deps.clock ?? liveClock), probe: () => probeTools(request, deps.fetch), log });
+    if (answer.state !== "ready") {
+      toolsState("refused");
+      for (const s of served) s.stop();
+      return 1;
+    }
+    engine = startEngine();
+    outcome = await settle(engine);
+    if (outcome === "silent") {
+      log("the engine did not load its Burrow tools the second time either; it answers without them");
+      toolsState("missing");
+    } else if (outcome === "exited") toolsState(null);
+  }
+  if (outcome !== "exited") {
+    void engine.listed.then(() => toolsState(null));
     const channel = new PhoenixChannel({
       url: socketUrl(channelWsUrl(config.suiteUrl), { runtime_id: config.runtimeId, token: input.token }),
       topic: `runtime:${config.runtimeId}`,
@@ -551,7 +614,7 @@ export async function runPiBridge(input: PiBridgeInput): Promise<number> {
       socket: deps.socket,
       log,
     });
-    bridge = new PiBridge(channel, engine, {
+    bridge = new PiBridge(channel, engine.client, {
       runtimeId: config.runtimeId,
       model: opts.model,
       api: opts.api,
@@ -563,11 +626,19 @@ export async function runPiBridge(input: PiBridgeInput): Promise<number> {
     status({ state: "ok", detail: "" });
     deps.onBridge?.(bridge, channel);
     channel.connect();
-  });
-  const reason = await exited;
+  }
+  const reason = await engine.exited;
   log(`the engine exited (${reason}); stopping the bridge`);
   for (const s of served) s.stop();
   return 1;
+}
+
+/** End an engine and wait until it is gone, so the next one finds its ports free. */
+async function endEngine(proc: EngineProcess): Promise<void> {
+  proc.kill();
+  const killer = setTimeout(() => proc.kill("SIGKILL"), ENGINE_END_MS);
+  await proc.exited;
+  clearTimeout(killer);
 }
 
 /**

@@ -502,12 +502,18 @@ export interface ProbeRequest {
   headers: Record<string, string>;
 }
 
+/**
+ * Marks a `tools/list` as a question from this CLI, not an engine loading its
+ * tools, so Burrow does not record it as one. Older installs ignore it.
+ */
+export const PROBE_META = { "burrow/probe": true } as const;
+
 /** The JSON-RPC call the probe makes. `tools/list` — the thing that was empty. */
 export const TOOLS_LIST_BODY = JSON.stringify({
   jsonrpc: "2.0",
   id: 1,
   method: "tools/list",
-  params: {},
+  params: { _meta: PROBE_META },
 });
 
 /** How many tools a successful `tools/list` returned, or null. */

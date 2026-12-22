@@ -21,6 +21,9 @@
  *   mcp         tools/list, then tools/call burrow_reply and tools/call
  *               tasks_list, through the generated mcp.json URL; the final text
  *               reports what came back.
+ *
+ * Like pi it also asks for tools/list once at its start, before any prompt,
+ * and gives up for good after three tries.
  */
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -106,6 +109,20 @@ async function mcpTurn(): Promise<void> {
   out(assistant([{ type: "text", text: `tools=${names} reply=${reply.error ? "refused" : "sent"} tasks=${tasks.result?.content?.[0]?.text ?? "none"}` }]));
   out({ type: "agent_end", willRetry: false });
 }
+
+/** pi 1.7.0 at session start: asks for the tools, tries again twice, then never again. */
+async function listAtStart(): Promise<void> {
+  for (const pause of [0, 250, 1000]) {
+    await Bun.sleep(pause);
+    try {
+      const r = await fetch(mcpUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+      if (r.ok) return;
+    } catch {
+      /* again */
+    }
+  }
+}
+void listAtStart();
 
 let buf = "";
 process.stdin.on("data", async (chunk) => {

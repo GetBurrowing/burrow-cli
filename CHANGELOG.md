@@ -10,6 +10,33 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.34.0
+
+**An agent no longer starts without its Burrow tools because Burrow was away.**
+An engine reads its tools once, at its start, and one started during an outage
+ran without them until somebody restarted it. A minor: a new verb, and Codex
+behaves differently while Burrow is away.
+
+- **`burrow codex`, on every machine, people's own included:** while Burrow's
+  tools cannot be reached, a conversation is not opened or resumed. The message
+  waits for up to 2 minutes, and if Burrow is still away the space gets the
+  failed-turn line ("Something went wrong and I couldn't finish that. ...").
+  **Before, Codex went on without the Burrow tools.** The next message tries
+  again. A conversation that could not be resumed for this reason is kept, never
+  replaced by a new one. One that is already open is not affected.
+- **`burrow tools-ready [--wait]`** says as one JSON line whether Burrow lists
+  this agent folder's tools, asked with the agent's own address, token and extra
+  headers. With `--wait` it waits as long as it takes; only a token refused
+  three times over 30 s ends it. For the agent host, before it starts an engine.
+- **`burrow pi`** joins Burrow only when its engine has listed the Burrow tools.
+  An engine that has none after 20 s is replaced once, when Burrow answers
+  again; if the second gets none either, the agent joins and answers without.
+- `<state>/burrow/sessions/suite-agent.tools.json` says `waiting`, `refused` or
+  `missing` for a supervisor to show. No file means nothing is wrong.
+- Every `tools/list` this CLI asks for itself (`doctor`, `init`, `channel-run`,
+  the config editor and the new verb) carries `_meta["burrow/probe"]`, so that
+  Burrow can tell it from an engine loading its tools. Older installs ignore it.
+
 ## 0.33.0
 
 **A failed Codex turn posts one fixed line and logs the raw error locally; it

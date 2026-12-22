@@ -36,6 +36,7 @@ import {
 import { GOOGLE_API, GOOGLE_ENGINE_IDLE_TIMEOUT_MS, OPENAI_API } from "../src/pi/api.ts";
 import { UNREACHABLE_REPLY, type PiBridge } from "../src/pi/bridge.ts";
 import type { FetchLike } from "../src/pi/proxy.ts";
+import { toolsStatePath } from "../src/tools_ready.ts";
 import { canary, scanText, scanTree } from "./leak-scan.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "bpc-"));
@@ -265,6 +266,10 @@ interface Rig {
   err: string[];
   seen: { url: string; headers: Record<string, string>; body: string }[];
   modelDown: boolean;
+  /** Answers the MCP instead of the default when it returns something. */
+  mcp: (msg: { id: number; method: string; params?: unknown }) => Response | Promise<Response> | null;
+  sockets: FakeSocket[];
+  spawns: number;
   deps: PiDeps;
   bridge: () => PiBridge | null;
   proc: () => EngineProcess | null;
@@ -292,7 +297,9 @@ async function rig(script: Record<string, unknown>): Promise<Rig> {
     [KEY_ENV]: key,
     UNRELATED_SECRET: "unrelated-parent-value",
   };
-  const r: Partial<Rig> & { seen: Rig["seen"]; err: string[]; modelDown: boolean } = { root, home, env, token, key, err: [], seen: [], modelDown: false };
+  const r: Partial<Rig> & { seen: Rig["seen"]; err: string[]; modelDown: boolean; mcp: Rig["mcp"]; sockets: FakeSocket[]; spawns: number } = {
+    root, home, env, token, key, err: [], seen: [], modelDown: false, mcp: () => null, sockets: [], spawns: 0,
+  };
   const upstream: FetchLike = async (url, init) => {
     const headers: Record<string, string> = {};
     new Headers(init.headers).forEach((v, k) => (headers[k] = v));
@@ -303,7 +310,9 @@ async function rig(script: Record<string, unknown>): Promise<Rig> {
       return Response.json({ choices: [{ message: { content: "<think>inline-hidden</think>ANSWER", reasoning_content: "REASONING-FIELD" } }] });
     }
     if (url === `${SUITE_URL}/mcp`) {
-      const msg = JSON.parse(body) as { id: number; method: string };
+      const msg = JSON.parse(body) as { id: number; method: string; params?: unknown };
+      const special = await r.mcp(msg);
+      if (special !== null) return special;
       if (msg.method === "tools/list") return Response.json({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "burrow_reply" }, { name: "tasks_list" }, { name: "send_media" }] } });
       return Response.json({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "3-tasks" }] } });
     }
@@ -319,8 +328,12 @@ async function rig(script: Record<string, unknown>): Promise<Rig> {
     cwd: () => root,
     which: () => FAKE_PI,
     stderr: { write: (t) => void r.err.push(t) },
-    spawn: (s) => (proc = live.spawn(s)),
-    socket: (url) => new FakeSocket(url),
+    spawn: (s) => (r.spawns++, (proc = live.spawn(s))),
+    socket: (url) => {
+      const s = new FakeSocket(url);
+      r.sockets.push(s);
+      return s;
+    },
     fetch: upstream,
     onBridge: (b) => (bridge = b),
   };
@@ -411,7 +424,8 @@ describe("a real run: bridge, shim and a scripted engine", () => {
     await until(() => sock.pushes("reply").length === 2);
     expect(sock.pushes("reply")[1]!.content).toBe("tools=tasks_list reply=refused tasks=3-tasks");
     const mcpReqs = r.seen.filter((s) => s.url.includes("/mcp"));
-    expect(mcpReqs.map((s) => s.url)).toEqual([`${SUITE_URL}/mcp`, `${SUITE_URL}/mcp`]);
+    // The listing at the engine's start, then the turn's own listing and one call.
+    expect(mcpReqs.map((s) => s.url)).toEqual([`${SUITE_URL}/mcp`, `${SUITE_URL}/mcp`, `${SUITE_URL}/mcp`]);
     expect(mcpReqs.every((s) => s.headers.authorization === `Bearer ${r.token}`)).toBe(true);
     expect(r.seen.some((s) => s.url.includes("wrong.invalid"))).toBe(false);
 
@@ -471,5 +485,118 @@ describe("a real run: bridge, shim and a scripted engine", () => {
 
     r.proc()!.kill();
     expect(await running).toBe(1);
+  }, 30_000);
+});
+
+describe("rule 6: no turn before the engine has its Burrow tools", () => {
+  type R = Rig & { ports: number[] };
+  const GRACE = 2_500;
+  const start = async (): Promise<{ r: R; toolsState: () => string | null }> => {
+    const r = (await rig({ turn: "model" })) as R;
+    r.deps.toolsGraceMs = GRACE;
+    // The real clock, twenty times as fast.
+    r.deps.clock = { now: () => performance.now() * 20, sleep: (ms) => Bun.sleep(ms / 20), random: Math.random };
+    const file = toolsStatePath(r.env);
+    return { r, toolsState: () => (existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as { state: string }).state : null) };
+  };
+  const isProbe = (msg: { params?: unknown }) => JSON.stringify(msg.params ?? {}).includes("burrow/probe");
+  const down = () => new Response("no", { status: 503 });
+  const joined = (r: R) => r.sockets.length === 1 && r.sockets[0]!.topic !== "";
+  const end = async (r: R, running: Promise<number>) => {
+    r.proc()!.kill();
+    expect(await running).toBe(1);
+  };
+
+  test("the channel joins only after the engine listed its tools", async () => {
+    const t = await start();
+    let release = () => {};
+    const held = new Promise<void>((done) => (release = done));
+    let asked = 0;
+    t.r.mcp = async (msg) => {
+      if (msg.method === "tools/list") {
+        asked++;
+        await held;
+      }
+      return null;
+    };
+    t.r.deps.toolsGraceMs = 20_000;
+    const running = runPi(args(t.r), t.r.deps);
+    await until(() => asked === 1);
+    await Bun.sleep(300);
+    expect(t.r.sockets).toHaveLength(0);
+    release();
+    await until(() => joined(t.r));
+    expect(t.r.spawns).toBe(1);
+    expect(t.toolsState()).toBeNull();
+    await end(t.r, running);
+  }, 30_000);
+
+  test("core gone between check and connect: one respawn, then tools", async () => {
+    const t = await start();
+    let up = false;
+    t.r.mcp = () => (up ? null : down());
+    const running = runPi(args(t.r), t.r.deps);
+    await until(() => t.toolsState() === "waiting" && t.r.err.join("").includes("waiting for Burrow (unreadable)"));
+    await Bun.sleep(500);
+    expect(t.r.spawns).toBe(1);
+    expect(t.r.sockets).toHaveLength(0);
+    up = true;
+    await until(() => joined(t.r));
+    expect(t.r.spawns).toBe(2);
+    await until(() => t.toolsState() === null);
+    t.r.sockets[0]!.attention("hello");
+    await until(() => t.r.sockets[0]!.pushes("reply").length === 1);
+    expect(t.r.sockets[0]!.pushes("reply")[0]!.content).toBe("ANSWER");
+    expect(scanText("log", t.r.err.join(""), t.r.token)).toEqual([]);
+    await end(t.r, running);
+  }, 30_000);
+
+  test("a second engine without tools still answers", async () => {
+    const t = await start();
+    // Burrow answers whoever asks whether it is there, and never the engine.
+    t.r.mcp = (msg) => (isProbe(msg) ? null : down());
+    const running = runPi(args(t.r), t.r.deps);
+    await until(() => joined(t.r));
+    expect(t.toolsState()).toBe("missing");
+    t.r.sockets[0]!.attention("hello");
+    await until(() => t.r.sockets[0]!.pushes("reply").length === 1);
+    expect(t.r.sockets[0]!.pushes("reply")[0]!.content).toBe("ANSWER");
+    await Bun.sleep(GRACE + 500);
+    expect(t.r.spawns).toBe(2);
+    expect(t.r.sockets).toHaveLength(1);
+    await end(t.r, running);
+  }, 30_000);
+
+  test("a normal engine is not respawned when core goes away later", async () => {
+    const t = await start();
+    const running = runPi(args(t.r), t.r.deps);
+    await until(() => joined(t.r));
+    t.r.mcp = down;
+    await Bun.sleep(GRACE + 500);
+    t.r.sockets[0]!.attention("hello");
+    await until(() => t.r.sockets[0]!.pushes("reply").length === 1);
+    expect(t.r.spawns).toBe(1);
+    expect(t.toolsState()).toBeNull();
+    await end(t.r, running);
+  }, 30_000);
+
+  test("a token refused in between ends the bridge and says why", async () => {
+    const t = await start();
+    t.r.mcp = () => Response.json({ code: -32000, message: "unauthorized" }, { status: 401 });
+    expect(await runPi(args(t.r), t.r.deps)).toBe(1);
+    expect(t.r.spawns).toBe(1);
+    expect(t.r.sockets).toHaveLength(0);
+    expect(t.toolsState()).toBe("refused");
+  }, 30_000);
+
+  test("an engine that ends before it lists its tools ends the bridge, as before", async () => {
+    const t = await start();
+    t.r.mcp = down;
+    t.r.deps.toolsGraceMs = 20_000;
+    const running = runPi(args(t.r), t.r.deps);
+    await until(() => t.r.seen.length > 0);
+    await end(t.r, running);
+    expect(t.r.spawns).toBe(1);
+    expect(t.toolsState()).toBeNull();
   }, 30_000);
 });

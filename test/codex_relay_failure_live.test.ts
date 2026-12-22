@@ -28,11 +28,16 @@ import type { Payload } from "../src/codex/phoenix.ts";
 import { listenBridgeSocket } from "../src/codex/reply_mcp.ts";
 import { appServerArgv, CHANNEL_MCP, codexEnv } from "../src/commands/codex.ts";
 import { envValue } from "../src/env_names.ts";
+import { liveClock } from "../src/tools_ready.ts";
+import { stubToolsMcp } from "./fixtures/stub_tools_mcp.ts";
 
 const CODEX = envValue(process.env, "CODEX_RELAY_FAILURE_BIN") || null;
 const SPACE = "019f0000-0000-7000-8000-0000000000bb";
 const POST_EVENTS = new Set(["reply", "reply_chunk", "reply_with_media"]);
 const CASE_MS = 150_000;
+// The Burrow tools server is `required`: Codex opens no thread without it.
+const burrow = stubToolsMcp();
+afterAll(() => burrow.down());
 const ROOT = realpathSync(mkdtempSync(join(tmpdir(), "burrow-codex-relay-")));
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }), 30_000);
 
@@ -106,7 +111,7 @@ async function runCase(label: string, answer: Answer): Promise<Run> {
   const socketPath = join(dir, "b.sock");
   const argv = appServerArgv({
     codexBin: CODEX as string,
-    suiteUrl: "http://127.0.0.1:9",
+    suiteUrl: burrow.url,
     headerNames: [],
     self: [process.execPath, resolve(import.meta.dir, "../src/cli.ts")],
     socketPath,
@@ -139,6 +144,7 @@ async function runCase(label: string, answer: Answer): Promise<Run> {
       approvals: "accept",
       sandbox: "danger-full-access",
       log: (l) => logs.push(l),
+      tools: { ...liveClock, probe: async () => ({ state: "ready", tools: 1 }) },
       loadThreads: () => ({}),
       saveThreads: () => {},
     });

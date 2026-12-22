@@ -57,6 +57,7 @@ import { CodexBridge, type ApprovalPolicy, type SandboxChoice } from "../codex/b
 import { PhoenixChannel, socketUrl, type SocketLike } from "../codex/phoenix.ts";
 import { BRIDGE_SOCKET_ENVS, listenBridgeSocket, runReplyMcp } from "../codex/reply_mcp.ts";
 import type { InitializeResponse } from "../codex/protocol.ts";
+import { liveClock, probeTools, toolsRequest } from "../tools_ready.ts";
 
 export const AGENT = "codex";
 export const CODEX_INSTALL_HINT = "install it with `npm install -g @openai/codex` (or see https://github.com/openai/codex)";
@@ -231,6 +232,11 @@ export function appServerArgv(input: {
     // Our own install's tools: approved the way a Claude agent's are, rather
     // than each call stopping for a human who is not there.
     `${t}.default_tools_approval_mode="approve"`,
+    "-c",
+    // Without it a thread opens with no Burrow tools when Burrow is away, and
+    // keeps none. With it Codex refuses to open the thread, and the bridge
+    // tries again (codex/bridge.ts ensureThread).
+    `${t}.required=true`,
     "-c",
     `${c}.command=${tomlString(cmd ?? CLI_NAME)}`,
     "-c",
@@ -599,6 +605,7 @@ export async function runBridge(input: BridgeInput): Promise<number> {
         ...(input.effort !== undefined ? { effort: input.effort } : {}),
         log,
         secrets: [input.token],
+        tools: { ...liveClock, probe: () => probeTools(toolsRequest(input)) },
         loadThreads: () => loadThreads(input.root),
         saveThreads: (t) => saveThreads(input.root, t),
       });

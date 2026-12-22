@@ -18,6 +18,7 @@
  * with a JSON-RPC error without reaching the install.
  */
 import { chmodSync, existsSync, rmSync } from "node:fs";
+import { toolsListResult } from "../tools_ready.ts";
 import { GOOGLE_API, GOOGLE_DROP_HEADERS, GOOGLE_KEY_PARAM, type ModelApi } from "./api.ts";
 
 /** Tools that would post into a space beside the bridge's own reply. Never offered, never forwarded. */
@@ -162,6 +163,12 @@ export interface McpProxyOptions {
   /** The operator's extra headers (names from the config, values from the credential store). */
   headers: Record<string, string>;
   log(line: string): void;
+  /**
+   * Called when the engine asks for its tools; what it returns is called if the
+   * install's answer to THAT request was a tool list. Two steps, so an answer
+   * to an engine that was ended meanwhile is never taken for the next one's.
+   */
+  onListing?(): () => void;
   fetch?: FetchLike;
 }
 
@@ -232,6 +239,7 @@ export function startMcpProxy(o: McpProxyOptions): Served {
       }
       listing = msgs.some((m) => m?.method === "tools/list");
     }
+    const listed = listing ? o.onListing?.() : undefined;
     const inject: Record<string, string> = { ...o.headers, authorization: `Bearer ${o.token}` };
     let res: Response;
     try {
@@ -242,6 +250,8 @@ export function startMcpProxy(o: McpProxyOptions): Served {
     }
     if (!listing) return new Response(res.body, { status: res.status, headers: relayHeaders(res) });
     const text = await res.text();
-    return new Response(filterToolsListBody(text, res.headers.get("content-type") ?? ""), { status: res.status, headers: relayHeaders(res) });
+    const contentType = res.headers.get("content-type") ?? "";
+    if (res.ok && toolsListResult(text, contentType) !== null) listed?.();
+    return new Response(filterToolsListBody(text, contentType), { status: res.status, headers: relayHeaders(res) });
   });
 }

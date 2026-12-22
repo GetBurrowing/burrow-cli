@@ -28,6 +28,7 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { PROBE_META } from "../commands/doctor.ts";
 import { VERSION } from "../version.ts";
 import { REDACTED } from "./redact.ts";
 
@@ -272,7 +273,7 @@ async function probeHttp(spec: McpServerSpec, env: Record<string, string | undef
     const names: string[] = [];
     let cursor: string | null = null;
     for (let page = 0; page < 20; page++) {
-      const r = await post({ jsonrpc: "2.0", id: 2 + page, method: "tools/list", params: cursor === null ? {} : { cursor } });
+      const r = await post({ jsonrpc: "2.0", id: 2 + page, method: "tools/list", params: { ...(cursor === null ? {} : { cursor }), _meta: PROBE_META } });
       if (!r.res.ok || r.msg === null || r.msg["error"] !== undefined) return null;
       const t = toolNames(r.msg["result"]);
       names.push(...t.names);

@@ -77,6 +77,7 @@ import { wantsDetachJson as hermesDetachJson, wantsStampOnly as hermesStampOnly 
 import { wantsStampOnly as openclawStampOnly } from "./commands/openclaw.ts";
 import { livePaneStatusDeps, runPaneStatus } from "./commands/pane_status.ts";
 import { liveChannelRunDeps, runChannelRun } from "./channel_run.ts";
+import { liveToolsReadyDeps, runToolsReady } from "./commands/tools_ready.ts";
 
 export type Verb =
   | "init"
@@ -99,7 +100,8 @@ export type Verb =
   | "harness"
   | "login"
   | "consent"
-  | "channel-run";
+  | "channel-run"
+  | "tools-ready";
 
 export interface Dispatch {
   verb: Verb | null;
@@ -107,7 +109,7 @@ export interface Dispatch {
   args: string[];
 }
 
-const VERBS = new Set(["init", "claude", "deepseek", "hermes", "openclaw", "codex", "pi", "doctor", "status", "update", "watch", "restore", "pane-status", "config-access", "remote-terminal", "secret", "harness", "login", "consent", "channel-run"]);
+const VERBS = new Set(["init", "claude", "deepseek", "hermes", "openclaw", "codex", "pi", "doctor", "status", "update", "watch", "restore", "pane-status", "config-access", "remote-terminal", "secret", "harness", "login", "consent", "channel-run", "tools-ready"]);
 
 /**
  * Pure: map argv to a verb plus untouched passthrough arguments.
@@ -274,6 +276,7 @@ export function usage(): string {
     row("harness", "which harnesses are installed and logged in (--json [--root DIR] [--for-app]); install claude --yes"),
     row("login", "run claude's or codex's OWN sign-in (claude|codex [--root DIR] --json --no-browser): NDJSON events"),
     row("channel-run", "-- COMMAND...: run the Claude channel server and record its connection state (written by init)"),
+    row("tools-ready", "does Burrow list this agent folder's tools, as one JSON line; --wait: until it does (for a supervisor)"),
     row("consent", "show or record consent to Claude Code's launch warnings ([--root DIR] [--grant|--withhold] [--json])"),
     "",
     nextCommand(`${CLI_NAME} init`),
@@ -285,7 +288,7 @@ export function usage(): string {
  *
  * NOT for the invocations a machine reads: `--version` and `--help` (install.sh
  * reads the version), `update` (it replaces the library mid-run), the
- * `pane-status` name core's agent-host calls, and every `--stamp-only` (one
+ * `pane-status` and `tools-ready` names core's agent-host calls, and every `--stamp-only` (one
  * JSON document, read by agent-host). Those keep stdout byte-identical to 0.8
  * and touch nothing on disk; before the migration has run they resolve the old
  * paths (migrate.ts entryPath). An unknown verb only prints an error.
@@ -295,7 +298,7 @@ export function shouldMigrate(argv: string[]): boolean {
   if (head === undefined) return false;
   if (head === "--version" || head === "-V" || head === "--help" || head === "-h") return false;
   // `channel-run` sits on Claude Code's MCP stdio stream: it touches nothing but its state file.
-  if (head === "update" || head === "pane-status" || head === "channel-run") return false;
+  if (head === "update" || head === "pane-status" || head === "channel-run" || head === "tools-ready") return false;
   const { verb, args } = parse(argv);
   if (verb === null) return false;
   if (verb === "hermes" && hermesStampOnly(args)) return false;
@@ -330,6 +333,7 @@ export async function run(
     return runInitRef(argv.slice(1), liveInitRefDeps(env, wantsWatchdog ? liveSupervisorIo() : undefined));
   }
   if (verb === "channel-run") return runChannelRun(argv.slice(1), liveChannelRunDeps(env));
+  if (verb === "tools-ready") return runToolsReady(argv.slice(1), liveToolsReadyDeps(env));
   if (verb === "secret") return runSecret(argv.slice(1));
   if (verb === "consent") return runConsent(argv.slice(1), liveConsentDeps(env));
   if (verb === "harness") return runHarness(argv.slice(1), liveHarnessDeps(env));

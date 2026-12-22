@@ -44,6 +44,14 @@
  * back as an empty COMPLETED turn and core posts its own notice, so that
  * turn posts nothing here and nobody gets two notices.
  *
+ * NO THREAD WITHOUT TOOLS. Codex reads a thread's MCP tools once, when it is
+ * opened or resumed. So the bridge first asks Burrow for them, and the server
+ * is `required`, so that Codex refuses the thread if Burrow goes away in
+ * between. Either way the SAME call is tried again for up to
+ * {@link THREAD_TOOLS_WAIT_MS}; then the turn fails with the fixed line and the
+ * next message tries again. A resume that fails for this reason never becomes a
+ * new thread: that would lose the conversation.
+ *
  * APPROVALS follow the configured policy — see {@link answerServerRequest}.
  */
 import type { AppServerClient } from "./app_server.ts";
@@ -64,6 +72,7 @@ import {
 import { CLI_NAME } from "../version.ts";
 import { canonicalToolName } from "./reply_mcp.ts";
 import { makeRedactor, type Redactor } from "../pi/redact.ts";
+import { retryDelay, waitForTools, type WaitDeps } from "../tools_ready.ts";
 
 export const NO_SPACE = "suite:no-space";
 /**
@@ -85,6 +94,22 @@ export const UNDELIVERED_NAMED = 10;
 export const HISTORY_TURNS = 20;
 /** Two copies of one dispatch closer together than this are one dispatch. */
 export const DEDUPE_MS = 2_000;
+
+/** How long one message waits for the Burrow tools before its turn fails. */
+export const THREAD_TOOLS_WAIT_MS = 2 * 60_000;
+
+/** A thread was not opened, because the Burrow tools could not be loaded. */
+export class ToolsMissingError extends Error {}
+
+/**
+ * Whether Codex refused a thread over a `required` MCP server. Codex has no
+ * code for it (-32603 for start and resume alike); the wording is codex-cli
+ * 0.162.0's. A server that is down, answers 401 or 503, or fails only
+ * `tools/list` all read this way (test/codex_live.test.ts).
+ */
+export function isRequiredServerError(error: unknown): boolean {
+  return error instanceof RpcError && error.message.includes("required MCP servers failed to initialize");
+}
 
 export type ApprovalPolicy = "accept" | "decline";
 
@@ -114,6 +139,8 @@ export interface BridgeOptions {
   /** Values redacted from logged turn errors wherever they appear (the runtime token). */
   secrets?: readonly string[];
   now?(): number;
+  /** Asks Burrow for this agent's tools before a thread is opened. */
+  tools: Omit<WaitDeps, "log">;
   /** Saved thread ids, keyed by space. */
   loadThreads(): Record<string, string>;
   saveThreads(threads: Record<string, string>): void;
@@ -429,9 +456,30 @@ export class CodexBridge {
     }
   }
 
+  /** Run `call`, which opens a thread, once the Burrow tools can be loaded; the same call again while they cannot. */
+  private async withTools<T>(space: string, end: number, call: () => Promise<T>): Promise<T> {
+    const tools = this.opts.tools;
+    const log = (line: string) => this.opts.log(`${space}: ${line}`);
+    for (let n = 0; ; n++) {
+      const answer = await waitForTools({ ...tools, log }, Math.max(0, end - tools.now()));
+      if (answer.state === "refused") throw new ToolsMissingError("Burrow refused the token, so no thread was opened");
+      if (answer.state === "ready") {
+        try {
+          return await call();
+        } catch (error) {
+          if (!isRequiredServerError(error)) throw error;
+          log("Codex could not load the Burrow tools; trying again");
+        }
+      }
+      if (tools.now() >= end) throw new ToolsMissingError("the Burrow tools could not be loaded, so no thread was opened");
+      await tools.sleep(retryDelay(n, tools.random()));
+    }
+  }
+
   private async ensureThread(space: string): Promise<string> {
     const running = this.live.get(space);
     if (running !== undefined) return running;
+    const end = this.opts.tools.now() + THREAD_TOOLS_WAIT_MS;
     // Sent on resume too, so a restart with another --model or --effort moves
     // the space's existing thread, not only threads started afterwards.
     const common = {
@@ -445,15 +493,17 @@ export class CodexBridge {
     const saved = this.threads[space];
     if (saved !== undefined) {
       try {
-        const r = await this.codex.request<ThreadResumeResponse>("thread/resume", { threadId: saved, ...common, excludeTurns: true });
+        const r = await this.withTools(space, end, () => this.codex.request<ThreadResumeResponse>("thread/resume", { threadId: saved, ...common, excludeTurns: true }));
         this.live.set(space, r.thread.id);
         this.opts.log(`${space}: resumed thread ${r.thread.id}`);
         return r.thread.id;
       } catch (error) {
-        this.opts.log(`${space}: could not resume thread ${saved} (${error instanceof Error ? error.message : String(error)}); starting a new one`);
+        // The thread is still there; only its tools were not.
+        if (error instanceof ToolsMissingError) throw error;
+        this.opts.log(this.redact(`${space}: could not resume thread ${saved} (${error instanceof Error ? error.message : String(error)}); starting a new one`));
       }
     }
-    const r = await this.codex.request<ThreadStartResponse>("thread/start", { ...common, serviceName: "suite" });
+    const r = await this.withTools(space, end, () => this.codex.request<ThreadStartResponse>("thread/start", { ...common, serviceName: "suite" }));
     this.live.set(space, r.thread.id);
     this.threads[space] = r.thread.id;
     this.opts.saveThreads({ ...this.threads });
