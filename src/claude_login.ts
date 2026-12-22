@@ -18,11 +18,13 @@
  * that URL, are all a status file may say about a login.
  *
  * Recognition follows the dialog module's first rule: a screen is known only
- * by its exact text. The screens were captured from Claude Code 2.1.295 on
- * Linux at 80 and 120 columns (fixtures under
+ * by its exact text. The screens were captured from Claude Code 2.1.295 and
+ * 2.1.354 on Linux at 80 and 120 columns (fixtures under
  * test/fixtures/claude-code-2.1.295-login/, with the URL's `state` and
- * `code_challenge` values overwritten). When Claude Code rewords one, it stops
- * being recognised and reads `unknown`, never a guess.
+ * `code_challenge` values overwritten, and claude-code-2.1.354-login/, with
+ * the URL's whole query overwritten). When Claude Code rewords one, it stops
+ * being recognised and reads `unknown`, never a guess. A new wording is added
+ * beside the old one: machines run many Claude Code versions.
  */
 import { chmodSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -38,20 +40,36 @@ export interface LoginScreen {
   url?: string;
 }
 
-/** The login-method chooser, word for word (the cursor may be on any option). */
+/** The login-method chooser, word for word (the cursor may be on any option). Each option: up to 2.1.295, then 2.1.354. */
 export const LOGIN_METHOD_INTRO =
   "Claude Code can be used with your Claude subscription or billed based on API usage through your Console account.";
 export const LOGIN_METHOD_HEADING = "Select login method:";
-export const LOGIN_METHOD_OPTIONS = [
-  "1. Claude account with subscription · Pro, Max, Team, or Enterprise",
-  "2. Anthropic Console account · API usage billing",
-  "3. 3rd-party platform · Amazon Bedrock, Microsoft Foundry, Google Vertex AI",
-] as const;
+export const LOGIN_METHOD_OPTIONS: readonly (readonly string[])[] = [
+  [
+    "1. Claude account with subscription · Pro, Max, Team, or Enterprise",
+    "1. Claude account with subscription · Individual, Team, or Enterprise",
+  ],
+  ["2. Anthropic Console account · API usage billing"],
+  [
+    "3. 3rd-party platform · Amazon Bedrock, Microsoft Foundry, Google Vertex AI",
+    "3. 3rd-party platform · Bedrock, Microsoft Foundry, Google Vertex AI",
+  ],
+];
 
-/** The sign-in screen: this line, then the URL, then the paste prompt. */
-export const LOGIN_URL_LEAD = "Browser didn't open? Use the url below to sign in (c to copy)";
-export const LOGIN_URL_PREFIX = "https://claude.com/cai/oauth/authorize?";
-export const LOGIN_PASTE_PROMPT = "Paste code here if prompted >";
+/** The sign-in screen: this line, then the URL, then the paste prompt. Each: up to 2.1.295, then 2.1.354. */
+export const LOGIN_URL_LEADS: readonly string[] = [
+  "Browser didn't open? Use the url below to sign in (c to copy)",
+  "Browser didn't open? Use the URL below to sign in (c to copy)",
+];
+export const LOGIN_URL_PREFIXES: readonly string[] = [
+  "https://claude.com/cai/oauth/authorize?",
+  "https://claude.ai/oauth/authorize?",
+];
+/** The paste prompt's lines: one up to 2.1.295, two in 2.1.354. */
+export const LOGIN_PASTE_PROMPTS: readonly (readonly string[])[] = [
+  ["Paste code here if prompted >"],
+  ["Paste code here if prompted", ">"],
+];
 
 /** The API-key confirmation Claude Code shows when ANTHROPIC_API_KEY is set. */
 export const API_KEY_HEADING = "Detected a custom API key in your environment";
@@ -82,15 +100,17 @@ function loginMethod(lines: string[]): LoginScreen | null {
       cursors++;
       text = text.slice(CURSOR.length).trim();
     }
-    if (text !== LOGIN_METHOD_OPTIONS[i]) return null;
+    if (!LOGIN_METHOD_OPTIONS[i]!.includes(text)) return null;
   }
   return cursors === 1 ? { step: "login_method" } : null;
 }
 
 function loginUrl(lines: string[]): LoginScreen | null {
-  const lead = lines.findIndex((l) => l.trim() === LOGIN_URL_LEAD);
+  const lead = lines.findIndex((l) => LOGIN_URL_LEADS.includes(l.trim()));
   if (lead === -1) return null;
-  const prompt = lines.findIndex((l, i) => i > lead && l.trim() === LOGIN_PASTE_PROMPT);
+  const prompt = lines.findIndex(
+    (_, i) => i > lead && LOGIN_PASTE_PROMPTS.some((p) => p.every((want, k) => lines[i + k]?.trim() === want)),
+  );
   if (prompt === -1) return null;
   // The URL is hard-wrapped by Claude Code itself at the pane width, so it is
   // re-joined from every line between the lead and the prompt. A URL has no
@@ -98,7 +118,7 @@ function loginUrl(lines: string[]): LoginScreen | null {
   const segments = lines.slice(lead + 1, prompt).map((l) => l.trim());
   if (segments.length === 0 || segments.some((s) => /\s/.test(s))) return null;
   const url = segments.join("");
-  if (!url.startsWith(LOGIN_URL_PREFIX)) return null;
+  if (!LOGIN_URL_PREFIXES.some((p) => url.startsWith(p))) return null;
   return { step: "login_url", url };
 }
 
@@ -178,8 +198,9 @@ export function authError(pane: string): AuthError | null {
  * The input box's status line when Claude has no credential at all (measured
  * on 2.1.295 in Burrow's agent host, `hasCompletedOnboarding` seeded, no key:
  * the onboarding's login-method step is skipped, so this is where it shows).
+ * 2.1.354 lower-cased the "run"; both are exact.
  */
-export const NOT_LOGGED_IN_MARK = "Not logged in · Run /login";
+export const NOT_LOGGED_IN_MARKS: readonly string[] = ["Not logged in · Run /login", "Not logged in · run /login"];
 
 /**
  * The startup notice 2.1.295 shows when the credential it was given is
@@ -189,6 +210,7 @@ export const NOT_LOGGED_IN_MARK = "Not logged in · Run /login";
  * DROPS every inbound message, so no turn ever runs and the per-turn error
  * below never appears. This notice is the only sign. It belongs to the running
  * process, not the transcript, so `--continue` does not re-render it.
+ * 2.1.354 draws the same line (measured with a fake key at 80 and 120 columns).
  */
 export const AUTH_REJECTED_NOTICE = "⚠ Remote managed settings failed to load (authentication rejected (401))";
 
@@ -206,7 +228,7 @@ export function notLoggedIn(pane: string): boolean {
   const lines = pane.split("\n").map((l) => l.trimEnd());
   const box = inputBox(lines);
   if (box === null) return false;
-  return lines.slice(box.bottom + 1).some((l) => l.trim().endsWith(NOT_LOGGED_IN_MARK));
+  return lines.slice(box.bottom + 1).some((l) => NOT_LOGGED_IN_MARKS.some((m) => l.trim().endsWith(m)));
 }
 
 /** True when this process's startup notice says its credential was rejected. Pure. */
