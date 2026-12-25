@@ -44,6 +44,21 @@
  * back as an empty COMPLETED turn and core posts its own notice, so that
  * turn posts nothing here and nobody gets two notices.
  *
+ * AN ANSWER CUT AT THE OUTPUT LIMIT ENDS ITS TURN. Codex 0.162.0 takes it for a
+ * broken stream and sends the same request again, six in all: each one costs the
+ * same, and a tool call that was finished before the cut RUNS each time. No
+ * setting stops that for Codex's own provider. So at the first notice that it is
+ * about to try again for that reason ({@link cutAtOutputLimit}), the turn is
+ * interrupted and {@link CUT_OFF_REPLY} is posted. Codex has let the answer's
+ * tools finish by then. Any other reason keeps Codex's tries and its line. Tool
+ * calls are never compared, so an intended repeat runs as often as it is asked.
+ *
+ * ONE LINE, AND WHOSE. That post is the agent's own: this bridge can't post a
+ * system line, and core knows nothing of a call that didn't go through its relay.
+ * An agent on credits doesn't get here. Core's relay ends its cut answer as a
+ * completed turn and posts "<Name> ran out of room ..." itself; for a completed
+ * turn nothing is posted here.
+ *
  * APPROVALS follow the configured policy — see {@link answerServerRequest}.
  */
 import type { AppServerClient } from "./app_server.ts";
@@ -72,6 +87,8 @@ export const NO_SPACE = "suite:no-space";
  * text is ever added to it; the raw error goes to the operator log.
  */
 export const FAILED_TURN_REPLY = "Something went wrong and I couldn't finish that. Please try again in a few minutes.";
+/** The same for an answer that was cut at the output limit, where waiting doesn't help. Core's words, in the first person. */
+export const CUT_OFF_REPLY = "I ran out of room before finishing an answer. Try asking for one part at a time.";
 /**
  * The memory backstop on one space's backlog: past either bound the OLDEST
  * waiting dispatch is removed, recorded, and named in a notice in the space
@@ -304,6 +321,17 @@ export function renderUndeliveredNotice(lost: Undelivered[]): string {
 }
 
 /**
+ * Is this turn error Codex's "Incomplete response returned, reason: max_output_tokens"?
+ * While Codex still retries, the message says "Reconnecting... 1/5" and the
+ * reason is in the details.
+ */
+export function cutAtOutputLimit(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  const { message, additionalDetails } = error as Record<string, unknown>;
+  return [message, additionalDetails].some((text) => typeof text === "string" && /\bIncomplete response returned, reason: max_output_tokens\b/.test(text));
+}
+
+/**
  * A turn error as one log line: the message plus whatever else Codex attached
  * (`codexErrorInfo`, `additionalDetails`), unredacted — the caller redacts.
  */
@@ -334,6 +362,8 @@ export class CodexBridge {
   /** Per space: what the backstop removed since the backlog was last handed to Codex. */
   private readonly undelivered = new Map<string, Undelivered[]>();
   private readonly turnWaiters = new Map<string, (n: TurnCompletedNotification) => void>();
+  /** Turns this bridge interrupted because an answer was cut at the output limit. */
+  private readonly cutTurns = new Set<string>();
   /**
    * `<thread>|<server>` of each MCP server that has finished starting, one way or
    * the other. The thread is "" in a report that names none: it counts for all.
@@ -549,21 +579,24 @@ export class CodexBridge {
     const finished = await done;
     const turn = finished.turn;
     this.opts.log(`${space}: turn ${turn.id} ${turn.status}`);
+    const stopped = this.cutTurns.delete(turn.id) && turn.status === "interrupted";
     if (turn.status === "failed") {
       this.opts.log(this.redact(`${space}: turn ${turn.id} failed: ${rawTurnError(turn.error)}`));
-      if (realSpace) await this.postFailedTurn(space);
+      if (realSpace) await this.postFailedTurn(space, cutAtOutputLimit(turn.error) ? CUT_OFF_REPLY : FAILED_TURN_REPLY);
+    } else if (stopped && realSpace) {
+      await this.postFailedTurn(space, CUT_OFF_REPLY);
     }
     if (realSpace) void this.channel.push("typing", { space_id: space, typing: false });
   }
 
   /**
-   * Post {@link FAILED_TURN_REPLY}. Never throws: a rejected push is logged
+   * Post {@link FAILED_TURN_REPLY} or {@link CUT_OFF_REPLY}. Never throws: a rejected push is logged
    * here, so it cannot escape into dispatchBatch's catch and be reported a
    * second time as a turn that never started.
    */
-  private async postFailedTurn(space: string): Promise<void> {
+  private async postFailedTurn(space: string, content: string = FAILED_TURN_REPLY): Promise<void> {
     await this.channel
-      .push("reply", { space_id: space, content: FAILED_TURN_REPLY })
+      .push("reply", { space_id: space, content })
       .catch((e: unknown) => this.opts.log(`${space}: could not post the failed-turn notice: ${e instanceof Error ? e.message : String(e)}`));
   }
 
@@ -586,9 +619,22 @@ export class CodexBridge {
       this.settled.add(`${thread}|${n.name}`);
       for (const check of [...this.settledWaiters]) check();
     } else if (method === "error") {
-      const p = params as { error?: { message?: string }; willRetry?: boolean };
+      const p = params as { error?: { message?: string }; willRetry?: boolean; threadId?: string; turnId?: string };
       this.opts.log(this.redact(`codex error: ${p.error?.message ?? "unknown"}${p.willRetry ? " (retrying)" : ""}`));
+      if (p.willRetry === true && p.threadId !== undefined && p.turnId !== undefined && cutAtOutputLimit(p.error)) this.stopTurn(p.threadId, p.turnId);
     }
+  }
+
+  /** End a turn whose answer was cut, before Codex asks for the same again. When that fails, Codex's own tries run out. */
+  private stopTurn(threadId: string, turnId: string): void {
+    // Only a turn of this bridge, and once: a sub-agent's thread has no waiter.
+    if (!this.turnWaiters.has(threadId) || this.cutTurns.has(turnId)) return;
+    this.cutTurns.add(turnId);
+    this.opts.log(`turn ${turnId}: an answer was cut at the output limit; stopping the turn`);
+    this.codex.request("turn/interrupt", { threadId, turnId }).catch((e: unknown) => {
+      this.cutTurns.delete(turnId);
+      this.opts.log(this.redact(`turn ${turnId}: could not stop it: ${e instanceof Error ? e.message : String(e)}`));
+    });
   }
 
   /**

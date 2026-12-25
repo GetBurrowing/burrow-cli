@@ -13,17 +13,23 @@
  *  c. stub 402 out_of_credits        → one post, the fixed line; raw error in the log
  *  d. stub 200, empty completed      → zero posts (core posts its own notice)
  *  e. control: burrow_reply call     → exactly the agent's reply, no fixed line
+ *  f. every answer cut at the limit  → one POST, one post, the line for it; then
+ *     another message is answered
+ *  g. a whole tool call, then the cut → by its effect the tool ran once, not six times
+ *  h. a cut for another reason       → Codex's own tries, the fixed line
+ *  i. the same tool call twice, meant → it runs twice, nothing is interrupted, no post
+ *  j. the end core gives a cut answer → one POST, zero posts (core tells the person)
  *
  * Runs only when `BURROW_CODEX_RELAY_FAILURE_BIN` names a codex binary;
  * otherwise it says it was skipped. The POST count per case is printed, not
  * asserted: how often Codex retries is Codex's and the relay's business.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { AppServerClient, processTransport } from "../src/codex/app_server.ts";
-import { CodexBridge, FAILED_TURN_REPLY } from "../src/codex/bridge.ts";
+import { CodexBridge, CUT_OFF_REPLY, FAILED_TURN_REPLY } from "../src/codex/bridge.ts";
 import type { Payload } from "../src/codex/phoenix.ts";
 import { listenBridgeSocket } from "../src/codex/reply_mcp.ts";
 import { appServerArgv, CHANNEL_MCP, codexEnv } from "../src/commands/codex.ts";
@@ -77,7 +83,7 @@ interface Run {
   replyTool: { name: string; namespace?: string } | null;
 }
 
-async function runCase(label: string, answer: Answer): Promise<Run> {
+async function runCase(label: string, answer: Answer, more: string[] = []): Promise<Run> {
   const dir = join(ROOT, label);
   const home = join(dir, "codex-home");
   mkdirSync(home, { recursive: true });
@@ -147,6 +153,10 @@ async function runCase(label: string, answer: Answer): Promise<Run> {
     handlers.get("attention")?.({ signal: { reason: "mention", space_id: SPACE, message_id: `m-${label}` }, message: { content: "say hello", author: "Tester" } });
     const idle = await Promise.race([b.whenIdle().then(() => true), Bun.sleep(CASE_MS - 20_000).then(() => false)]);
     expect(idle).toBe(true);
+    for (const content of more) {
+      handlers.get("attention")?.({ signal: { reason: "mention", space_id: SPACE, message_id: `m-${label}-${content}` }, message: { content, author: "Tester" } });
+      await b.whenIdle();
+    }
   } finally {
     listener?.close();
     client.close();
@@ -262,6 +272,92 @@ describe.if(CODEX !== null)("a relay failure, through the real codex app-server"
       expect(tool).not.toBeNull();
       expect(r.posts).toEqual([{ event: "reply", payload: { space_id: SPACE, content: "hello from the stub model" } }]);
       for (const p of postText(r)) expect(p).not.toContain(FAILED_TURN_REPLY);
+    },
+    CASE_MS,
+  );
+
+  const incomplete = (n: number, items: Record<string, unknown>[], reason = "max_output_tokens"): Response =>
+    sse([
+      { type: "response.created", response: { id: `resp_${n}` } },
+      ...items.map((item, i) => ({ type: "response.output_item.done", output_index: i, item })),
+      { type: "response.incomplete", response: { id: `resp_${n}`, status: "incomplete", incomplete_details: { reason }, usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+    ]);
+  const thinking = (n: number) => ({ type: "reasoning", id: `rs_${n}`, summary: [], encrypted_content: "c3R1Yg==" });
+
+  test(
+    "f. every answer cut at the limit: one request, one line, and the next message is answered",
+    async () => {
+      const r = await runCase("cut", (body, n) => (JSON.stringify(body).includes("SECOND") ? emptyCompleted(n) : incomplete(n, [thinking(n)])), ["SECOND"]);
+      expect(r.posts).toEqual([{ event: "reply", payload: { space_id: SPACE, content: CUT_OFF_REPLY } }]);
+      expect(r.bodies.length).toBe(2);
+      expect(r.logs.some((l) => / turn \S+ interrupted$/.test(l))).toBe(true);
+      expect(r.logs.some((l) => / turn \S+ completed$/.test(l))).toBe(true);
+    },
+    CASE_MS,
+  );
+
+  test(
+    "g. a whole tool call before the cut runs once, by its effect",
+    async () => {
+      const file = join(ROOT, "effect");
+      const call = (n: number) => ({ type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: "exec_command", arguments: JSON.stringify({ cmd: `echo ran >> ${file}` }), status: "completed" });
+      const r = await runCase("whole-call", (_b, n) => incomplete(n, [thinking(n), call(n)]));
+      expect(existsSync(file)).toBe(true);
+      expect(readFileSync(file, "utf8")).toBe("ran\n");
+      expect(r.bodies.length).toBe(1);
+      expect(r.posts).toEqual([{ event: "reply", payload: { space_id: SPACE, content: CUT_OFF_REPLY } }]);
+    },
+    CASE_MS,
+  );
+
+  test(
+    "i. an intended repeat, the same call in two whole answers, runs twice and is left alone",
+    async () => {
+      const file = join(ROOT, "repeat-effect");
+      const call = (n: number) => ({ type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: "exec_command", arguments: JSON.stringify({ cmd: `echo ran >> ${file}` }), status: "completed" });
+      const r = await runCase("repeat", (_b, n) =>
+        n > 2
+          ? emptyCompleted(n)
+          : sse([
+              { type: "response.created", response: { id: `resp_${n}` } },
+              { type: "response.output_item.done", output_index: 0, item: call(n) },
+              { type: "response.completed", response: { id: `resp_${n}`, usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+            ]),
+      );
+      expect(readFileSync(file, "utf8")).toBe("ran\nran\n");
+      expect(r.bodies.length).toBe(3);
+      expect(r.posts).toEqual([]);
+      expect(r.logs.some((l) => l.includes("stopping the turn") || l.endsWith(" interrupted"))).toBe(false);
+      expect(r.logs.some((l) => / turn \S+ completed$/.test(l))).toBe(true);
+    },
+    CASE_MS,
+  );
+
+  test(
+    "j. the end that core gives a cut answer: one request, and no line from here",
+    async () => {
+      const note = { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "My last answer was cut off at the output limit, so I stopped here.", annotations: [] }] };
+      const r = await runCase("core-ending", (_b, n) =>
+        sse([
+          { type: "response.created", response: { id: `resp_${n}` } },
+          { type: "response.output_item.done", output_index: 0, item: thinking(n) },
+          { type: "response.output_item.added", output_index: 1, item: { ...note, status: "in_progress", content: [] } },
+          { type: "response.output_item.done", output_index: 1, item: note },
+          { type: "response.completed", response: { id: `resp_${n}`, status: "completed", end_turn: true, usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+        ]),
+      );
+      expect(r.bodies.length).toBe(1);
+      expect(r.posts).toEqual([]);
+    },
+    CASE_MS,
+  );
+
+  test(
+    "h. cut for another reason: Codex's own tries, and the fixed line",
+    async () => {
+      const r = await runCase("filter", (_b, n) => incomplete(n, [thinking(n)], "content_filter"));
+      expect(r.bodies.length).toBeGreaterThan(1);
+      expect(r.posts).toEqual([{ event: "reply", payload: { space_id: SPACE, content: FAILED_TURN_REPLY } }]);
     },
     CASE_MS,
   );
