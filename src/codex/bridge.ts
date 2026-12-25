@@ -334,8 +334,13 @@ export class CodexBridge {
   /** Per space: what the backstop removed since the backlog was last handed to Codex. */
   private readonly undelivered = new Map<string, Undelivered[]>();
   private readonly turnWaiters = new Map<string, (n: TurnCompletedNotification) => void>();
-  /** `<thread>|<server>` of each MCP server that has finished starting, one way or the other. */
+  /**
+   * `<thread>|<server>` of each MCP server that has finished starting, one way or
+   * the other. The thread is "" in a report that names none: it counts for all.
+   */
   private readonly settled = new Set<string>();
+  /** Whether this Codex reports its servers' start. Null until it has, or until a wait ran out without. */
+  private reportsServers: boolean | null = null;
   private readonly settledWaiters = new Set<() => void>();
   private readonly recent = new Map<string, number>();
   private readonly idle: (() => void)[] = [];
@@ -482,8 +487,8 @@ export class CodexBridge {
   /** Resolves when {@link BridgeOptions.awaitServers} have started or failed for this thread, or at the limit. */
   private async serversSettled(space: string, thread: string): Promise<void> {
     const { names, limitMs } = this.opts.awaitServers ?? { names: [], limitMs: 0 };
-    const missing = () => names.filter((n) => !this.settled.has(`${thread}|${n}`));
-    if (missing().length === 0) return;
+    const missing = () => names.filter((n) => !this.settled.has(`${thread}|${n}`) && !this.settled.has(`|${n}`));
+    if (this.reportsServers === false || missing().length === 0) return;
     const from = performance.now();
     await new Promise<void>((resolve) => {
       const done = () => {
@@ -497,6 +502,10 @@ export class CodexBridge {
       const timer = setTimeout(done, limitMs);
       this.settledWaiters.add(check);
     });
+    if (this.reportsServers === null) {
+      this.reportsServers = false;
+      this.opts.log("this Codex does not report when its MCP servers are ready; not waiting for them again");
+    }
     const late = missing();
     const took = Math.round(performance.now() - from);
     this.opts.log(`${space}: ${late.length === 0 ? `tools ready after ${took} ms` : `went on after ${took} ms without ${late.join(", ")}`}`);
@@ -570,9 +579,11 @@ export class CodexBridge {
       }
     } else if (method === "mcpServer/startupStatus/updated") {
       const n = params as McpServerStatusUpdatedNotification;
-      if (typeof n.threadId !== "string" || n.status === "starting") return;
-      if (n.status !== "ready") this.opts.log(`thread ${n.threadId}: MCP server ${n.name} ${n.status}`);
-      this.settled.add(`${n.threadId}|${n.name}`);
+      this.reportsServers = true;
+      if (n.status === "starting") return;
+      const thread = n.threadId ?? "";
+      if (n.status !== "ready") this.opts.log(`thread ${thread || "not named"}: MCP server ${n.name} ${n.status}`);
+      this.settled.add(`${thread}|${n.name}`);
       for (const check of [...this.settledWaiters]) check();
     } else if (method === "error") {
       const p = params as { error?: { message?: string }; willRetry?: boolean };

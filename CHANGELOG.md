@@ -22,6 +22,8 @@ function", and a model Codex doesn't know got a request without them.
   (`mcpServer/startupStatus/updated`), for ten seconds at most. Then the turn
   starts as before. One log line says how long it waited, or which server it went
   on without.
+- An older Codex names no thread in that report; it then counts for every thread.
+  One that never reports costs a single wait per run of the bridge.
 
 ## 0.33.0
 

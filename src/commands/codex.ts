@@ -71,8 +71,9 @@ export const headerEnvName = (i: number): string => `CODEX_SUITE_MCP_HEADER_${i}
 export const TOOLS_MCP = "burrow";
 export const CHANNEL_MCP = "burrow-channel";
 /**
- * How long a thread's first turn waits for the two servers at most. They take
- * well under a second; a server that hangs must not keep the agent from answering.
+ * How long a thread's first turn waits for the two servers at most. Measured with
+ * codex-cli 0.162.0 on a busy test server: 3.5 to 4.8 seconds, nearly all of it
+ * Codex's own. A server that hangs must not keep the agent from answering.
  */
 export const SERVERS_LIMIT_MS = 10_000;
 

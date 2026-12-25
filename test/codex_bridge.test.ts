@@ -617,15 +617,47 @@ describe("the first turn of a thread waits for Burrow's tools", () => {
     }
   });
 
-  test("a server that hangs, or a Codex that reports nothing: the turn starts at the limit, with one log line", async () => {
+  test("a server that hangs: the turn starts at the limit, with one log line, and the next thread waits again", async () => {
     const t = setup({ awaitServers: { names, limitMs: 50 } });
-    t.server.servers = [{ name: "burrow", status: "starting" }, { name: "burrow-channel", status: "ready" }, { name: "burrow", status: "ready", threadId: null }];
+    t.server.servers = names.map((name) => ({ name, status: "starting" }));
     t.channel.deliver("attention", attention(SPACE_A, "hello"));
     await t.bridge.whenIdle();
     expect(t.server.calls("turn/start")).toHaveLength(1);
     const line = t.logs.filter((l) => l.includes("went on after"));
     expect(line).toHaveLength(1);
-    expect(line[0]).toEndWith("without burrow");
+    expect(line[0]).toEndWith("without burrow, burrow-channel");
+
+    t.server.servers = [{ name: "burrow", status: "starting" }, { name: "burrow-channel", status: "ready" }];
+    t.channel.deliver("attention", attention(SPACE_B, "hello"));
+    await t.bridge.whenIdle();
+    const lines = t.logs.filter((l) => l.includes("went on after"));
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toEndWith("without burrow");
+    // This Codex does report, so its next wait can be worth it.
+    expect(t.logs.some((l) => l.includes("not waiting for them again"))).toBe(false);
+  });
+
+  test("a report that names no thread, as an older Codex sends it, counts for every thread", async () => {
+    const t = setup({ awaitServers: { names, limitMs: 60_000 } });
+    t.server.servers = names.map((name) => ({ name, status: "ready", threadId: null }));
+    t.channel.deliver("attention", attention(SPACE_A, "hello"));
+    await t.bridge.whenIdle();
+    t.server.servers = [];
+    t.channel.deliver("attention", attention(SPACE_B, "hello"));
+    await t.bridge.whenIdle();
+    expect(t.server.calls("turn/start")).toHaveLength(2);
+    expect(t.logs.some((l) => l.includes("went on"))).toBe(false);
+  });
+
+  test("a Codex that never reports: one wait runs out, and no other thread waits in this run", async () => {
+    const t = setup({ awaitServers: { names, limitMs: 50 } });
+    for (const space of [SPACE_A, SPACE_B]) {
+      t.channel.deliver("attention", attention(space, "hello"));
+      await t.bridge.whenIdle();
+    }
+    expect(t.server.calls("turn/start")).toHaveLength(2);
+    expect(t.logs.filter((l) => l.includes("went on after"))).toHaveLength(1);
+    expect(t.logs.filter((l) => l.includes("not waiting for them again"))).toHaveLength(1);
   });
 
   test("the command waits for the servers it configures, ten seconds at most", async () => {
