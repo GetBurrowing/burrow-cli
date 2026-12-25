@@ -313,7 +313,7 @@ describe.if(CODEX !== null)("a relay failure, through the real codex app-server"
   test(
     "i. an intended repeat, the same call in two whole answers, runs twice and is left alone",
     async () => {
-      const file = join(ROOT, "repeat");
+      const file = join(ROOT, "repeat-effect");
       const call = (n: number) => ({ type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: "exec_command", arguments: JSON.stringify({ cmd: `echo ran >> ${file}` }), status: "completed" });
       const r = await runCase("repeat", (_b, n) =>
         n > 2
