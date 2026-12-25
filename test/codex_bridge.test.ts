@@ -7,7 +7,8 @@
  */
 import { describe, expect, test } from "bun:test";
 import { AppServerClient, type Transport } from "../src/codex/app_server.ts";
-import { CodexBridge, DEVELOPER_INSTRUCTIONS, FAILED_TURN_REPLY, MAX_PENDING_CHARS, MAX_PENDING_PER_SPACE, NO_SPACE, renderAttention, renderBatch, type ApprovalPolicy, type SandboxChoice } from "../src/codex/bridge.ts";
+import { CodexBridge, DEVELOPER_INSTRUCTIONS, FAILED_TURN_REPLY, MAX_PENDING_CHARS, MAX_PENDING_PER_SPACE, NO_SPACE, renderAttention, renderBatch, type ApprovalPolicy, type AwaitedServers, type SandboxChoice } from "../src/codex/bridge.ts";
+import { CHANNEL_MCP, SERVERS_LIMIT_MS, TOOLS_MCP } from "../src/commands/codex.ts";
 import type { Payload } from "../src/codex/phoenix.ts";
 
 const SPACE_A = "019f0000-0000-7000-8000-00000000000a";
@@ -33,6 +34,8 @@ class FakeAppServer implements Transport {
   failNextTurnStart = false;
   heldTurnStartError: (() => void) | null = null;
   resumable = new Set<string>();
+  /** What the thread's MCP servers report after its start or resume, in order. */
+  servers: { name: string; status: string; threadId?: null }[] = [];
   private serverReqSeq = 1000;
   private readonly serverReplies = new Map<number, (l: Line) => void>();
 
@@ -51,10 +54,15 @@ class FakeAppServer implements Transport {
       case "thread/start": {
         const id = `thread-${++this.threadSeq}`;
         reply({ thread: { id }, model: "fake-model" });
-        return this.send({ method: "thread/started", params: { thread: { id } } });
+        this.send({ method: "thread/started", params: { thread: { id } } });
+        return this.report(id);
       }
       case "thread/resume":
-        if (this.resumable.has(msg.params.threadId)) return reply({ thread: { id: msg.params.threadId }, model: "fake-model" });
+        if (this.resumable.has(msg.params.threadId)) {
+          // A server may be ready before the answer is there.
+          this.report(msg.params.threadId);
+          return reply({ thread: { id: msg.params.threadId }, model: "fake-model" });
+        }
         return this.send({ id: msg.id, error: { code: -32600, message: `no rollout found for thread id ${msg.params.threadId}` } });
       case "turn/start": {
         if (this.failNextTurnStart) {
@@ -72,6 +80,10 @@ class FakeAppServer implements Transport {
       default:
         return this.send({ id: msg.id, error: { code: -32601, message: "unknown" } });
     }
+  }
+
+  report(threadId: string, servers = this.servers): void {
+    for (const s of servers) this.send({ method: "mcpServer/startupStatus/updated", params: { threadId, error: null, failureReason: null, ...s } });
   }
 
   complete(threadId: string, turnId: string, status: "completed" | "failed"): void {
@@ -145,7 +157,7 @@ class FakeChannel {
   }
 }
 
-function setup(opts: { approvals?: ApprovalPolicy; saved?: Record<string, string>; sandbox?: SandboxChoice; model?: string; effort?: string; secrets?: string[] } = {}) {
+function setup(opts: { approvals?: ApprovalPolicy; saved?: Record<string, string>; sandbox?: SandboxChoice; model?: string; effort?: string; secrets?: string[]; awaitServers?: AwaitedServers } = {}) {
   const server = new FakeAppServer();
   const channel = new FakeChannel();
   const logs: string[] = [];
@@ -163,6 +175,7 @@ function setup(opts: { approvals?: ApprovalPolicy; saved?: Record<string, string
     ...(opts.model !== undefined ? { model: opts.model } : {}),
     ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
     log: (l) => logs.push(l),
+    ...(opts.awaitServers !== undefined ? { awaitServers: opts.awaitServers } : {}),
     ...(opts.secrets !== undefined ? { secrets: opts.secrets } : {}),
     now: () => clock,
     loadThreads: () => saved,
@@ -544,6 +557,113 @@ describe("--sandbox profile, --model and --effort", () => {
     const params = t.server.calls("thread/start")[0]!.params;
     expect(Object.hasOwn(params, "model")).toBe(false);
     expect(Object.hasOwn(params, "config")).toBe(false);
+  });
+});
+
+describe("the first turn of a thread waits for Burrow's tools", () => {
+  const names = ["burrow", "burrow-channel"];
+  const ready = names.flatMap((name) => [{ name, status: "starting" }, { name, status: "ready" }]);
+
+  test("no turn starts until both servers are ready, and then one does", async () => {
+    const t = setup({ awaitServers: { names, limitMs: 60_000 } });
+    t.server.servers = [{ name: "burrow", status: "starting" }, { name: "burrow-channel", status: "ready" }, { name: "other", status: "ready" }];
+    t.channel.deliver("attention", attention(SPACE_A, "hello"));
+    await until(() => t.logs.some((l) => l.includes("started thread")));
+    await Bun.sleep(30);
+    expect(t.server.calls("turn/start")).toHaveLength(0);
+    // Another thread's server is not this one's.
+    t.server.report("thread-9", [{ name: "burrow", status: "ready" }]);
+    await Bun.sleep(30);
+    expect(t.server.calls("turn/start")).toHaveLength(0);
+
+    t.server.report("thread-1", [{ name: "burrow", status: "ready" }]);
+    await t.bridge.whenIdle();
+    expect(t.server.calls("turn/start")).toHaveLength(1);
+    expect(t.logs.filter((l) => /tools ready after \d+ ms/.test(l))).toHaveLength(1);
+  });
+
+  test("a resumed thread waits too", async () => {
+    const t = setup({ saved: { [SPACE_A]: "thread-old" }, awaitServers: { names, limitMs: 60_000 } });
+    t.server.resumable.add("thread-old");
+    t.channel.deliver("attention", attention(SPACE_A, "back"));
+    await until(() => t.server.calls("thread/resume").length === 1);
+    await Bun.sleep(30);
+    expect(t.server.calls("turn/start")).toHaveLength(0);
+    t.server.report("thread-old", ready);
+    await t.bridge.whenIdle();
+    expect(t.server.calls("turn/start")).toHaveLength(1);
+  });
+
+  test("a resumed thread goes on at once when its servers were ready before the answer, and so does a second turn", async () => {
+    const t = setup({ saved: { [SPACE_A]: "thread-old" }, awaitServers: { names, limitMs: 60_000 } });
+    t.server.resumable.add("thread-old");
+    t.server.servers = ready;
+    t.channel.deliver("attention", attention(SPACE_A, "back"));
+    await t.bridge.whenIdle();
+    t.channel.deliver("attention", attention(SPACE_A, "again"));
+    await t.bridge.whenIdle();
+    expect(t.server.calls("turn/start")).toHaveLength(2);
+    expect(t.logs.some((l) => l.includes("went on"))).toBe(false);
+  });
+
+  test("a server that failed, or was cancelled, holds nothing up, and the log names it", async () => {
+    for (const status of ["failed", "cancelled"]) {
+      const t = setup({ awaitServers: { names, limitMs: 60_000 } });
+      t.server.servers = [{ name: "burrow", status }, { name: "burrow-channel", status: "ready" }];
+      t.channel.deliver("attention", attention(SPACE_A, "hello"));
+      await t.bridge.whenIdle();
+      expect(t.server.calls("turn/start")).toHaveLength(1);
+      expect(t.logs).toContain(`thread thread-1: MCP server burrow ${status}`);
+    }
+  });
+
+  test("a server that hangs: the turn starts at the limit, with one log line, and the next thread waits again", async () => {
+    const t = setup({ awaitServers: { names, limitMs: 50 } });
+    t.server.servers = names.map((name) => ({ name, status: "starting" }));
+    t.channel.deliver("attention", attention(SPACE_A, "hello"));
+    await t.bridge.whenIdle();
+    expect(t.server.calls("turn/start")).toHaveLength(1);
+    const line = t.logs.filter((l) => l.includes("went on after"));
+    expect(line).toHaveLength(1);
+    expect(line[0]).toEndWith("without burrow, burrow-channel");
+
+    t.server.servers = [{ name: "burrow", status: "starting" }, { name: "burrow-channel", status: "ready" }];
+    t.channel.deliver("attention", attention(SPACE_B, "hello"));
+    await t.bridge.whenIdle();
+    const lines = t.logs.filter((l) => l.includes("went on after"));
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toEndWith("without burrow");
+    // This Codex does report, so its next wait can be worth it.
+    expect(t.logs.some((l) => l.includes("not waiting for them again"))).toBe(false);
+  });
+
+  test("a report that names no thread, as an older Codex sends it, counts for every thread", async () => {
+    const t = setup({ awaitServers: { names, limitMs: 60_000 } });
+    t.server.servers = names.map((name) => ({ name, status: "ready", threadId: null }));
+    t.channel.deliver("attention", attention(SPACE_A, "hello"));
+    await t.bridge.whenIdle();
+    t.server.servers = [];
+    t.channel.deliver("attention", attention(SPACE_B, "hello"));
+    await t.bridge.whenIdle();
+    expect(t.server.calls("turn/start")).toHaveLength(2);
+    expect(t.logs.some((l) => l.includes("went on"))).toBe(false);
+  });
+
+  test("a Codex that never reports: one wait runs out, and no other thread waits in this run", async () => {
+    const t = setup({ awaitServers: { names, limitMs: 50 } });
+    for (const space of [SPACE_A, SPACE_B]) {
+      t.channel.deliver("attention", attention(space, "hello"));
+      await t.bridge.whenIdle();
+    }
+    expect(t.server.calls("turn/start")).toHaveLength(2);
+    expect(t.logs.filter((l) => l.includes("went on after"))).toHaveLength(1);
+    expect(t.logs.filter((l) => l.includes("not waiting for them again"))).toHaveLength(1);
+  });
+
+  test("the command waits for the servers it configures, ten seconds at most", async () => {
+    const source = await Bun.file(new URL("../src/commands/codex.ts", import.meta.url)).text();
+    expect([TOOLS_MCP, CHANNEL_MCP, SERVERS_LIMIT_MS]).toEqual(["burrow", "burrow-channel", 10_000]);
+    expect(source).toContain("awaitServers: { names: [TOOLS_MCP, CHANNEL_MCP], limitMs: SERVERS_LIMIT_MS }");
   });
 });
 

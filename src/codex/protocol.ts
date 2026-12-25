@@ -61,6 +61,8 @@ export type TurnStatus = "completed" | "interrupted" | "failed" | "inProgress";
 export type TurnError = { message: string };
 export type Turn = { id: string; status: TurnStatus; error: TurnError | null };
 export type TurnStartResponse = { turn: Turn };
+/** `mcpServer/startupStatus/updated`: `starting`, then one of the others. An older Codex sends no threadId, or no such report at all. */
+export type McpServerStatusUpdatedNotification = { threadId?: string | null; name: string; status: "starting" | "ready" | "failed" | "cancelled" };
 export type TurnCompletedNotification = { threadId: string; turn: Turn };
 
 export type GetAccountResponse = {

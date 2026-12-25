@@ -10,6 +10,21 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.33.1
+
+**A Codex agent has Burrow's tools from its first turn.** Codex answers
+`thread/start` and `thread/resume` before its MCP servers are connected, and a
+turn begun then has none of their tools: a tool Codex loads on demand "is not a
+function", and a model Codex doesn't know got a request without them.
+
+- `burrow codex` waits, before the first turn of each thread since it started,
+  until Codex reports `burrow` and `burrow-channel` as started or failed
+  (`mcpServer/startupStatus/updated`), for ten seconds at most. Then the turn
+  starts as before. One log line says how long it waited, or which server it went
+  on without.
+- An older Codex names no thread in that report; it then counts for every thread.
+  One that never reports costs a single wait per run of the bridge.
+
 ## 0.33.0
 
 **A failed Codex turn posts one fixed line and logs the raw error locally; it
