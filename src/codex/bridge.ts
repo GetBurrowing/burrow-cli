@@ -53,6 +53,7 @@ import {
   SERVER_REQUESTS,
   type AskForApproval,
   type CommandExecutionRequestApprovalParams,
+  type McpServerStatusUpdatedNotification,
   type FileChangeRequestApprovalParams,
   type PermissionsRequestApprovalParams,
   type SandboxMode,
@@ -89,6 +90,16 @@ export const DEDUPE_MS = 2_000;
 export type ApprovalPolicy = "accept" | "decline";
 
 /**
+ * The MCP servers a thread's first turn waits for, and how long at most. Codex
+ * answers thread/start before they are connected, and a turn begun then has
+ * none of their tools. Past the limit the turn starts without them, as before.
+ */
+export interface AwaitedServers {
+  names: readonly string[];
+  limitMs: number;
+}
+
+/**
  * A Codex sandbox mode, or `profile`: send none, so Codex applies the
  * `default_permissions` profile from its config. Codex treats a sandbox mode
  * from any source, a request included, as the legacy settings and then ignores
@@ -111,6 +122,8 @@ export interface BridgeOptions {
   /** Its reasoning effort (`model_reasoning_effort`); unset, Codex's config decides. */
   effort?: string;
   log(line: string): void;
+  /** Unset, no turn waits. */
+  awaitServers?: AwaitedServers;
   /** Values redacted from logged turn errors wherever they appear (the runtime token). */
   secrets?: readonly string[];
   now?(): number;
@@ -321,6 +334,9 @@ export class CodexBridge {
   /** Per space: what the backstop removed since the backlog was last handed to Codex. */
   private readonly undelivered = new Map<string, Undelivered[]>();
   private readonly turnWaiters = new Map<string, (n: TurnCompletedNotification) => void>();
+  /** `<thread>|<server>` of each MCP server that has finished starting, one way or the other. */
+  private readonly settled = new Set<string>();
+  private readonly settledWaiters = new Set<() => void>();
   private readonly recent = new Map<string, number>();
   private readonly idle: (() => void)[] = [];
   private readonly redact: Redactor;
@@ -447,6 +463,7 @@ export class CodexBridge {
       try {
         const r = await this.codex.request<ThreadResumeResponse>("thread/resume", { threadId: saved, ...common, excludeTurns: true });
         this.live.set(space, r.thread.id);
+        await this.serversSettled(space, r.thread.id);
         this.opts.log(`${space}: resumed thread ${r.thread.id}`);
         return r.thread.id;
       } catch (error) {
@@ -458,7 +475,31 @@ export class CodexBridge {
     this.threads[space] = r.thread.id;
     this.opts.saveThreads({ ...this.threads });
     this.opts.log(`${space}: started thread ${r.thread.id} (${r.model})`);
+    await this.serversSettled(space, r.thread.id);
     return r.thread.id;
+  }
+
+  /** Resolves when {@link BridgeOptions.awaitServers} have started or failed for this thread, or at the limit. */
+  private async serversSettled(space: string, thread: string): Promise<void> {
+    const { names, limitMs } = this.opts.awaitServers ?? { names: [], limitMs: 0 };
+    const missing = () => names.filter((n) => !this.settled.has(`${thread}|${n}`));
+    if (missing().length === 0) return;
+    const from = performance.now();
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.settledWaiters.delete(check);
+        resolve();
+      };
+      const check = () => {
+        if (missing().length === 0) done();
+      };
+      const timer = setTimeout(done, limitMs);
+      this.settledWaiters.add(check);
+    });
+    const late = missing();
+    const took = Math.round(performance.now() - from);
+    this.opts.log(`${space}: ${late.length === 0 ? `tools ready after ${took} ms` : `went on after ${took} ms without ${late.join(", ")}`}`);
   }
 
   private async runTurn(space: string, payloads: Payload[]): Promise<void> {
@@ -527,6 +568,12 @@ export class CodexBridge {
         this.turnWaiters.delete(n.threadId);
         waiter(n);
       }
+    } else if (method === "mcpServer/startupStatus/updated") {
+      const n = params as McpServerStatusUpdatedNotification;
+      if (typeof n.threadId !== "string" || n.status === "starting") return;
+      if (n.status !== "ready") this.opts.log(`thread ${n.threadId}: MCP server ${n.name} ${n.status}`);
+      this.settled.add(`${n.threadId}|${n.name}`);
+      for (const check of [...this.settledWaiters]) check();
     } else if (method === "error") {
       const p = params as { error?: { message?: string }; willRetry?: boolean };
       this.opts.log(this.redact(`codex error: ${p.error?.message ?? "unknown"}${p.willRetry ? " (retrying)" : ""}`));

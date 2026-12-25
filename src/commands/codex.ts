@@ -70,6 +70,11 @@ export const headerEnvName = (i: number): string => `CODEX_SUITE_MCP_HEADER_${i}
 
 export const TOOLS_MCP = "burrow";
 export const CHANNEL_MCP = "burrow-channel";
+/**
+ * How long a thread's first turn waits for the two servers at most. They take
+ * well under a second; a server that hangs must not keep the agent from answering.
+ */
+export const SERVERS_LIMIT_MS = 10_000;
 
 const SANDBOXES: readonly SandboxChoice[] = ["read-only", "workspace-write", "danger-full-access", "profile"];
 /** A model slug as Codex's catalog spells them (`gpt-6-astra`, `gpt-5.6-sol`). */
@@ -598,6 +603,7 @@ export async function runBridge(input: BridgeInput): Promise<number> {
         ...(input.model !== undefined ? { model: input.model } : {}),
         ...(input.effort !== undefined ? { effort: input.effort } : {}),
         log,
+        awaitServers: { names: [TOOLS_MCP, CHANNEL_MCP], limitMs: SERVERS_LIMIT_MS },
         secrets: [input.token],
         loadThreads: () => loadThreads(input.root),
         saveThreads: (t) => saveThreads(input.root, t),
