@@ -10,6 +10,21 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.33.2
+
+**A Codex answer that is cut at the output limit ends its turn, and people read
+what helps.** Codex 0.162.0 takes such an answer for a broken stream and sends the
+same request again, six in all. Each one costs the same, and a tool call that was
+finished before the cut ran each time.
+
+- `burrow codex` interrupts the turn at Codex's first notice that it is about to try
+  again for that reason. The tools of the answer have finished by then.
+- It posts "I ran out of room before finishing an answer. Try asking for one part at
+  a time." instead of "try again in a few minutes".
+- Every other failure keeps Codex's own tries and its line. No Codex setting is
+  written.
+- Not covered: an answer of one of Codex's own sub-agents.
+
 ## 0.33.1
 
 **A Codex agent has Burrow's tools from its first turn.** Codex answers

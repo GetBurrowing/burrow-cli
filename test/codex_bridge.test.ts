@@ -7,7 +7,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { AppServerClient, type Transport } from "../src/codex/app_server.ts";
-import { CodexBridge, DEVELOPER_INSTRUCTIONS, FAILED_TURN_REPLY, MAX_PENDING_CHARS, MAX_PENDING_PER_SPACE, NO_SPACE, renderAttention, renderBatch, type ApprovalPolicy, type AwaitedServers, type SandboxChoice } from "../src/codex/bridge.ts";
+import { CodexBridge, CUT_OFF_REPLY, cutAtOutputLimit, DEVELOPER_INSTRUCTIONS, FAILED_TURN_REPLY, MAX_PENDING_CHARS, MAX_PENDING_PER_SPACE, NO_SPACE, renderAttention, renderBatch, type ApprovalPolicy, type AwaitedServers, type SandboxChoice } from "../src/codex/bridge.ts";
 import { CHANNEL_MCP, SERVERS_LIMIT_MS, TOOLS_MCP } from "../src/commands/codex.ts";
 import type { Payload } from "../src/codex/phoenix.ts";
 
@@ -30,6 +30,8 @@ class FakeAppServer implements Transport {
   autoComplete: "completed" | "failed" | null = "completed";
   /** The `turn.error` a failed turn completes with. */
   failError: unknown = { message: "usage limit reached" };
+  /** Whether a turn/interrupt works. */
+  interrupts = true;
   /** Answer the next turn/start with an RPC error, held until {@link releaseTurnStartError}. */
   failNextTurnStart = false;
   heldTurnStartError: (() => void) | null = null;
@@ -77,16 +79,26 @@ class FakeAppServer implements Transport {
         else this.openTurns.push({ threadId: msg.params.threadId, turnId });
         return;
       }
+      case "turn/interrupt":
+        if (!this.interrupts) return this.send({ id: msg.id, error: { code: -32600, message: "no active turn to interrupt" } });
+        reply({});
+        return this.finishNext("interrupted");
       default:
         return this.send({ id: msg.id, error: { code: -32601, message: "unknown" } });
     }
+  }
+
+  /** What Codex says before each of its own tries. */
+  retrying(details: string, willRetry = true): void {
+    const t = this.openTurns[0];
+    this.send({ method: "error", params: { error: { message: "Reconnecting... 1/5", codexErrorInfo: null, additionalDetails: details }, willRetry, threadId: t?.threadId ?? "none", turnId: t?.turnId ?? "none" } });
   }
 
   report(threadId: string, servers = this.servers): void {
     for (const s of servers) this.send({ method: "mcpServer/startupStatus/updated", params: { threadId, error: null, failureReason: null, ...s } });
   }
 
-  complete(threadId: string, turnId: string, status: "completed" | "failed"): void {
+  complete(threadId: string, turnId: string, status: "completed" | "failed" | "interrupted"): void {
     setTimeout(
       () =>
         this.send({
@@ -103,7 +115,7 @@ class FakeAppServer implements Transport {
     fail?.();
   }
 
-  finishNext(status: "completed" | "failed" = "completed"): void {
+  finishNext(status: "completed" | "failed" | "interrupted" = "completed"): void {
     const t = this.openTurns.shift();
     if (t) this.complete(t.threadId, t.turnId, status);
   }
@@ -944,5 +956,83 @@ describe("codex's own error notifications", () => {
     expect(line).toContain("req_xyz");
     expect(line).toEndWith("(retrying)");
     expect(t.channel.pushes).toEqual([]);
+  });
+});
+
+describe("an answer cut at the output limit ends its turn", () => {
+  const CUT = "stream disconnected before completion: Incomplete response returned, reason: max_output_tokens";
+  const settle = () => new Promise((r) => setTimeout(r, 20));
+
+  /** A turn in SPACE_A that is still running. */
+  async function running() {
+    const t = setup();
+    t.server.autoComplete = null;
+    t.channel.deliver("attention", attention(SPACE_A, "hello"));
+    while (t.server.openTurns.length === 0) await settle();
+    return t;
+  }
+
+  test("the first notice of another try stops the turn, and one line is posted", async () => {
+    const t = await running();
+    t.server.retrying(CUT);
+    t.server.retrying(CUT);
+    await t.bridge.whenIdle();
+    expect(t.server.calls("turn/interrupt").map((c) => c.params)).toEqual([{ threadId: "thread-1", turnId: "turn-1" }]);
+    expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: CUT_OFF_REPLY }]);
+    expect(t.channel.events("typing").at(-1)).toEqual({ space_id: SPACE_A, typing: false });
+    // The next message has a turn of its own.
+    t.server.autoComplete = "completed";
+    t.channel.deliver("attention", attention(SPACE_A, "and now?"));
+    await t.bridge.whenIdle();
+    expect(t.channel.events("reply").length).toBe(1);
+  });
+
+  test("every other reason keeps Codex's own tries", async () => {
+    for (const reason of ["reason: content_filter", "reason: unknown", "reason: max_output_tokens_v2", "connection reset"]) {
+      const t = await running();
+      t.server.retrying(`stream disconnected before completion: Incomplete response returned, ${reason}`);
+      await settle();
+      expect(t.server.calls("turn/interrupt")).toEqual([]);
+      t.server.finishNext("completed");
+      await t.bridge.whenIdle();
+      expect(t.channel.events("reply")).toEqual([]);
+    }
+  });
+
+  test("a turn that failed with it gets the same line, any other failure the general one", async () => {
+    for (const [message, line] of [[CUT, CUT_OFF_REPLY], ["stream disconnected before completion: idle timeout", FAILED_TURN_REPLY]] as const) {
+      const t = await running();
+      t.server.failError = { message };
+      t.server.finishNext("failed");
+      await t.bridge.whenIdle();
+      expect(t.channel.events("reply")).toEqual([{ space_id: SPACE_A, content: line }]);
+    }
+  });
+
+  test("when it can't be stopped, a good answer on a later try stands, without a line", async () => {
+    const t = await running();
+    t.server.interrupts = false;
+    t.server.retrying(CUT);
+    await settle();
+    expect(t.server.calls("turn/interrupt").length).toBe(1);
+    t.server.finishNext("completed");
+    await t.bridge.whenIdle();
+    expect(t.channel.events("reply")).toEqual([]);
+  });
+
+  test("a turn that somebody else interrupts gets no line, nor does one that no longer runs", async () => {
+    const t = await running();
+    t.server.finishNext("interrupted");
+    await t.bridge.whenIdle();
+    t.server.retrying(CUT);
+    await settle();
+    expect(t.server.calls("turn/interrupt")).toEqual([]);
+    expect(t.channel.events("reply")).toEqual([]);
+  });
+
+  test("the reason is read from the message or the details, and only from them", () => {
+    expect(cutAtOutputLimit({ message: CUT })).toBe(true);
+    expect(cutAtOutputLimit({ message: "Reconnecting... 2/5", additionalDetails: CUT })).toBe(true);
+    for (const none of [null, undefined, CUT, {}, { message: "max_output_tokens" }, { message: 1, additionalDetails: null }]) expect(cutAtOutputLimit(none)).toBe(false);
   });
 });
