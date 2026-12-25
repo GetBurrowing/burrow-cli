@@ -999,6 +999,24 @@ describe("an answer cut at the output limit ends its turn", () => {
     }
   });
 
+  test("two calls that look the same are no reason: only a cut answer is", async () => {
+    const t = await running();
+    const { threadId, turnId } = t.server.openTurns[0]!;
+    const item = { type: "commandExecution", command: "is-the-build-done", status: "completed", exitCode: 0, aggregatedOutput: "not yet" };
+    for (const id of ["one", "two", "three"]) {
+      t.server.send({ method: "item/started", params: { threadId, turnId, item: { ...item, id, status: "inProgress" } } });
+      t.server.send({ method: "item/completed", params: { threadId, turnId, item: { ...item, id } } });
+    }
+    // Nor is a text that mentions the reason, or a notice that Codex gives up by itself.
+    t.server.send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", id: "four", text: CUT } } });
+    t.server.retrying(CUT, false);
+    await settle();
+    expect(t.server.calls("turn/interrupt")).toEqual([]);
+    t.server.finishNext("completed");
+    await t.bridge.whenIdle();
+    expect(t.channel.events("reply")).toEqual([]);
+  });
+
   test("a turn that failed with it gets the same line, any other failure the general one", async () => {
     for (const [message, line] of [[CUT, CUT_OFF_REPLY], ["stream disconnected before completion: idle timeout", FAILED_TURN_REPLY]] as const) {
       const t = await running();

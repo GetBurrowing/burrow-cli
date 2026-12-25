@@ -17,6 +17,8 @@
  *     another message is answered
  *  g. a whole tool call, then the cut → by its effect the tool ran once, not six times
  *  h. a cut for another reason       → Codex's own tries, the fixed line
+ *  i. the same tool call twice, meant → it runs twice, nothing is interrupted, no post
+ *  j. the end core gives a cut answer → one POST, zero posts (core tells the person)
  *
  * Runs only when `BURROW_CODEX_RELAY_FAILURE_BIN` names a codex binary;
  * otherwise it says it was skipped. The POST count per case is printed, not
@@ -304,6 +306,48 @@ describe.if(CODEX !== null)("a relay failure, through the real codex app-server"
       expect(readFileSync(file, "utf8")).toBe("ran\n");
       expect(r.bodies.length).toBe(1);
       expect(r.posts).toEqual([{ event: "reply", payload: { space_id: SPACE, content: CUT_OFF_REPLY } }]);
+    },
+    CASE_MS,
+  );
+
+  test(
+    "i. an intended repeat, the same call in two whole answers, runs twice and is left alone",
+    async () => {
+      const file = join(ROOT, "repeat");
+      const call = (n: number) => ({ type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: "exec_command", arguments: JSON.stringify({ cmd: `echo ran >> ${file}` }), status: "completed" });
+      const r = await runCase("repeat", (_b, n) =>
+        n > 2
+          ? emptyCompleted(n)
+          : sse([
+              { type: "response.created", response: { id: `resp_${n}` } },
+              { type: "response.output_item.done", output_index: 0, item: call(n) },
+              { type: "response.completed", response: { id: `resp_${n}`, usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+            ]),
+      );
+      expect(readFileSync(file, "utf8")).toBe("ran\nran\n");
+      expect(r.bodies.length).toBe(3);
+      expect(r.posts).toEqual([]);
+      expect(r.logs.some((l) => l.includes("stopping the turn") || l.endsWith(" interrupted"))).toBe(false);
+      expect(r.logs.some((l) => / turn \S+ completed$/.test(l))).toBe(true);
+    },
+    CASE_MS,
+  );
+
+  test(
+    "j. the end that core gives a cut answer: one request, and no line from here",
+    async () => {
+      const note = { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "My last answer was cut off at the output limit, so I stopped here.", annotations: [] }] };
+      const r = await runCase("core-ending", (_b, n) =>
+        sse([
+          { type: "response.created", response: { id: `resp_${n}` } },
+          { type: "response.output_item.done", output_index: 0, item: thinking(n) },
+          { type: "response.output_item.added", output_index: 1, item: { ...note, status: "in_progress", content: [] } },
+          { type: "response.output_item.done", output_index: 1, item: note },
+          { type: "response.completed", response: { id: `resp_${n}`, status: "completed", end_turn: true, usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+        ]),
+      );
+      expect(r.bodies.length).toBe(1);
+      expect(r.posts).toEqual([]);
     },
     CASE_MS,
   );

@@ -50,8 +50,14 @@
  * setting stops that for Codex's own provider. So at the first notice that it is
  * about to try again for that reason ({@link cutAtOutputLimit}), the turn is
  * interrupted and {@link CUT_OFF_REPLY} is posted. Codex has let the answer's
- * tools finish by then. Any other reason keeps Codex's tries and its line. An
- * agent on credits doesn't get here: core's relay ends such an answer itself.
+ * tools finish by then. Any other reason keeps Codex's tries and its line. Tool
+ * calls are never compared, so an intended repeat runs as often as it is asked.
+ *
+ * ONE LINE, AND WHOSE. That post is the agent's own: this bridge can't post a
+ * system line, and core knows nothing of a call that didn't go through its relay.
+ * An agent on credits doesn't get here. Core's relay ends its cut answer as a
+ * completed turn and posts "<Name> ran out of room ..." itself; for a completed
+ * turn nothing is posted here.
  *
  * APPROVALS follow the configured policy — see {@link answerServerRequest}.
  */

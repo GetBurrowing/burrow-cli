@@ -23,7 +23,7 @@ finished before the cut ran each time.
   a time." instead of "try again in a few minutes".
 - Every other failure keeps Codex's own tries and its line. No Codex setting is
   written.
-- Not covered: an answer of one of Codex's own sub-agents.
+- Not covered: helpers (sub-agents) that Codex starts itself.
 
 ## 0.33.1
 
