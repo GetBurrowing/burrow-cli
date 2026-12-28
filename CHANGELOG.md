@@ -10,6 +10,28 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.33.3
+
+**An unattended agent gets past Claude Code 2.1.354's "Try the new fullscreen
+renderer?" question** (core task 01a2b81c). A patch: no other screen is
+answered differently.
+
+Before, `burrow claude` did not know the question, waited 60 s for the input
+box and gave up, and the agent was restarted, on each of its first starts.
+
+- **The answer declines.** The cursor starts on `1. Yes, try it`; the launcher
+  sends Down, then Enter only once the cursor is on `2. Not now`. Enter is never
+  sent with the cursor on `Yes`, which would relaunch Claude Code in the
+  fullscreen renderer and change what every later screen check reads. With the
+  cursor on anything else, no key is sent.
+- Declining changes no setting. Claude Code itself records that the question
+  was shown (`fullscreenUpsellSeenCount` in `.claude.json`); the launcher does
+  not write that key.
+- Only the exact text is answered, as for every other launch dialog. A
+  reworded title or a missing option is left unanswered and reported as
+  `unknown_dialog`.
+- To pick it up: update the CLI and restart the agent.
+
 ## 0.33.1
 
 **A Codex agent has Burrow's tools from its first turn.** Codex answers
