@@ -68,7 +68,8 @@ export type DialogName =
   | "mcp-server"
   | "theme"
   | "security-notes"
-  | "api-key-confirm";
+  | "api-key-confirm"
+  | "fullscreen-upsell";
 
 export interface DialogContext {
   /** The folder the agent was launched in. The trust dialog must name it. */
@@ -171,6 +172,9 @@ function folderMatches(shown: string, ctx: DialogContext): boolean {
  *    It is an API key, not a Claude account login: nothing here ever touches
  *    the subscription login screens, which stay the person's, in Anthropic's
  *    own flow.
+ *  - fullscreen-upsell: declines. The cursor starts on "1. Yes, try it"; Down
+ *    moves it to "2. Not now"; Enter confirms only once it is there. Enter is
+ *    never sent with the cursor on "Yes": that would switch the renderer.
  */
 export const DIALOGS: readonly DialogSpec[] = [
   {
@@ -250,6 +254,31 @@ export const DIALOGS: readonly DialogSpec[] = [
       return want !== null && f.masked === want;
     },
     keys: (cursor) => (cursor === "No (recommended)" ? ["Up"] : ["Enter"]),
+  },
+  {
+    // 2.1.354's "Try the new fullscreen renderer?" (core task 01a2b81c). The
+    // cursor starts on "1. Yes, try it", and accepting relaunches Claude Code
+    // in the fullscreen renderer, which changes what `tmux capture-pane` sees
+    // under every later screen check. So this DECLINES: Down while the cursor
+    // is on "Yes", Enter only once it is on "2. Not now", and no key for any
+    // other cursor. Declining (measured) sets .claude.json's
+    // fullscreenUpsellSeenCount to 3 and changes no setting; the same process
+    // goes on to its input box.
+    //
+    // The capture was FORCED with CLAUDE_CODE_FORCE_FULLSCREEN_UPSELL=1: the
+    // natural show condition could not be reached offline. Only the title is
+    // confirmed against production. If the production screen differs, rule 1
+    // means no key is sent and the agent restarts as it did before this entry,
+    // so this can fail but cannot do harm.
+    name: "fullscreen-upsell",
+    template:
+      "Try the new fullscreen renderer? · Flicker-free output: no more flashing during long responses " +
+      "· Mouse support: click to move your cursor or expand results · Selected text auto-copies to your clipboard " +
+      "1. Yes, try it 2. Not now",
+    options: ["1. Yes, try it", "2. Not now"],
+    check: () => true,
+    // MUTATION-ANCHOR fullscreen-upsell
+    keys: (cursor) => (cursor === "2. Not now" ? ["Enter"] : cursor === "1. Yes, try it" ? ["Down"] : null),
   },
 ];
 

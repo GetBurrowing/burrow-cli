@@ -68,6 +68,9 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { answerLaunchDialogs, classifyPane, DIALOGS, type DialogIo } from "../src/claude_dialogs.ts";
+import { paneStatus } from "../src/claude_login.ts";
+import type { RunResult } from "../src/tmux.ts";
 
 const DIR = resolve(import.meta.dir, "fixtures/claude-code-2.1.354-dialogs");
 const read = (name: string): string => readFileSync(resolve(DIR, `fullscreen-upsell.${name}.txt`), "utf8");
@@ -93,5 +96,137 @@ describe("2.1.354 fullscreen-renderer question: the recorded screens", () => {
     for (const name of ["80", "120", "80.cursor-not-now", "120.cursor-not-now"]) {
       expect(read(name)).not.toMatch(/\/home\/|\/tmp\/|\/Users\/|@/);
     }
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* Stage 2: recognised word for word, and declined                            */
+/* ------------------------------------------------------------------------- */
+
+const CTX = { cwd: "/srv/agent/work" };
+const NOW = new Date("2026-12-28T02:00:00.000Z");
+const DECLINE_FROM_YES = ["Down"];
+const DECLINE_FROM_NOT_NOW = ["Enter"];
+const ALL = ["80", "120", "80.cursor-not-now", "120.cursor-not-now"];
+const ready = (width: string): string => readFileSync(resolve(DIR, `ready.${width}.txt`), "utf8");
+
+describe("2.1.354 fullscreen-renderer question: declined", () => {
+  const cases: [string, string[]][] = [
+    ["80", DECLINE_FROM_YES],
+    ["120", DECLINE_FROM_YES],
+    ["80.cursor-not-now", DECLINE_FROM_NOT_NOW],
+    ["120.cursor-not-now", DECLINE_FROM_NOT_NOW],
+  ];
+  for (const [name, keys] of cases) {
+    test(`fullscreen-upsell.${name} → ${keys.join(" ")}`, () => {
+      expect(classifyPane(read(name), CTX)).toEqual({ kind: "answer", dialog: "fullscreen-upsell", keys });
+    });
+  }
+
+  test("cursor on `Yes, try it` never yields Enter, from any answerer", () => {
+    for (const width of ["80", "120"]) {
+      const step = classifyPane(read(width), CTX);
+      expect(step.kind).toBe("answer");
+      expect(step.kind === "answer" ? step.keys : []).not.toContain("Enter");
+    }
+    const spec = DIALOGS.find((d) => d.name === "fullscreen-upsell");
+    expect(spec?.keys("1. Yes, try it")).toEqual(["Down"]);
+  });
+
+  test("cursor on a line that is not an option: hold, no key", () => {
+    const pane = read("80.cursor-not-now")
+      .replace("  ❯ 2. Not now", "    2. Not now")
+      .replace("  · Mouse support", "  ❯ · Mouse support");
+    expect(classifyPane(pane, CTX)).toEqual({ kind: "hold", dialog: "fullscreen-upsell", reason: "no cursor on a known option" });
+  });
+
+  test("no cursor at all: hold, no key", () => {
+    const pane = read("80").replace("  ❯ 1. Yes, try it", "    1. Yes, try it");
+    expect(classifyPane(pane, CTX).kind).toBe("hold");
+  });
+
+  test("a one-word rewording of the title is unknown, and its title is reported", () => {
+    for (const name of ALL) {
+      const pane = read(name).replace("Try the new fullscreen renderer?", "Try the new fullscreen display?");
+      expect(classifyPane(pane, CTX)).toEqual({ kind: "unknown", title: "Try the new fullscreen display?" });
+      expect(paneStatus("s", pane, CTX, NOW)).toMatchObject({ state: "unknown_dialog", title: "Try the new fullscreen display?" });
+    }
+  });
+
+  test("a missing option is unknown", () => {
+    for (const [name, line] of [
+      ["80", "    2. Not now\n"],
+      ["80.cursor-not-now", "    1. Yes, try it\n"],
+    ] as const) {
+      const pane = read(name).replace(line, "");
+      expect(pane).not.toBe(read(name));
+      expect(classifyPane(pane, CTX)).toEqual({ kind: "unknown", title: "Try the new fullscreen renderer?" });
+    }
+  });
+
+  test("a missing bullet line is unknown (whole block, not a prefix)", () => {
+    const pane = read("120").replace("  · Selected text auto-copies to your clipboard\n", "");
+    expect(classifyPane(pane, CTX).kind).toBe("unknown");
+  });
+
+  test("pane status: a dialog this CLI answers", () => {
+    expect(paneStatus("s", read("80"), CTX, NOW)).toMatchObject({ state: "dialog", dialog: "fullscreen-upsell" });
+  });
+
+  for (const width of ["80", "120"]) {
+    test(`answerLaunchDialogs at ${width}: upsell, upsell with the cursor moved, input box → ready, declined`, async () => {
+      const frames = [read(width), read(`${width}.cursor-not-now`), ready(width)];
+      let i = 0;
+      let clock = 0;
+      const sent: string[] = [];
+      const log: string[] = [];
+      const run = async (argv: string[]): Promise<RunResult> => {
+        if (argv[1] === "capture-pane") return { exitCode: 0, stdout: frames[Math.min(i, frames.length - 1)]!, stderr: "" };
+        sent.push(argv.slice(4).join(" "));
+        i++;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      };
+      const io: DialogIo = {
+        tmux: { run, which: () => "tmux" } as unknown as DialogIo["tmux"],
+        now: () => clock,
+        sleep: async (ms) => void (clock += ms),
+        log: (_s, line) => void log.push(line),
+      };
+      const result = await answerLaunchDialogs(io, { session: "agent", cwd: CTX.cwd });
+      expect(result.outcome).toBe("ready");
+      expect(sent).toEqual(["Down", "Enter"]);
+      expect(result.answered).toEqual([
+        { dialog: "fullscreen-upsell", keys: ["Down"] },
+        { dialog: "fullscreen-upsell", keys: ["Enter"] },
+      ]);
+      expect(log).toEqual([
+        "launch dialogs: answered fullscreen-upsell with Down",
+        "launch dialogs: answered fullscreen-upsell with Enter",
+      ]);
+    });
+  }
+
+  test("answerLaunchDialogs on a reworded question: no key, logged once as unrecognised", async () => {
+    const pane = read("80").replace("Try the new fullscreen renderer?", "Try the new fullscreen display?");
+    let clock = 0;
+    const sent: string[] = [];
+    const log: string[] = [];
+    const io: DialogIo = {
+      tmux: {
+        run: async (argv: string[]): Promise<RunResult> => {
+          if (argv[1] !== "capture-pane") sent.push(argv.slice(4).join(" "));
+          return { exitCode: 0, stdout: pane, stderr: "" };
+        },
+        which: () => "tmux",
+      } as unknown as DialogIo["tmux"],
+      now: () => clock,
+      sleep: async (ms) => void (clock += ms),
+      log: (_s, line) => void log.push(line),
+    };
+    const result = await answerLaunchDialogs(io, { session: "agent", cwd: CTX.cwd, windowMs: 5000 });
+    expect(result.outcome).toBe("timeout");
+    expect(sent).toEqual([]);
+    expect(log[0]).toBe('launch dialogs: NOT answering unrecognised dialog "Try the new fullscreen display?"');
+    expect(log.filter((l) => l.startsWith("launch dialogs: NOT answering"))).toHaveLength(1);
   });
 });
