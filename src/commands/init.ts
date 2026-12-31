@@ -178,7 +178,7 @@ export const PLUGIN_REPO_NAME = "burrow-channel-claude-code";
  * Pin a commit on main, never a branch tip: a squash merge deletes the branch
  * and the tip would dangle.
  */
-export const CLAUDE_CODE_CHANNEL_REF = "618920e3d3e35977441f2f685b4f80c1c1dfb646";
+export const CLAUDE_CODE_CHANNEL_REF = "9898721c95b6ffa21c582178f838e496d6e749a3";
 
 /** The plugin's clone URL under the owner `env` names (SUITE_GITHUB_OWNER). */
 export function pluginRepo(env: Env = process.env): string {

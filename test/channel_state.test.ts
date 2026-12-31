@@ -25,7 +25,7 @@ import {
 /**
  * The channel server's own log lines, from burrow-channel-claude-code
  * src/suite-client.ts at the ref the CLI pins (init.ts CLAUDE_CODE_CHANNEL_REF
- * 618920e3d3e35977441f2f685b4f80c1c1dfb646; the file's blob sha there is
+ * 9898721c95b6ffa21c582178f838e496d6e749a3; the file's blob sha there is
  * 25da183a7c5e65e4e4842ce09dfc9896828ad8f2). Each is the `log()` template with
  * example values, behind the `[suite-client <iso>] ` prefix `log()` adds.
  * A change to that wording must show up HERE, as a failing row.

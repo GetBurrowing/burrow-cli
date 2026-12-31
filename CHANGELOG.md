@@ -15,7 +15,7 @@ behaviour anyone was relying on.
 **The Claude Code channel plugin is pinned at 0.5.2** (core task 01a2caea). A
 patch: the permission relay stays off, and nothing changes while it is.
 
-`CLAUDE_CODE_CHANNEL_REF` is `618920e3d3e35977441f2f685b4f80c1c1dfb646` (was
+`CLAUDE_CODE_CHANNEL_REF` is `9898721c95b6ffa21c582178f838e496d6e749a3` (was
 `6ea49cdaa8d62d2ef9fec768fb362233f180c1c4`).
 
 - With the relay switched on by hand, an agent's permission requests go only to

@@ -19,7 +19,7 @@ import { DEPS_MARKER, ensurePluginAtPin, readHeadSha } from "../src/claude_wirin
 import { CLAUDE_CODE_CHANNEL_REF, pluginRepo } from "../src/commands/init.ts";
 import type { LiveProbe } from "../src/migrate.ts";
 
-const PIN = "618920e3d3e35977441f2f685b4f80c1c1dfb646";
+const PIN = "9898721c95b6ffa21c582178f838e496d6e749a3";
 const OLD = "b238164b238164b238164b238164b238164b2381";
 
 const roots: string[] = [];
