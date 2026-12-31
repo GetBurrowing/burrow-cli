@@ -1035,6 +1035,13 @@ describe("mcp add argv", () => {
     expect(toolsAddArgs(SUITE_URL, TOKEN, [])[3]).toBe("burrow");
   });
 
+  test("init leaves the permission relay off", () => {
+    // With it on, an agent's permission requests are posted to a space. Nobody
+    // gets that without asking for it.
+    const relay = channelAddArgs(entry).filter((a) => a.includes("PERMISSION_RELAY"));
+    expect(relay).toEqual(["BURROW_ALLOW_PERMISSION_RELAY=0"]);
+  });
+
   test("a relative entrypoint is refused outright", () => {
     expect(() => channelAddArgs({ ...entry, indexPath: "src/index.ts" })).toThrow(/absolute/);
   });
