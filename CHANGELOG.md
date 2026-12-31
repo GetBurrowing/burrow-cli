@@ -10,6 +10,24 @@ that matters in the field: is this one newer than what I had?
 Minor for a new capability or a changed default; patch for a fix that changes no
 behaviour anyone was relying on.
 
+## 0.33.5
+
+**The Claude Code channel plugin is pinned at 0.5.2** (core task 01a2caea). A
+patch: the permission relay stays off, and nothing changes while it is.
+
+`CLAUDE_CODE_CHANNEL_REF` is `9898721c95b6ffa21c582178f838e496d6e749a3` (was
+`6ea49cdaa8d62d2ef9fec768fb362233f180c1c4`).
+
+- With the relay switched on by hand, an agent's permission requests go only to
+  a space that is not shared with another Burrow install. Before, they went to
+  the space the agent was last addressed in, so another company could read them
+  in a shared channel.
+- A `yes` or `no` from another install is never taken as an answer to one.
+- **A running agent keeps the plugin it started with. Restart it** to pick this
+  up: `burrow claude` moves the checkout to the pin at the next start.
+- Until the Burrow install is updated as well, do not combine the relay with the
+  channel setting "People and agents".
+
 ## 0.33.3
 
 **An unattended agent gets past Claude Code 2.1.354's "Try the new fullscreen
